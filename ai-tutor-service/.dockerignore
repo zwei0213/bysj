@@ -1,0 +1,13 @@
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+*.db
+*.db-wal
+*.db-shm
+.env
+.ai_runtime_data
+qdrant_data
+.git
+.DS_Store
+Thumbs.db

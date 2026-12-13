@@ -71,7 +71,7 @@ class CourseGovernancePatchDTO(BaseModel):
     status: Literal["published", "pending_review", "rejected", "archived", "takedown"] | None = None
     reject_reason: str | None = None
     is_featured: bool | None = None
-    storage_quota_mb: int | None = None
+    storage_quota_mb: int | None = Field(default=None, ge=1, le=10485760)
     expires_at: str | None = None
 
 
@@ -80,7 +80,7 @@ class TakedownDTO(BaseModel):
 
 
 class AdminRetryDTO(BaseModel):
-    run_inline: bool = True
+    run_inline: bool = False
 
 
 class SpotCheckDrawDTO(BaseModel):
@@ -97,10 +97,11 @@ class SpotCheckCreateDTO(BaseModel):
     input_text: str = Field(..., min_length=1)
     model_output: str = ""
     admin_note: str = ""
+    corrected_output: str = ""
 
 
 class SampleResolutionDTO(BaseModel):
-    status: Literal["corrected", "blocked", "synced_eval"]
+    status: Literal["pending", "corrected", "blocked", "synced_eval"]
     admin_note: str = ""
     corrected_output: str = ""
 
@@ -117,6 +118,9 @@ class AdminRuntimePatchDTO(BaseModel):
     openai_model: str | None = None
     openai_embedding_model: str | None = None
     openai_asr_model: str | None = None
+    openai_ocr_model: str | None = None
+    dashscope_api_base: str | None = None
+    dashscope_api_key: str | None = None
     gemini_api_key: str | None = None
     gemini_model: str | None = None
     gemini_embedding_model: str | None = None
@@ -128,6 +132,13 @@ class AnnouncementCreateDTO(BaseModel):
     title: str = Field(..., min_length=2, max_length=160)
     content: str = Field(..., min_length=2)
     target_role: Literal["all", "student", "teacher"] = "all"
+
+
+class AnnouncementPatchDTO(BaseModel):
+    title: str | None = Field(default=None, min_length=2, max_length=160)
+    content: str | None = Field(default=None, min_length=2)
+    target_role: Literal["all", "student", "teacher"] | None = None
+    is_active: bool | None = None
 
 
 class TicketPatchDTO(BaseModel):

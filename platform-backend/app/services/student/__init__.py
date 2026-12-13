@@ -12,9 +12,13 @@ from app.services.student.study import (
 )
 from app.services.student.tutor import (
     ask_tutor_in_thread,
+    delete_tutor_thread,
     get_tutor_thread_detail,
+    iterate_tutor_stream,
     list_user_tutor_threads,
+    prepare_tutor_stream,
     record_message_feedback,
+    rename_tutor_thread,
     stream_tutor_in_thread,
 )
 from app.services.student.assessments import (
@@ -22,6 +26,7 @@ from app.services.student.assessments import (
     submit_student_quiz_session,
     query_wrong_questions,
     patch_wrong_question_record,
+    delete_wrong_question_record,
     build_student_dashboard,
     sanitize_session_for_student,
 )

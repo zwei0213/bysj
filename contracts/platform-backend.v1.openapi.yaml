@@ -65,7 +65,7 @@ components:
           type: object
           required: [code, message, request_id]
           properties:
-            code: { type: string, example: STORAGE_QUOTA_EXCEEDED }
+            code: { type: string, example: OUTLINE_NOT_PUBLISHED }
             message: { type: string }
             details:
               type: array
@@ -86,7 +86,7 @@ components:
         username: { type: string, minLength: 3, maxLength: 64 }
         display_name: { type: string }
         email: { type: string }
-        password: { type: string, minLength: 8 }
+        password: { type: string, minLength: 1 }
         role: { type: string, enum: [student, teacher], default: student }
 
     RefreshTokenRequest:
@@ -165,10 +165,10 @@ components:
       properties:
         session_type:
           type: string
-          enum: [chapter_practice, personalized, exam, wrong_retry]
+          enum: [chapter_practice, personalized, wrong_retry]
           default: chapter_practice
+        video_id: { type: [string, "null"] }
         chapter_id: { type: [string, "null"] }
-        exam_id: { type: [string, "null"] }
         wrong_record_ids:
           type: array
           items: { type: string }
@@ -196,7 +196,7 @@ components:
         code: { type: string }
         title: { type: string }
         subtitle: { type: string }
-        category: { type: string, default: 人工智能 }
+        category: { type: string, default: "" }
         cover_url: { type: string }
         description: { type: string }
         start_date: { type: string }
@@ -223,6 +223,12 @@ components:
       properties:
         name: { type: string }
         term: { type: string, default: 2026秋季学期 }
+
+    ClassPatchRequest:
+      type: object
+      properties:
+        name: { type: [string, "null"] }
+        term: { type: [string, "null"] }
 
     StudentRosterImportRequest:
       type: object
@@ -267,6 +273,8 @@ components:
         title: { type: string }
         knowledge_points: { type: array, items: { type: string } }
         run_inline: { type: boolean, default: false }
+        subtitle_filename: { type: string, default: "" }
+        subtitle_text: { type: string, default: "" }
 
     ChapterRegenerateRequest:
       type: object
@@ -295,6 +303,7 @@ components:
       type: object
       required: [stem, answer]
       properties:
+        video_id: { type: [string, "null"] }
         chapter_id: { type: [string, "null"] }
         question_type: { type: string, default: single_choice }
         stem: { type: string }
@@ -311,6 +320,7 @@ components:
     QuestionBatchGenRequest:
       type: object
       properties:
+        video_id: { type: [string, "null"] }
         chapter_ids: { type: array, items: { type: string } }
         knowledge_points: { type: array, items: { type: string } }
         question_types: { type: array, items: { type: string } }
@@ -327,20 +337,15 @@ components:
         difficulty: { type: [string, "null"] }
         knowledge_point: { type: [string, "null"] }
         question_type: { type: [string, "null"] }
+        video_id: { type: [string, "null"] }
         chapter_id: { type: [string, "null"] }
         review_status: { type: [string, "null"], enum: [pending_review, approved, rejected, null] }
 
-    ExamCreateRequest:
+    TutorThreadPatchRequest:
       type: object
-      required: [title, question_ids]
+      required: [title]
       properties:
-        title: { type: string }
-        question_ids: { type: array, items: { type: string } }
-        time_limit_min: { type: integer, default: 30 }
-        max_attempts: { type: integer, default: 3 }
-        target_class_id: { type: [string, "null"] }
-        start_time: { type: [string, "null"] }
-        end_time: { type: [string, "null"] }
+        title: { type: string, minLength: 1, maxLength: 120 }
 
     InboxResolveRequest:
       type: object
@@ -499,13 +504,14 @@ components:
         message_id: { type: [string, "null"] }
         input_text: { type: string }
         model_output: { type: string }
+        corrected_output: { type: string, default: "" }
         admin_note: { type: string }
 
     SampleResolutionRequest:
       type: object
       required: [status]
       properties:
-        status: { type: string, enum: [corrected, blocked, synced_eval] }
+        status: { type: string, enum: [pending, corrected, blocked, synced_eval] }
         admin_note: { type: string }
         corrected_output: { type: string }
 
@@ -517,6 +523,20 @@ components:
         safety_filter: { type: [object, "null"] }
         rate_limit_per_minute: { type: [object, "null"] }
         active_provider: { type: [string, "null"] }
+        model_gateway: { type: [object, "null"] }
+        openai_base_url: { type: [string, "null"] }
+        openai_api_key: { type: [string, "null"] }
+        openai_model: { type: [string, "null"] }
+        openai_embedding_model: { type: [string, "null"] }
+        openai_asr_model: { type: [string, "null"] }
+        openai_ocr_model: { type: [string, "null"] }
+        dashscope_api_base: { type: [string, "null"] }
+        dashscope_api_key: { type: [string, "null"] }
+        gemini_api_key: { type: [string, "null"] }
+        gemini_model: { type: [string, "null"] }
+        gemini_embedding_model: { type: [string, "null"] }
+        asr_provider: { type: [string, "null"] }
+        whisper_model_size: { type: [string, "null"] }
 
     AnnouncementCreateRequest:
       type: object
@@ -525,6 +545,14 @@ components:
         title: { type: string }
         content: { type: string }
         target_role: { type: string, enum: [all, student, teacher], default: all }
+
+    AnnouncementPatchRequest:
+      type: object
+      properties:
+        title: { type: [string, "null"] }
+        content: { type: [string, "null"] }
+        target_role: { type: [string, "null"], enum: [all, student, teacher, null] }
+        is_active: { type: [boolean, "null"] }
 
     TicketPatchRequest:
       type: object
@@ -724,6 +752,7 @@ paths:
           required: true
           schema: { type: string }
       responses:
+        "200": { description: 已选修该课程（幂等返回） }
         "201": { description: 选课成功 }
 
   /api/v1/support-tickets:
@@ -855,6 +884,51 @@ paths:
         "201": { description: 返回新会话、AI 回答、引用出处与建议追问 }
         "429": { description: 超出角色每分钟 AI 调用限额 }
 
+  /api/v1/courses/{course_id}/tutor-threads/stream:
+    post:
+      tags: [StudentLearning]
+      summary: 新建 AI 助教对话线程并流式推送回答（SSE text/event-stream）
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TutorAskRequest" }
+      responses:
+        "200": { description: SSE 增量流与完整落库结果 }
+        "429": { description: 超出角色每分钟 AI 调用限额 }
+
+  /api/v1/tutor-threads/{thread_id}:
+    patch:
+      tags: [StudentLearning]
+      summary: 重命名个人 AI 助教对话线程标题
+      parameters:
+        - name: thread_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TutorThreadPatchRequest" }
+      responses:
+        "200": { description: 会话标题已更新 }
+    delete:
+      tags: [StudentLearning]
+      summary: 删除个人 AI 助教对话线程及其消息历史
+      parameters:
+        - name: thread_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 对话线程已删除 }
+
   /api/v1/tutor-threads/{thread_id}/messages:
     get:
       tags: [StudentLearning]
@@ -881,6 +955,24 @@ paths:
             schema: { $ref: "#/components/schemas/TutorAskRequest" }
       responses:
         "201": { description: 返回助教回复；若低置信度则自动流转至教师未解答收件箱 }
+        "429": { description: 超出角色每分钟 AI 调用限额 }
+
+  /api/v1/tutor-threads/{thread_id}/messages/stream:
+    post:
+      tags: [StudentLearning]
+      summary: 在既有会话中携带上下文进行 SSE 流式追问
+      parameters:
+        - name: thread_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TutorAskRequest" }
+      responses:
+        "200": { description: SSE 增量流与完整落库结果 }
         "429": { description: 超出角色每分钟 AI 调用限额 }
 
   /api/v1/tutor-messages/{message_id}/feedback:
@@ -969,6 +1061,16 @@ paths:
             schema: { $ref: "#/components/schemas/WrongQuestionPatchRequest" }
       responses:
         "200": { description: 状态已更新 }
+    delete:
+      tags: [StudentLearning]
+      summary: 删除个人错题本中的指定错题记录
+      parameters:
+        - name: record_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 错题记录已删除 }
 
   /api/v1/users/me/dashboard:
     get:
@@ -995,6 +1097,16 @@ paths:
         "201": { description: 课程已创建 }
 
   /api/v1/teacher/courses/{course_id}:
+    get:
+      tags: [TeacherStudio]
+      summary: 获取单门授课课程的完整详情（含班级、视频、讲义与试卷）
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 课程详情 }
     patch:
       tags: [TeacherStudio]
       summary: 编辑课程基础信息、起止日期或切换状态（草稿/重新提审/结课/归档）
@@ -1010,6 +1122,16 @@ paths:
             schema: { $ref: "#/components/schemas/CoursePatchRequest" }
       responses:
         "200": { description: 课程信息已更新 }
+    delete:
+      tags: [TeacherStudio]
+      summary: 删除教师名下课程并级联清理关联资源与 AI 向量切片
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 课程已删除 }
 
   /api/v1/teacher/courses/{course_id}/cover-uploads:
     post:
@@ -1028,6 +1150,7 @@ paths:
               type: object
               properties:
                 cover_file: { type: string, format: binary }
+                file: { type: string, format: binary }
       responses:
         "201": { description: 封面已上传并返回 cover_url }
 
@@ -1047,6 +1170,33 @@ paths:
             schema: { $ref: "#/components/schemas/ClassCreateRequest" }
       responses:
         "201": { description: 班级已创建 }
+
+  /api/v1/teacher/classes/{class_id}:
+    patch:
+      tags: [TeacherStudio]
+      summary: 编辑教学班级名称或学期
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ClassPatchRequest" }
+      responses:
+        "200": { description: 班级信息已更新 }
+    delete:
+      tags: [TeacherStudio]
+      summary: 删除教学班级（将原班级学生移出班级归属）
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 班级已删除 }
 
   /api/v1/teacher/courses/{course_id}/students:
     get:
@@ -1095,9 +1245,9 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              required: [file]
               properties:
                 file: { type: string, format: binary }
+                roster_file: { type: string, format: binary }
                 class_id: { type: string }
                 group_name: { type: string }
       responses:
@@ -1133,7 +1283,7 @@ paths:
   /api/v1/teacher/courses/{course_id}/videos:
     post:
       tags: [TeacherStudio]
-      summary: 登记视频元数据、校验课程存储配额并提交异步 AI 章节化流水线任务
+      summary: 登记视频元数据并提交异步 AI 章节化流水线任务
       parameters:
         - name: course_id
           in: path
@@ -1146,12 +1296,11 @@ paths:
             schema: { $ref: "#/components/schemas/VideoUploadRequest" }
       responses:
         "202": { description: 视频已登记并触发 AI 异步章节切分任务 }
-        "400": { description: 超出课程存储配额上限 }
 
   /api/v1/teacher/courses/{course_id}/video-uploads:
     post:
       tags: [TeacherStudio]
-      summary: 上传真实视频文件及可选字幕，校验存储配额后触发 AI 章节化任务
+      summary: 上传真实视频文件及可选字幕，触发 AI 章节化任务
       parameters:
         - name: course_id
           in: path
@@ -1212,13 +1361,18 @@ paths:
               type: object
               properties:
                 chunk_file: { type: string, format: binary }
+                file: { type: string, format: binary }
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
       responses:
         "200": { description: 分片落盘成功并返回已接收分片计数 }
 
   /api/v1/teacher/video-uploads/{upload_id}/complete:
     post:
       tags: [TeacherStudio]
-      summary: 合并全部分片、校验课程存储配额、探测时长并触发异步 AI 章节化任务
+      summary: 合并全部分片、探测时长并触发异步 AI 章节化任务
       parameters:
         - name: upload_id
           in: path
@@ -1231,6 +1385,37 @@ paths:
             schema: { $ref: "#/components/schemas/ChunkUploadCompleteRequest" }
       responses:
         "202": { description: 分片合并完成并触发 AI 章节化任务 }
+
+  /api/v1/teacher/videos/{video_id}:
+    patch:
+      tags: [TeacherStudio]
+      summary: 重命名授课视频标题
+      parameters:
+        - name: video_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string }
+      responses:
+        "200": { description: 视频标题已更新 }
+    delete:
+      tags: [TeacherStudio]
+      summary: 删除教师已上传的授课视频、清理关联提纲版本与课堂笔记并清理 AI 知识库转写切片
+      parameters:
+        - name: video_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 视频已删除并释放配额 }
 
   /api/v1/teacher/videos/{video_id}/job-sync:
     post:
@@ -1307,7 +1492,7 @@ paths:
   /api/v1/teacher/courses/{course_id}/documents:
     post:
       tags: [TeacherStudio]
-      summary: 在线录入课程文字资料（校验存储配额）并同步触发 AI 知识库索引构建
+      summary: 在线录入课程文字资料并同步触发 AI 知识库索引构建
       parameters:
         - name: course_id
           in: path
@@ -1324,7 +1509,7 @@ paths:
   /api/v1/teacher/courses/{course_id}/document-uploads:
     post:
       tags: [TeacherStudio]
-      summary: 上传真实课程文档文件 (.pdf/.docx/.pptx/.md/.txt)，校验存储配额并构建 RAG 索引
+      summary: 上传真实课程文档文件 (.pdf/.docx/.pptx/.md/.txt) 并构建 RAG 索引
       parameters:
         - name: course_id
           in: path
@@ -1346,7 +1531,7 @@ paths:
   /api/v1/teacher/documents/{document_id}:
     delete:
       tags: [TeacherStudio]
-      summary: 删除课程讲义资料、释放课程已用存储配额并从 AI 知识库清理向量切片
+      summary: 删除课程讲义资料并从 AI 知识库清理向量切片
       parameters:
         - name: document_id
           in: path
@@ -1358,11 +1543,14 @@ paths:
   /api/v1/teacher/courses/{course_id}/questions:
     get:
       tags: [TeacherStudio]
-      summary: 查询课程题库列表（支持按审核状态与知识点过滤）
+      summary: 查询课程题库列表（支持按视频、审核状态与知识点过滤）
       parameters:
         - name: course_id
           in: path
           required: true
+          schema: { type: string }
+        - name: video_id
+          in: query
           schema: { type: string }
         - name: review_status
           in: query
@@ -1431,45 +1619,6 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: 题目已删除 }
-
-  /api/v1/teacher/courses/{course_id}/exams:
-    get:
-      tags: [TeacherStudio]
-      summary: 查询课程已创建组卷列表
-      parameters:
-        - name: course_id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200": { description: 试卷列表 }
-    post:
-      tags: [TeacherStudio]
-      summary: 组卷发布测验试卷（支持目标班级、开放起止时间、限时与限次）
-      parameters:
-        - name: course_id
-          in: path
-          required: true
-          schema: { type: string }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/ExamCreateRequest" }
-      responses:
-        "201": { description: 试卷已发布 }
-
-  /api/v1/teacher/exams/{exam_id}:
-    delete:
-      tags: [TeacherStudio]
-      summary: 删除指定试卷
-      parameters:
-        - name: exam_id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200": { description: 试卷已删除 }
 
   /api/v1/teacher/courses/{course_id}/unanswered-questions:
     get:
@@ -1616,6 +1765,20 @@ paths:
       summary: 管理端平台总览看板（区分活跃用户/有行为深度参与用户/总注册账号，聚合六大域指标）
       responses:
         "200": { description: 平台运营与 AI 治理汇总数据 }
+
+  /api/v1/admin/dropout-warnings:
+    get:
+      tags: [AdminGovernance]
+      summary: 查询低进度弃学预警学生明细列表（progress_pct < 20%）
+      parameters:
+        - name: course_id
+          in: query
+          schema: { type: string }
+        - name: class_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: 弃学预警学生名单与课程进度 }
 
   /api/v1/admin/reports/courses.csv:
     get:
@@ -2016,6 +2179,19 @@ paths:
     get:
       tags: [AdminGovernance]
       summary: 查看问题样本队列与 AI 内容抽检记录
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: course_id
+          in: query
+          schema: { type: string }
+        - name: sample_type
+          in: query
+          schema: { type: string }
+        - name: source_reason
+          in: query
+          schema: { type: string }
       responses:
         "200": { description: 问题样本队列 }
     post:
@@ -2045,6 +2221,16 @@ paths:
             schema: { $ref: "#/components/schemas/SampleResolutionRequest" }
       responses:
         "200": { description: 样本已处置闭环 }
+    delete:
+      tags: [AdminGovernance]
+      summary: 删除指定问题样本（同步移除 AI 评测池记录并解除关联消息屏蔽）
+      parameters:
+        - name: sample_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 样本已删除 }
 
   /api/v1/admin/ai-runtime-config:
     get:
@@ -2081,6 +2267,21 @@ paths:
         "201": { description: 公告已发布 }
 
   /api/v1/admin/announcements/{ann_id}:
+    patch:
+      tags: [AdminGovernance]
+      summary: 编辑指定系统公告标题、内容、目标角色或启停状态
+      parameters:
+        - name: ann_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AnnouncementPatchRequest" }
+      responses:
+        "200": { description: 公告已更新 }
     delete:
       tags: [AdminGovernance]
       summary: 删除指定系统公告

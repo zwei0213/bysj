@@ -2,36 +2,15 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { formatSeconds } from '../../api/client'
-import { commonApi } from '../../api/modules/common'
 import { studentApi } from '../../api/modules/student'
+import { formatQuizTitle, formatLocalDateTime } from '../../utils/labels'
 
 const router = useRouter()
 const dashboard = ref(null)
-const courses = ref([])
-const categories = ref([])
-const selectedCategory = ref('')
-const featuredOnly = ref(false)
-const keyword = ref('')
 const loading = ref(true)
 const errorMsg = ref('')
 const hoveredCurveIdx = ref(-1)
-
-const displayedCourses = computed(() => {
-  if (!featuredOnly.value) return courses.value
-  return courses.value.filter((c) => Boolean(c.is_featured))
-})
-
-const categoryOptions = computed(() => {
-  const names = new Set()
-  for (const c of categories.value) {
-    const label = typeof c === 'string' ? c : (c?.name || c?.title || '')
-    if (label) names.add(label)
-  }
-  for (const crs of courses.value) {
-    if (crs.category) names.add(crs.category)
-  }
-  return Array.from(names)
-})
+const showScoreTable = ref(false)
 
 // 原生 SVG 测验成绩趋势图坐标计算 (640 x 180 画布)
 const svgChart = computed(() => {
@@ -57,6 +36,7 @@ const svgChart = computed(() => {
     const y = Math.round((padT + innerH - (score / 100) * innerH) * 10) / 10
     return {
       ...item,
+      title: formatQuizTitle(item.title),
       idx: i,
       score,
       x,
@@ -83,60 +63,16 @@ const activeCurveNode = computed(() => {
   return nodes[nodes.length - 1]
 })
 
-async function loadCategories() {
-  try {
-    const res = await commonApi.fetchCategories()
-    categories.value = res?.items || (Array.isArray(res) ? res : [])
-  } catch {
-    categories.value = []
-  }
-}
-
-async function loadCoursesOnly() {
-  try {
-    const courseRes = await studentApi.fetchCourses({
-      keyword: keyword.value,
-      category: selectedCategory.value,
-      featuredOnly: featuredOnly.value,
-    })
-    courses.value = courseRes.items || []
-  } catch (err) {
-    errorMsg.value = err.message || '筛选课程目录失败'
-  }
-}
-
-async function selectCategory(cat) {
-  selectedCategory.value = cat
-  await loadCoursesOnly()
-}
-
 async function loadAll() {
   loading.value = true
   errorMsg.value = ''
   try {
-    const [dashRes, courseRes] = await Promise.all([
-      studentApi.fetchDashboard(),
-      studentApi.fetchCourses({
-        keyword: keyword.value,
-        category: selectedCategory.value,
-        featuredOnly: featuredOnly.value,
-      }),
-      loadCategories(),
-    ])
-    dashboard.value = dashRes
-    courses.value = courseRes.items || []
+    dashboard.value = await studentApi.fetchDashboard()
   } catch (err) {
-    errorMsg.value = err.message || '加载学习中心数据失败'
+    errorMsg.value = err.message || '加载今日学习数据失败'
   } finally {
     loading.value = false
   }
-}
-
-async function enrollAndOpen(course) {
-  if (!course.is_enrolled) {
-    await studentApi.enrollCourse(course.id)
-  }
-  router.push(`/student/courses/${course.id}`)
 }
 
 function openRecommendation(rec) {
@@ -156,11 +92,30 @@ onMounted(loadAll)
 <template>
   <article class="doc-page">
     <header class="doc-header">
-      <div class="section-label">个人学习总览</div>
-      <h1 class="doc-display" style="margin-top: 6px;">学习中心</h1>
-      <p class="doc-subtitle">
-        跟踪个人阅读与视频修读进度，查看基于历史薄弱点实时计算的复习建议，并进入已发布的课程知识文档。
-      </p>
+      <div class="section-header" style="margin-bottom: 0;">
+        <div>
+          <h1 class="doc-display">今日学习</h1>
+          <p class="doc-subtitle" style="margin-top: 6px;">聚焦当前在修课程与优先复习建议；选修新课程请前往「选课中心」。</p>
+        </div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button
+            v-if="dashboard?.unmastered_wrong_count"
+            type="button"
+            class="btn btn-outline btn-sm"
+            @click="router.push('/student/wrong-book')"
+          >
+            错题本（{{ dashboard.unmastered_wrong_count }} 道待掌握）
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="dashboard?.enrolled_courses?.length ? 'btn-outline' : 'btn-primary'"
+            @click="router.push('/student/catalog')"
+          >
+            前往选课中心 →
+          </button>
+        </div>
+      </div>
     </header>
 
     <div v-if="errorMsg" class="callout callout-danger doc-section" role="alert">
@@ -168,18 +123,16 @@ onMounted(loadAll)
       <span>{{ errorMsg }}</span>
     </div>
 
-    <p v-if="loading" class="muted-text doc-section">正在同步个人学习记录与课程目录...</p>
+    <div v-if="loading" class="hub-skeleton-wrap doc-section">
+      <div class="prop-grid">
+        <div v-for="i in 4" :key="i" class="skeleton-box" style="height: 86px;"></div>
+      </div>
+      <div class="skeleton-box" style="height: 220px;"></div>
+    </div>
 
-    <template v-else>
-      <!-- 1. 个人学情属性条 -->
-      <section v-if="dashboard" class="doc-section">
-        <div class="section-header">
-          <h2 class="section-title">个人学情摘要</h2>
-          <button type="button" class="btn btn-link" @click="router.push('/student/wrong-book')">
-            打开错题本（{{ dashboard.unmastered_wrong_count }} 道待掌握）→
-          </button>
-        </div>
-
+    <template v-else-if="dashboard">
+      <!-- 1. 核心学情指标条 -->
+      <section class="doc-section">
         <div class="prop-grid">
           <div class="prop-cell">
             <div class="label-text">专注学习时长</div>
@@ -194,52 +147,69 @@ onMounted(loadAll)
             <div class="prop-val">{{ dashboard.enrolled_courses?.length || 0 }} <small>门</small></div>
           </div>
           <div class="prop-cell">
-            <div class="label-text">待复习薄弱点</div>
+            <div class="label-text">待巩固薄弱点</div>
             <div class="prop-val">{{ dashboard.weak_knowledge_points?.length || 0 }} <small>个</small></div>
           </div>
         </div>
 
         <div v-if="dashboard.weak_knowledge_points?.length" class="weak-strip">
-          <span class="label-text">薄弱知识点：</span>
-          <span v-for="wp in dashboard.weak_knowledge_points" :key="wp" class="badge">{{ wp }}</span>
+          <span class="label-text">重点关注知识点：</span>
+          <span v-for="wp in dashboard.weak_knowledge_points" :key="wp" class="badge badge-warning">{{ wp }}</span>
+        </div>
+      </section>
+
+      <!-- 2. 正在修读的课程（第一落点） -->
+      <section class="doc-section">
+        <div class="section-header">
+          <h2 class="section-title">继续学习</h2>
+          <button type="button" class="btn btn-link btn-sm" @click="router.push('/student/catalog')">
+            浏览全部课程 →
+          </button>
         </div>
 
-        <!-- 在修课程修读进度列表 -->
-        <div v-if="dashboard.enrolled_courses?.length" class="enrolled-block">
-          <div class="label-text" style="margin-bottom: 8px;">正在修读的课程进度</div>
-          <div class="enrolled-grid">
-            <div v-for="ec in dashboard.enrolled_courses" :key="ec.course_id" class="card enrolled-card">
-              <div class="enrolled-head">
-                <div>
-                  <div class="enrolled-title">{{ ec.title }}</div>
-                  <span v-if="ec.category" class="badge" style="margin-top: 4px;">{{ ec.category }}</span>
-                </div>
-                <button
-                  type="button"
-                  class="btn btn-primary btn-sm"
-                  @click="router.push(`/student/courses/${ec.course_id}`)"
-                >
-                  继续学习 →
-                </button>
+        <div v-if="dashboard.enrolled_courses?.length" class="enrolled-grid">
+          <div v-for="(ec, idx) in dashboard.enrolled_courses" :key="ec.course_id" class="card enrolled-card">
+            <div class="enrolled-head">
+              <div>
+                <div class="enrolled-title">{{ ec.title }}</div>
+                <span v-if="ec.category" class="badge badge-link" style="margin-top: 8px;">{{ ec.category }}</span>
               </div>
-              <div class="enrolled-progress-row">
-                <div class="ink-meter" style="flex: 1;">
-                  <div class="ink-meter-fill" :style="{ width: `${Math.min(100, Math.max(0, Number(ec.progress_pct || 0)))}%` }"></div>
-                </div>
-                <span class="pct-text">{{ Math.round(Number(ec.progress_pct || 0)) }}%</span>
-              </div>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="idx === 0 ? 'btn-primary' : 'btn-outline'"
+                @click="router.push(`/student/courses/${ec.course_id}`)"
+              >
+                继续学习 →
+              </button>
             </div>
+            <div class="enrolled-progress-row">
+              <div class="ink-meter" style="flex: 1;">
+                <div class="ink-meter-fill" :style="{ width: `${Math.min(100, Math.max(0, Number(ec.progress_pct || 0)))}%` }"></div>
+              </div>
+              <span class="pct-text">{{ Math.round(Number(ec.progress_pct || 0)) }}%</span>
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="empty-state">
+          <div class="empty-state-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <div class="empty-state-title">尚未加入任何课程</div>
+          <p class="empty-state-desc">前往选课中心挑选感兴趣的课程，即可解锁视频章节提纲、AI 溯源助教与个性化练习。</p>
+          <div class="empty-state-actions">
+            <button type="button" class="btn btn-primary" @click="router.push('/student/catalog')">
+              前往选课中心挑选第一门课 →
+            </button>
           </div>
         </div>
       </section>
 
-      <!-- 2. 个性化学习推荐块列表 -->
-      <section v-if="dashboard?.recommendations?.length" class="doc-section">
+      <!-- 3. 个性化学习推荐块列表 -->
+      <section v-if="dashboard.recommendations?.length" class="doc-section">
         <div class="section-header">
-          <div>
-            <h2 class="section-title">个性化复习建议</h2>
-            <div class="label-text">依据错题本薄弱知识点与近期智能助教提问实时排序</div>
-          </div>
+          <h2 class="section-title">个性化复习建议</h2>
         </div>
 
         <div class="block-list">
@@ -255,27 +225,29 @@ onMounted(loadAll)
             <div class="block-body">
               <div class="rec-head">
                 <span class="rec-title">{{ rec.title }}</span>
-                <span class="badge">{{ rec.priority_tag }} · {{ Math.round(rec.score * 100) }}%</span>
+                <span class="badge badge-link">{{ rec.priority_tag }} · {{ Math.round(rec.score * 100) }}%</span>
               </div>
-              <div class="muted-text" style="font-size: 13px;">{{ rec.reason }}</div>
-              <span class="jump-link">跳转至 {{ formatSeconds(rec.start_sec) }} 开始阅读 →</span>
+              <div class="muted-text" style="font-size: 13px; margin-top: 3px;">{{ rec.reason }}</div>
+              <span class="jump-link" style="display: inline-block; margin-top: 6px;">跳转至 {{ formatSeconds(rec.start_sec) }} 开始阅读 →</span>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 3. 测验成绩趋势折线图 (原生内联 SVG) + 明细表 -->
-      <section v-if="dashboard?.quiz_score_curve?.length" class="doc-section">
+      <!-- 4. 测验成绩趋势折线图（明细表默认折叠） -->
+      <section v-if="dashboard.quiz_score_curve?.length" class="doc-section">
         <div class="section-header">
-          <div>
-            <h2 class="section-title">测验成绩趋势曲线</h2>
-            <div class="label-text">悬停圆点查看各场测验得分与时间轨迹</div>
+          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <h2 class="section-title">测验成绩趋势</h2>
+            <div v-if="activeCurveNode" class="curve-tooltip">
+              <span class="badge badge-link">{{ activeCurveNode.score }} 分</span>
+              <span class="curve-tip-title">{{ activeCurveNode.title }}</span>
+              <span class="label-text">{{ activeCurveNode.shortDate }}</span>
+            </div>
           </div>
-          <div v-if="activeCurveNode" class="curve-tooltip">
-            <span class="badge badge-link">{{ activeCurveNode.score }} 分</span>
-            <span class="curve-tip-title">{{ activeCurveNode.title }}</span>
-            <span class="label-text">{{ activeCurveNode.shortDate }}</span>
-          </div>
+          <button type="button" class="btn btn-sm btn-outline" @click="showScoreTable = !showScoreTable">
+            {{ showScoreTable ? '收起明细表' : `查看明细 (${dashboard.quiz_score_curve.length})` }}
+          </button>
         </div>
 
         <div class="card surface-white chart-card">
@@ -285,14 +257,20 @@ onMounted(loadAll)
             role="img"
             aria-label="近期测验成绩折线趋势图"
           >
-            <!-- 水平刻度网格线 -->
+            <defs>
+              <linearGradient id="scoreAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--brand-600)" stop-opacity="0.16" />
+                <stop offset="100%" stop-color="var(--brand-600)" stop-opacity="0.01" />
+              </linearGradient>
+            </defs>
+
             <g v-for="tk in svgChart.yTicks" :key="tk.val">
               <line
                 :x1="svgChart.padL"
                 :x2="svgChart.W - svgChart.padR"
                 :y1="tk.y"
                 :y2="tk.y"
-                stroke="#e9e7e4"
+                stroke="var(--color-hairline)"
                 stroke-dasharray="3 3"
               />
               <text
@@ -305,25 +283,22 @@ onMounted(loadAll)
               </text>
             </g>
 
-            <!-- 面积渐变衬底 -->
             <polygon
               v-if="svgChart.areaPolygon"
               :points="svgChart.areaPolygon"
-              fill="rgba(46, 170, 220, 0.08)"
+              fill="url(#scoreAreaGrad)"
             />
 
-            <!-- 折线主干 -->
             <polyline
               v-if="svgChart.nodes.length > 1"
               :points="svgChart.polyline"
               fill="none"
-              stroke="#37352f"
-              stroke-width="2"
+              stroke="var(--color-ink)"
+              stroke-width="2.2"
               stroke-linecap="round"
               stroke-linejoin="round"
             />
 
-            <!-- 数据节点与交互热区 -->
             <g
               v-for="pt in svgChart.nodes"
               :key="pt.session_id"
@@ -336,16 +311,16 @@ onMounted(loadAll)
               <circle
                 :cx="pt.x"
                 :cy="pt.y"
-                :r="hoveredCurveIdx === pt.idx ? 6 : 4"
-                :fill="hoveredCurveIdx === pt.idx ? '#2eaadc' : '#ffffff'"
-                stroke="#37352f"
+                :r="hoveredCurveIdx === pt.idx ? 6 : 4.5"
+                :fill="hoveredCurveIdx === pt.idx ? 'var(--brand-600)' : 'var(--surface-white-page)'"
+                stroke="var(--color-ink)"
                 stroke-width="2"
               >
-                <title>{{ pt.title }}：{{ pt.score }} 分{{ pt.submitted_at ? `（${String(pt.submitted_at).replace('T', ' ').slice(0, 16)}）` : '' }}</title>
+                <title>{{ pt.title }}：{{ pt.score }} 分{{ pt.submitted_at ? `（${formatLocalDateTime(pt.submitted_at)}）` : '' }}</title>
               </circle>
               <text
                 :x="pt.x"
-                :y="pt.y - 9"
+                :y="pt.y - 10"
                 text-anchor="middle"
                 class="svg-val-text"
               >
@@ -363,21 +338,21 @@ onMounted(loadAll)
           </svg>
         </div>
 
-        <div class="table-scroll" style="margin-top: 12px;">
+        <div v-if="showScoreTable" class="table-scroll" style="margin-top: 12px;">
           <table class="data-table">
             <thead>
               <tr>
                 <th>测验场次</th>
                 <th>交卷时间</th>
-                <th>得分</th>
+                <th class="num-col">得分</th>
                 <th>掌握度示意</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="s in dashboard.quiz_score_curve" :key="s.session_id">
-                <td>{{ s.title }}</td>
-                <td class="label-text">{{ s.submitted_at ? String(s.submitted_at).replace('T', ' ').slice(0, 16) : '—' }}</td>
-                <td><strong>{{ s.score }}</strong> 分</td>
+                <td>{{ formatQuizTitle(s.title) }}</td>
+                <td class="label-text">{{ s.submitted_at ? formatLocalDateTime(s.submitted_at) : '—' }}</td>
+                <td class="num-col"><strong>{{ s.score }}</strong> 分</td>
                 <td style="width: 160px;">
                   <div class="ink-meter">
                     <div class="ink-meter-fill" :style="{ width: `${Math.max(4, s.score)}%` }"></div>
@@ -388,107 +363,27 @@ onMounted(loadAll)
           </table>
         </div>
       </section>
-
-      <!-- 4. 课程目录文档块列表（支持分类导航 + 精品筛选 + 封面渲染） -->
-      <section class="doc-section">
-        <div class="section-header">
-          <h2 class="section-title">课程目录</h2>
-          <div class="catalog-controls">
-            <label class="chk-featured">
-              <input type="checkbox" v-model="featuredOnly" @change="loadCoursesOnly" />
-              <span>仅看精品推荐课</span>
-            </label>
-            <div class="search-box">
-              <input
-                v-model="keyword"
-                class="inline-input"
-                placeholder="搜索课程名称..."
-                @keyup.enter="loadCoursesOnly"
-              />
-              <button type="button" class="btn btn-sm" @click="loadCoursesOnly">查询</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- 分类导航筛选标签栏 -->
-        <div v-if="categoryOptions.length" class="tabs-bar category-tabs">
-          <button
-            type="button"
-            class="tab-pill"
-            :class="{ active: selectedCategory === '' }"
-            @click="selectCategory('')"
-          >
-            全部分类
-          </button>
-          <button
-            v-for="cat in categoryOptions"
-            :key="cat"
-            type="button"
-            class="tab-pill"
-            :class="{ active: selectedCategory === cat }"
-            @click="selectCategory(cat)"
-          >
-            {{ cat }}
-          </button>
-        </div>
-
-        <div class="block-list" v-if="displayedCourses.length">
-          <div
-            v-for="c in displayedCourses"
-            :key="c.id"
-            class="block-row course-row"
-            tabindex="0"
-            @click="enrollAndOpen(c)"
-            @keydown.enter="enrollAndOpen(c)"
-          >
-            <span class="block-handle" aria-hidden="true">⋮⋮</span>
-
-            <!-- 课程封面图或学术色带 -->
-            <img
-              v-if="c.cover_url"
-              :src="c.cover_url"
-              :alt="c.title"
-              class="course-cover-thumb"
-            />
-            <span
-              v-else
-              class="course-color-bar"
-              :style="{ backgroundColor: c.cover_color || '#37352f' }"
-              aria-hidden="true"
-            ></span>
-
-            <div class="block-body">
-              <div class="course-head">
-                <div>
-                  <span class="course-title">{{ c.title }}</span>
-                  <span v-if="c.subtitle" class="muted-text" style="margin-left: 8px; font-size: 13px;">{{ c.subtitle }}</span>
-                </div>
-                <div class="course-badges">
-                  <span class="badge">{{ c.category }}</span>
-                  <span v-if="c.is_featured" class="badge badge-link">精品推荐</span>
-                </div>
-              </div>
-              <p v-if="c.description" class="course-desc">{{ c.description }}</p>
-              <div class="course-meta">
-                <span class="label-text">授课教师：{{ c.teacher_name }}</span>
-                <span class="jump-link">{{ c.is_enrolled ? '进入课程文档 →' : '选修并打开 →' }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <p v-else class="muted-text">未匹配到符合当前分类或筛选条件的已上架课程。</p>
-      </section>
     </template>
   </article>
 </template>
 
 <style scoped>
+.hub-skeleton-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
 .prop-val {
-  margin-top: var(--spacing-4);
-  font-size: var(--text-heading);
+  margin-top: var(--spacing-8);
+  display: flex;
+  align-items: baseline; /* Baseline alignment for mixed sizes (§4.4) */
+  gap: var(--spacing-4);
+  font-size: var(--text-xl);
   font-weight: var(--font-weight-semibold);
-  line-height: var(--leading-heading);
+  line-height: 1.2;
+  color: var(--color-ink);
+  font-variant-numeric: tabular-nums;
 }
 
 .prop-val small {
@@ -502,54 +397,59 @@ onMounted(loadAll)
   align-items: center;
   gap: var(--spacing-8);
   flex-wrap: wrap;
-  margin-top: var(--spacing-12);
-}
-
-.enrolled-block {
-  margin-top: var(--spacing-24);
+  margin-top: var(--spacing-16);
 }
 
 .enrolled-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  gap: var(--spacing-12);
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: var(--spacing-16);
 }
 
 .enrolled-card {
   background-color: var(--surface-white-page);
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-12);
+  gap: var(--spacing-16);
+  padding: var(--spacing-20);
+}
+
+.enrolled-card:hover {
+  border-color: var(--color-border-strong);
+  box-shadow: var(--shadow-card-hover);
 }
 
 .enrolled-head {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: var(--spacing-8);
+  gap: var(--spacing-12);
 }
 
 .enrolled-title {
   font-weight: var(--font-weight-semibold);
-  font-size: var(--text-body);
+  font-size: var(--text-body-lg);
+  color: var(--color-ink);
 }
 
 .enrolled-progress-row {
   display: flex;
   align-items: center;
-  gap: var(--spacing-8);
+  gap: var(--spacing-12);
 }
 
 .pct-text {
   font-family: var(--font-mono);
   font-size: var(--text-label);
-  color: var(--color-ink-secondary);
-  min-width: 34px;
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-ink);
+  min-width: 38px;
   text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .chart-card {
-  padding: var(--spacing-12) var(--spacing-16);
+  padding: var(--spacing-16) var(--spacing-20);
 }
 
 .score-svg {
@@ -559,15 +459,15 @@ onMounted(loadAll)
 }
 
 .svg-axis-text {
-  font-size: 11px;
-  fill: rgba(55, 53, 47, 0.55);
+  font-size: var(--text-xs);
+  fill: var(--color-ink-muted);
   font-family: var(--font-mono);
 }
 
 .svg-val-text {
-  font-size: 11px;
-  font-weight: 600;
-  fill: #37352f;
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  fill: var(--color-ink);
   font-family: var(--font-mono);
 }
 
@@ -577,65 +477,21 @@ onMounted(loadAll)
 
 .curve-tooltip {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline; /* Mixed font sizes baseline-aligned (§4.4) */
   gap: var(--spacing-8);
   flex-wrap: wrap;
 }
 
 .curve-tip-title {
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: var(--font-weight-medium);
 }
 
-.catalog-controls {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-12);
-  flex-wrap: wrap;
-}
-
-.chk-featured {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-4);
-  font-size: var(--text-label);
-  color: var(--color-ink-secondary);
+.rec-row {
   cursor: pointer;
 }
 
-.category-tabs {
-  margin-bottom: var(--spacing-16);
-}
-
-.rec-row,
-.course-row {
-  cursor: pointer;
-  padding-top: var(--spacing-12);
-  padding-bottom: var(--spacing-12);
-  border-bottom: 1px solid var(--color-hairline);
-  border-radius: var(--radius-cards);
-}
-
-.course-cover-thumb {
-  width: 76px;
-  height: 52px;
-  object-fit: cover;
-  border-radius: var(--radius-cards);
-  border: 1px solid var(--color-hairline);
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.course-color-bar {
-  width: 4px;
-  align-self: stretch;
-  min-height: 44px;
-  border-radius: var(--radius-cards);
-  flex-shrink: 0;
-}
-
-.rec-head,
-.course-head {
+.rec-head {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
@@ -643,28 +499,9 @@ onMounted(loadAll)
   flex-wrap: wrap;
 }
 
-.rec-title,
-.course-title {
+.rec-title {
   font-size: var(--text-body-lg);
-  font-weight: var(--font-weight-medium);
-}
-
-.course-badges {
-  display: flex;
-  gap: var(--spacing-4);
-  flex-wrap: wrap;
-}
-
-.course-desc {
-  margin: var(--spacing-4) 0 var(--spacing-8);
-  color: var(--color-ink-secondary);
-}
-
-.course-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--spacing-8);
+  font-weight: var(--font-weight-semibold);
 }
 
 .jump-link {
@@ -676,24 +513,14 @@ onMounted(loadAll)
 .ink-meter {
   height: 6px;
   background-color: var(--color-hover-grey);
-  border-radius: var(--radius-cards);
+  border-radius: var(--radius-pills);
   overflow: hidden;
 }
 
 .ink-meter-fill {
   height: 100%;
-  background-color: var(--color-ink);
-  transition: width 200ms ease;
-}
-
-.search-box {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-4);
-  border-bottom: 1px solid var(--color-hairline);
-}
-
-.search-box .inline-input {
-  width: 180px;
+  border-radius: var(--radius-pills);
+  background-color: var(--brand-600);
+  transition: width 220ms ease;
 }
 </style>

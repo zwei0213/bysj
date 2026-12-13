@@ -1,16 +1,33 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { adminApi } from '../../api/modules/admin'
 import AdminOverviewPanel from './panels/AdminOverviewPanel.vue'
 import AdminAiOpsPanel from './panels/AdminAiOpsPanel.vue'
 import AdminAiQualityPanel from './panels/AdminAiQualityPanel.vue'
+import AdminAiSettingsPanel from './panels/AdminAiSettingsPanel.vue'
 import AdminCourseGovPanel from './panels/AdminCourseGovPanel.vue'
 import AdminOrgUsersPanel from './panels/AdminOrgUsersPanel.vue'
 import AdminSystemOpsPanel from './panels/AdminSystemOpsPanel.vue'
 
-const activeDomain = ref('overview') // overview | ai_ops | ai_quality | courses | org_users | system_ops
+const route = useRoute()
+const router = useRouter()
+const VALID_DOMAINS = new Set(['overview', 'org_users', 'courses', 'ai_ops', 'ai_quality', 'ai_settings', 'system_ops'])
+const DOMAIN_TITLES = {
+  overview: '数据总览与报表',
+  org_users: '账号 · 组织 · 权限',
+  courses: '课程与分类治理',
+  ai_ops: '智能任务监控',
+  ai_quality: '质检抽检与纠偏',
+  ai_settings: '模型与安全设置',
+  system_ops: '公告 · 工单 · 审计',
+}
+
+const initialDomain = String(route.query.domain || 'overview')
+const activeDomain = ref(VALID_DOMAINS.has(initialDomain) ? initialDomain : 'overview')
 const notice = ref('')
 const loading = ref(true)
+const tabLoading = ref(false)
 const errorMsg = ref('')
 
 const overview = ref(null)
@@ -30,10 +47,15 @@ const runtimeConfig = ref({
 const tickets = ref([])
 const auditLogs = ref([])
 
+const loadedTabs = ref(new Set())
+let flashTimer = null
+
 function flash(msg) {
   notice.value = msg
-  setTimeout(() => {
+  if (flashTimer) clearTimeout(flashTimer)
+  flashTimer = setTimeout(() => {
     if (notice.value === msg) notice.value = ''
+    flashTimer = null
   }, 3200)
 }
 
@@ -51,60 +73,120 @@ async function quickExport(format) {
   }
 }
 
-async function loadAllGovernanceData() {
-  loading.value = true
+async function loadDomainData(domain, { force = false } = {}) {
+  if (!force && loadedTabs.value.has(domain)) return
+  const isInitialOverview = domain === 'overview' && !overview.value
+  if (isInitialOverview) loading.value = true
+  else tabLoading.value = true
   errorMsg.value = ''
+
   try {
-    const [ov, us, og, cs, jb, ix, sp, rc, tk, au] = await Promise.all([
-      adminApi.fetchOverview(),
-      adminApi.fetchUsers(),
-      adminApi.fetchOrganizations(),
-      adminApi.fetchCourses(),
-      adminApi.fetchAiJobs(),
-      adminApi.fetchAiIndexes(),
-      adminApi.fetchFeedbackSamples(),
-      adminApi.fetchAiRuntimeConfig(),
-      adminApi.fetchTickets(),
-      adminApi.fetchAuditLogs(),
-    ])
-    overview.value = ov
-    users.value = us.items || []
-    orgs.value = og.items || []
-    courses.value = cs.items || []
-    aiJobs.value = jb.items || []
-    aiIndexes.value = ix.items || []
-    samples.value = sp.items || []
-    runtimeConfig.value = rc
-    tickets.value = tk.items || []
-    auditLogs.value = au.items || []
+    if (domain === 'overview') {
+      const [ov, cs, og] = await Promise.all([
+        adminApi.fetchOverview(),
+        adminApi.fetchCourses(),
+        adminApi.fetchOrganizations(),
+      ])
+      overview.value = ov
+      courses.value = cs.items || []
+      orgs.value = og.items || []
+    } else if (domain === 'org_users') {
+      const [us, og] = await Promise.all([
+        adminApi.fetchUsers(),
+        adminApi.fetchOrganizations(),
+      ])
+      users.value = us.items || []
+      orgs.value = og.items || []
+    } else if (domain === 'courses') {
+      const cs = await adminApi.fetchCourses()
+      courses.value = cs.items || []
+    } else if (domain === 'ai_ops') {
+      const [jb, ix, cs, ov] = await Promise.all([
+        adminApi.fetchAiJobs(),
+        adminApi.fetchAiIndexes(),
+        courses.value.length && !force ? Promise.resolve({ items: courses.value }) : adminApi.fetchCourses(),
+        overview.value && !force ? Promise.resolve(overview.value) : adminApi.fetchOverview(),
+      ])
+      aiJobs.value = jb.items || []
+      aiIndexes.value = ix.items || []
+      courses.value = cs.items || []
+      overview.value = ov
+    } else if (domain === 'ai_quality') {
+      const [sp, cs] = await Promise.all([
+        adminApi.fetchFeedbackSamples(),
+        courses.value.length && !force ? Promise.resolve({ items: courses.value }) : adminApi.fetchCourses(),
+      ])
+      samples.value = sp.items || []
+      courses.value = cs.items || []
+    } else if (domain === 'ai_settings') {
+      runtimeConfig.value = await adminApi.fetchAiRuntimeConfig()
+    } else if (domain === 'system_ops') {
+      const [tk, au] = await Promise.all([
+        adminApi.fetchTickets(),
+        adminApi.fetchAuditLogs(),
+      ])
+      tickets.value = tk.items || []
+      auditLogs.value = au.items || []
+    }
+    loadedTabs.value.add(domain)
   } catch (err) {
     errorMsg.value = err.message || '加载治理中枢数据失败'
   } finally {
     loading.value = false
+    tabLoading.value = false
   }
 }
 
-onMounted(loadAllGovernanceData)
+async function switchDomain(domain, syncUrl = true) {
+  if (!VALID_DOMAINS.has(domain)) return
+  activeDomain.value = domain
+  if (syncUrl && route.query.domain !== domain) {
+    router.replace({ path: '/admin', query: { ...route.query, domain } })
+  }
+  await loadDomainData(domain)
+}
+
+watch(
+  () => route.query.domain,
+  (val) => {
+    const next = String(val || 'overview')
+    if (VALID_DOMAINS.has(next) && activeDomain.value !== next) {
+      switchDomain(next, false)
+    }
+  }
+)
+
+async function refreshActiveDomain() {
+  loadedTabs.value.delete('overview')
+  await loadDomainData(activeDomain.value, { force: true })
+}
+
+onMounted(() => loadDomainData(activeDomain.value))
+onUnmounted(() => {
+  if (flashTimer) {
+    clearTimeout(flashTimer)
+    flashTimer = null
+  }
+})
 </script>
 
 <template>
   <article class="doc-page">
     <header class="doc-header">
-      <div class="section-label">平台运营与智能治理中心</div>
-      <div class="section-header" style="margin-top: 6px; margin-bottom: 0;">
-        <h1 class="doc-display">运营与智能治理中枢</h1>
-        <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-          <button type="button" class="btn btn-primary btn-sm" @click="quickExport('xlsx')">
-            导出电子表格
+      <div class="section-header" style="margin-bottom: 0;">
+        <div>
+          <div class="label-text">运营与智能治理中枢</div>
+          <h1 class="doc-display" style="margin-top: 4px;">{{ DOMAIN_TITLES[activeDomain] || '运营与智能治理中枢' }}</h1>
+        </div>
+        <div v-if="activeDomain === 'overview'" style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button type="button" class="btn btn-outline btn-sm" @click="quickExport('xlsx')">
+            快速导出电子表格
           </button>
-          <button type="button" class="btn btn-outline btn-sm" @click="quickExport('csv')">
-            导出纯文本报表
+          <button type="button" class="btn btn-sm" @click="quickExport('csv')">
+            快速导出纯文本
           </button>
         </div>
       </div>
-      <p class="doc-subtitle">
-        覆盖组织与教师资质审批、课程上架与分类治理、智能异步任务监控、按比例随机抽检回流及系统健康探针。
-      </p>
     </header>
 
     <div v-if="errorMsg" class="callout callout-danger doc-section" role="alert">
@@ -117,28 +199,12 @@ onMounted(loadAllGovernanceData)
       <span>{{ notice }}</span>
     </div>
 
-    <div class="tabs-bar">
-      <button type="button" class="tab-pill" :class="{ active: activeDomain === 'overview' }" @click="activeDomain = 'overview'">
-        数据总览与报表
-      </button>
-      <button type="button" class="tab-pill" :class="{ active: activeDomain === 'org_users' }" @click="activeDomain = 'org_users'">
-        账号 · 组织 · 权限
-      </button>
-      <button type="button" class="tab-pill" :class="{ active: activeDomain === 'courses' }" @click="activeDomain = 'courses'">
-        课程与分类治理
-      </button>
-      <button type="button" class="tab-pill" :class="{ active: activeDomain === 'ai_ops' }" @click="activeDomain = 'ai_ops'">
-        智能任务监控
-      </button>
-      <button type="button" class="tab-pill" :class="{ active: activeDomain === 'ai_quality' }" @click="activeDomain = 'ai_quality'">
-        智能质量与安全
-      </button>
-      <button type="button" class="tab-pill" :class="{ active: activeDomain === 'system_ops' }" @click="activeDomain = 'system_ops'">
-        状态 · 公告 · 工单 · 审计
-      </button>
+    <div v-if="(loading && !overview) || (tabLoading && !loadedTabs.has(activeDomain))" style="display: flex; flex-direction: column; gap: 16px;">
+      <div class="prop-grid">
+        <div v-for="i in 4" :key="i" class="skeleton-box" style="height: 86px;"></div>
+      </div>
+      <div class="skeleton-box" style="height: 220px;"></div>
     </div>
-
-    <p v-if="loading && !overview" class="muted-text">正在聚合全站运营与智能服务遥测指标...</p>
 
     <template v-else>
       <AdminOverviewPanel
@@ -156,32 +222,37 @@ onMounted(loadAllGovernanceData)
         :courses="courses"
         :telemetry="overview?.ai_usage_telemetry"
         @notify="flash"
-        @refresh="loadAllGovernanceData"
+        @refresh="refreshActiveDomain"
       />
 
       <AdminAiQualityPanel
         v-else-if="activeDomain === 'ai_quality'"
         :samples="samples"
         :courses="courses"
+        @notify="flash"
+        @refresh="refreshActiveDomain"
+      />
+
+      <AdminAiSettingsPanel
+        v-else-if="activeDomain === 'ai_settings'"
         :initial-runtime-config="runtimeConfig"
         @notify="flash"
-        @refresh="loadAllGovernanceData"
+        @refresh="refreshActiveDomain"
       />
 
       <AdminCourseGovPanel
         v-else-if="activeDomain === 'courses'"
         :courses="courses"
         @notify="flash"
-        @refresh="loadAllGovernanceData"
+        @refresh="refreshActiveDomain"
       />
 
       <AdminOrgUsersPanel
         v-else-if="activeDomain === 'org_users'"
         :users="users"
         :orgs="orgs"
-        :courses="courses"
         @notify="flash"
-        @refresh="loadAllGovernanceData"
+        @refresh="refreshActiveDomain"
       />
 
       <AdminSystemOpsPanel
@@ -189,7 +260,7 @@ onMounted(loadAllGovernanceData)
         :tickets="tickets"
         :audit-logs="auditLogs"
         @notify="flash"
-        @refresh="loadAllGovernanceData"
+        @refresh="refreshActiveDomain"
       />
     </template>
   </article>

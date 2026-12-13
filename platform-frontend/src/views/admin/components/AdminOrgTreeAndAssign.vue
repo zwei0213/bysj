@@ -65,14 +65,19 @@ const orgTreeNodes = computed(() => {
 
 async function createOrg() {
   if (!newOrg.value.name.trim()) return
-  await adminApi.createOrganization({
-    name: newOrg.value.name.trim(),
-    org_type: newOrg.value.org_type,
-    parent_id: newOrg.value.parent_id || null,
-  })
-  newOrg.value = { name: '', org_type: 'class', parent_id: '' }
-  emit('notify', '组织架构节点已创建。')
-  emit('refresh')
+  emit('error', '')
+  try {
+    await adminApi.createOrganization({
+      name: newOrg.value.name.trim(),
+      org_type: newOrg.value.org_type,
+      parent_id: newOrg.value.parent_id || null,
+    })
+    newOrg.value = { name: '', org_type: 'class', parent_id: '' }
+    emit('notify', '组织架构节点已创建。')
+    emit('refresh')
+  } catch (err) {
+    emit('error', err.message || '创建组织节点失败')
+  }
 }
 
 function startEditOrg(o) {
@@ -82,10 +87,15 @@ function startEditOrg(o) {
 
 async function saveEditOrg(o) {
   if (!editOrgName.value.trim()) return
-  await adminApi.patchOrganization(o.id, { name: editOrgName.value.trim() })
-  editingOrgId.value = ''
-  emit('notify', '组织节点名称已更新。')
-  emit('refresh')
+  emit('error', '')
+  try {
+    await adminApi.patchOrganization(o.id, { name: editOrgName.value.trim() })
+    editingOrgId.value = ''
+    emit('notify', '组织节点名称已更新。')
+    emit('refresh')
+  } catch (err) {
+    emit('error', err.message || '更新组织节点名称失败')
+  }
 }
 
 async function removeOrg(o) {
@@ -155,10 +165,7 @@ onMounted(loadStudioCoursesWithClasses)
     <!-- 组织架构层级树 -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">组织架构层级树</h2>
-          <div class="label-text">按 院系 / 部门 → 年级 / 专业 → 行政教学班 建立树形归属</div>
-        </div>
+        <h2 class="section-title">组织架构层级树</h2>
       </div>
 
       <div class="inline-create">
@@ -204,10 +211,7 @@ onMounted(loadStudioCoursesWithClasses)
     <!-- 学生批量分班调配 -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">学生批量分班调配</h2>
-          <div class="label-text">将所选学生批量划入指定课程教学班与学习小组</div>
-        </div>
+        <h2 class="section-title">学生批量分班调配</h2>
       </div>
 
       <div class="card form-col">
@@ -237,7 +241,7 @@ onMounted(loadStudioCoursesWithClasses)
           </div>
         </div>
 
-        <input v-model="assignForm.group_name" class="input" placeholder="选填：统一分配学习小组名称（如：第一研讨组）..." />
+        <input v-model="assignForm.group_name" class="input" placeholder="选填：统一分配学习小组名称..." />
 
         <div v-if="studentUsers.length" class="student-pick-grid">
           <label v-for="stu in studentUsers" :key="stu.id" class="stu-chk">

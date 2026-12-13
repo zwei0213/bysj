@@ -1,99 +1,82 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
-import { formatStatus, formatSampleType, formatSourceReason } from '../../../utils/labels'
+import { formatSampleType, formatSourceReason, formatLocalDateTime } from '../../../utils/labels'
 
 const props = defineProps({
   samples: { type: Array, required: true },
-  initialRuntimeConfig: { type: Object, required: true },
   courses: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['notify', 'refresh'])
 
 // 1. 按比例随机抽检真实生成记录
 const drawForm = ref({
-  sample_type: 'all', // all | tutor_reply | outline | question
+  sample_type: 'all',
   ratio_pct: 20,
   course_id: '',
 })
 const drawingSamples = ref(false)
 const drawnRecords = ref([])
 
-// 2. 问题样本队列本地可编辑副本（修正标准答案 + 复核批注）
+// 2. 问题样本队列筛选、折叠展开与编辑态
 const localSamples = ref([])
+const activeTab = ref('pending') // pending | resolved | blocked | all
+const filterCourseId = ref('')
+const filterType = ref('all')
+const filterReason = ref('')
+const expandedIds = ref(new Set())
+const editingId = ref('')
+const showManualModal = ref(false)
 
-// 3. 手工录入问题样本（含 sample_type 与 course_id 下拉）
+// 3. 手工登记纠偏样本（弹窗）
 const spotCheck = ref({
   course_id: '',
   sample_type: 'tutor_reply',
   input_text: '',
   model_output: '',
+  corrected_output: '',
   admin_note: '',
 })
 
-// 4. 运行时策略配置（模型通道 + 接口地址/模型名/密钥 + 学生/教师限流配额 + 安全词库 + 二期开关）
-const localConfig = ref({
-  active_provider: 'local',
-  confidence_threshold: 0.28,
-  student_rate_limit: 30,
-  teacher_rate_limit: 60,
-  feature_flags: {},
-  openai_base_url: 'https://api.openai.com/v1',
-  openai_api_key_input: '',
-  openai_api_key_masked: '',
-  has_openai_api_key: false,
-  openai_model: 'gpt-4o-mini',
-  openai_embedding_model: '',
-  gemini_api_key_input: '',
-  gemini_api_key_masked: '',
-  has_gemini_api_key: false,
-  gemini_model: 'gemini-2.5-flash',
-  gemini_embedding_model: 'text-embedding-004',
-  asr_provider: 'auto',
-  whisper_model_size: 'base',
-})
-const blockedKwStr = ref('')
-
-function applyGatewayPreset(presetKey) {
-  localConfig.value.active_provider = 'openai'
-  if (presetKey === 'deepseek') {
-    localConfig.value.openai_base_url = 'https://api.deepseek.com/v1'
-    localConfig.value.openai_model = 'deepseek-chat'
-    localConfig.value.openai_embedding_model = ''
-  } else if (presetKey === 'qwen') {
-    localConfig.value.openai_base_url = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
-    localConfig.value.openai_model = 'qwen-plus'
-    localConfig.value.openai_embedding_model = 'text-embedding-v3'
-  } else if (presetKey === 'siliconflow') {
-    localConfig.value.openai_base_url = 'https://api.siliconflow.cn/v1'
-    localConfig.value.openai_model = 'Qwen/Qwen2.5-72B-Instruct'
-    localConfig.value.openai_embedding_model = 'BAAI/bge-m3'
-  } else if (presetKey === 'local_ollama') {
-    localConfig.value.openai_base_url = 'http://127.0.0.1:11434/v1'
-    localConfig.value.openai_model = 'qwen2.5:7b'
-    localConfig.value.openai_embedding_model = 'bge-m3'
-  }
-}
-
 const courseTitleMap = computed(() => {
   const m = {}
-  for (const c of props.courses || []) {
-    m[c.id] = c.title
-  }
+  for (const c of props.courses || []) m[c.id] = c.title
   return m
 })
 
 const EXTRA_REASON_LABELS = {
-  spot_check: '管理员随机抽检',
-  downvote: '学生评价需改进',
-  report: '学生内容举报',
-  low_confidence: '低置信度自动捕获',
+  spot_check: '管理员抽检',
+  downvote: '学生点踩',
+  report: '学生举报',
+  reported: '学生举报',
+  low_confidence: '低置信度捕获',
+}
+
+const SAMPLE_STATUS_LABELS = {
+  pending: '待复核',
+  pending_review: '待复核',
+  corrected: '已修正生效',
+  synced_eval: '已修正生效',
+  blocked: '已合规屏蔽',
 }
 
 function displaySourceReason(val) {
   if (!val) return '人工抽检'
-  if (EXTRA_REASON_LABELS[val]) return EXTRA_REASON_LABELS[val]
-  return formatSourceReason(val)
+  return EXTRA_REASON_LABELS[val] || formatSourceReason(val)
+}
+
+function displaySampleStatus(status) {
+  return SAMPLE_STATUS_LABELS[status] || '待复核'
+}
+
+function normalizeSampleBucket(status) {
+  if (status === 'corrected' || status === 'synced_eval') return 'resolved'
+  if (status === 'blocked') return 'blocked'
+  return 'pending'
+}
+
+function formatShortTime(iso) {
+  return formatLocalDateTime(iso)
 }
 
 watch(
@@ -108,44 +91,34 @@ watch(
   { immediate: true }
 )
 
-watch(
-  () => props.initialRuntimeConfig,
-  (cfg) => {
-    const rl = cfg?.rate_limit_per_minute
-    const stuLimit =
-      typeof rl === 'object' && rl !== null
-        ? (rl.student ?? 30)
-        : (cfg?.student_rate_limit_per_minute ?? (typeof rl === 'number' ? rl : 30))
-    const teaLimit =
-      typeof rl === 'object' && rl !== null
-        ? (rl.teacher ?? 60)
-        : (cfg?.teacher_rate_limit_per_minute ?? (typeof rl === 'number' ? rl * 2 : 60))
+const tabCounts = computed(() => {
+  const c = { pending: 0, resolved: 0, blocked: 0, all: localSamples.value.length }
+  for (const s of localSamples.value) {
+    c[normalizeSampleBucket(s.status)] += 1
+  }
+  return c
+})
 
-    const gw = cfg?.model_gateway || {}
-    localConfig.value = {
-      active_provider: cfg?.active_provider || 'local',
-      confidence_threshold: cfg?.confidence_threshold ?? 0.28,
-      student_rate_limit: Number(stuLimit || 30),
-      teacher_rate_limit: Number(teaLimit || 60),
-      feature_flags: { ...(cfg?.feature_flags || {}) },
-      openai_base_url: gw.openai_base_url || 'https://api.openai.com/v1',
-      openai_api_key_input: '',
-      openai_api_key_masked: gw.openai_api_key_masked || '',
-      has_openai_api_key: Boolean(gw.has_openai_api_key),
-      openai_model: gw.openai_model || 'gpt-4o-mini',
-      openai_embedding_model: gw.openai_embedding_model ?? '',
-      gemini_api_key_input: '',
-      gemini_api_key_masked: gw.gemini_api_key_masked || '',
-      has_gemini_api_key: Boolean(gw.has_gemini_api_key),
-      gemini_model: gw.gemini_model || 'gemini-2.5-flash',
-      gemini_embedding_model: gw.gemini_embedding_model || 'text-embedding-004',
-      asr_provider: gw.asr_provider || 'auto',
-      whisper_model_size: gw.whisper_model_size || 'base',
-    }
-    blockedKwStr.value = (cfg?.safety_filter?.blocked_keywords || []).join(', ')
-  },
-  { immediate: true }
-)
+const filteredSamples = computed(() => {
+  return localSamples.value.filter((s) => {
+    if (activeTab.value !== 'all' && normalizeSampleBucket(s.status) !== activeTab.value) return false
+    if (filterCourseId.value && s.course_id !== filterCourseId.value) return false
+    if (filterType.value !== 'all' && s.sample_type !== filterType.value) return false
+    if (filterReason.value && s.source_reason !== filterReason.value) return false
+    return true
+  })
+})
+
+function toggleExpand(id) {
+  const next = new Set(expandedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedIds.value = next
+}
+
+function startEdit(s) {
+  editingId.value = editingId.value === s.id ? '' : s.id
+}
 
 async function handleDrawSpotCheck() {
   if (drawingSamples.value) return
@@ -174,86 +147,80 @@ async function handleDrawSpotCheck() {
 }
 
 async function flagDrawnItemAsSample(rec) {
-  await adminApi.createSpotCheckSample({
-    course_id: rec.course_id || drawForm.value.course_id || props.courses?.[0]?.id || 'global',
-    sample_type: rec.sample_type || 'tutor_reply',
-    message_id: rec.message_id || null,
-    input_text: rec.input_text || rec.question || rec.title || '抽检内容',
-    model_output: rec.model_output || rec.content || rec.summary || '',
-    admin_note: rec._flagNote?.trim() || '随机比例抽检标记为待改进问题样本',
-  })
-  rec._flagged = true
-  emit('notify', '已将该抽检记录标记入库并同步至智能回归评测池。')
-  emit('refresh')
+  try {
+    await adminApi.createSpotCheckSample({
+      course_id: rec.course_id || drawForm.value.course_id || props.courses?.[0]?.id || 'global',
+      sample_type: rec.sample_type || 'tutor_reply',
+      message_id: rec.message_id || null,
+      input_text: rec.input_text || rec.question || rec.title || '抽检内容',
+      model_output: rec.model_output || rec.content || rec.summary || '',
+      admin_note: rec._flagNote?.trim() || '随机抽检标记为待复核样本',
+    })
+    rec._flagged = true
+    activeTab.value = 'pending'
+    emit('notify', '已将该抽检记录移入「待复核」问题样本队列。')
+    emit('refresh')
+  } catch (err) {
+    emit('notify', `标记样本失败：${err.message}`)
+  }
 }
 
 async function submitManualSpotCheck() {
   if (!spotCheck.value.input_text.trim()) return
   const targetCourseId = spotCheck.value.course_id || props.courses?.[0]?.id || 'global'
-  await adminApi.createSpotCheckSample({
-    ...spotCheck.value,
-    course_id: targetCourseId,
-  })
-  spotCheck.value = {
-    course_id: spotCheck.value.course_id,
-    sample_type: spotCheck.value.sample_type,
-    input_text: '',
-    model_output: '',
-    admin_note: '',
+  const hasCorrection = Boolean(spotCheck.value.corrected_output.trim())
+  try {
+    await adminApi.createSpotCheckSample({
+      ...spotCheck.value,
+      course_id: targetCourseId,
+    })
+    spotCheck.value = {
+      course_id: spotCheck.value.course_id,
+      sample_type: spotCheck.value.sample_type,
+      input_text: '',
+      model_output: '',
+      corrected_output: '',
+      admin_note: '',
+    }
+    showManualModal.value = false
+    activeTab.value = hasCorrection ? 'resolved' : 'pending'
+    emit('notify', hasCorrection ? '已录入纠偏标准，AI 助教将优先遵循该标准作答。' : '已登记至待复核队列。')
+    emit('refresh')
+  } catch (err) {
+    emit('notify', `录入样本失败：${err.message}`)
   }
-  emit('notify', '手工录入问题样本已回传至评测候选池。')
-  emit('refresh')
 }
 
 async function resolveSample(sample, status) {
   const corrected = (sample._corrected || '').trim()
-  const note = (sample._note || '').trim() || corrected || '管理员复核完成并归档至回归评测集'
-  await adminApi.resolveFeedbackSample(sample.id, {
-    status,
-    corrected_output: corrected,
-    admin_note: note,
-  })
-  emit('notify', status === 'blocked' ? '该问题回答已在前台合规屏蔽。' : '样本修正答案已保存并回流至质量回归评测集。')
-  emit('refresh')
+  if ((status === 'synced_eval' || status === 'corrected') && !corrected) {
+    emit('notify', '请先填写期望标准答案后再保存生效。')
+    return
+  }
+  const note = (sample._note || '').trim()
+  try {
+    await adminApi.resolveFeedbackSample(sample.id, {
+      status,
+      corrected_output: corrected,
+      admin_note: note,
+    })
+    editingId.value = ''
+    emit('notify', status === 'blocked' ? '已合规屏蔽该条样本及关联前台助教回答。' : '修正标准已保存，AI 助教问答将实时优先遵循该纠偏答案。')
+    emit('refresh')
+  } catch (err) {
+    emit('notify', `处置样本失败：${err.message}`)
+  }
 }
 
-async function saveRuntimeConfig() {
-  const kws = blockedKwStr.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
-  const modelGateway = {
-    openai_base_url: (localConfig.value.openai_base_url || '').trim(),
-    openai_model: (localConfig.value.openai_model || '').trim(),
-    openai_embedding_model: (localConfig.value.openai_embedding_model || '').trim(),
-    gemini_model: (localConfig.value.gemini_model || '').trim(),
-    gemini_embedding_model: (localConfig.value.gemini_embedding_model || '').trim(),
-    asr_provider: localConfig.value.asr_provider || 'auto',
-    whisper_model_size: localConfig.value.whisper_model_size || 'base',
+async function handleDeleteSample(sample) {
+  try {
+    await adminApi.deleteFeedbackSample(sample.id)
+    if (editingId.value === sample.id) editingId.value = ''
+    emit('notify', '已删除该条问题样本记录。')
+    emit('refresh')
+  } catch (err) {
+    emit('notify', `删除样本失败：${err.message}`)
   }
-  if ((localConfig.value.openai_api_key_input || '').trim()) {
-    modelGateway.openai_api_key = localConfig.value.openai_api_key_input.trim()
-  }
-  if ((localConfig.value.gemini_api_key_input || '').trim()) {
-    modelGateway.gemini_api_key = localConfig.value.gemini_api_key_input.trim()
-  }
-
-  await adminApi.patchAiRuntimeConfig({
-    active_provider: localConfig.value.active_provider,
-    confidence_threshold: Number(localConfig.value.confidence_threshold),
-    model_gateway: modelGateway,
-    rate_limit_per_minute: {
-      student: Math.max(1, Number(localConfig.value.student_rate_limit) || 30),
-      teacher: Math.max(1, Number(localConfig.value.teacher_rate_limit) || 60),
-    },
-    feature_flags: localConfig.value.feature_flags,
-    safety_filter: {
-      input_filter_enabled: true,
-      output_filter_enabled: true,
-      blocked_keywords: kws,
-    },
-  })
-  localConfig.value.openai_api_key_input = ''
-  localConfig.value.gemini_api_key_input = ''
-  emit('notify', '大模型接口配置、密钥、调用限额与安全策略已在线保存并即时生效。')
-  emit('refresh')
 }
 </script>
 
@@ -262,10 +229,7 @@ async function saveRuntimeConfig() {
     <!-- 1. 按比例随机抽检真实生成记录 -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">按比例随机质量抽检</h2>
-          <div class="label-text">按指定比例随机抽取真实智能助教回答、视频章节提纲与智能生成试题记录进行人工巡检</div>
-        </div>
+        <h2 class="section-title">按比例随机质量抽检</h2>
       </div>
 
       <div class="card form-col">
@@ -309,11 +273,11 @@ async function saveRuntimeConfig() {
           <div v-for="rec in drawnRecords" :key="rec._uid" class="drawn-card">
             <div class="sample-head">
               <span class="badge">{{ formatSampleType(rec.sample_type || 'tutor_reply') }} · {{ courseTitleMap[rec.course_id] || '全站课程' }}</span>
-              <span v-if="rec._flagged" class="badge badge-danger">已入库问题样本</span>
+              <span v-if="rec._flagged" class="badge badge-danger">已入待复核队列</span>
             </div>
-            <div style="margin-top: 4px; font-size: 13px;"><strong>输入：</strong>{{ rec.input_text || rec.question }}</div>
-            <div class="muted-text" style="font-size: 12.5px; margin-top: 2px;">
-              输出：{{ String(rec.model_output || rec.content || '').slice(0, 220) }}
+            <div class="sample-question" style="margin-top: 4px; font-size: 13px;"><strong>输入：</strong>{{ rec.input_text || rec.question }}</div>
+            <div class="sample-output" style="font-size: 12.5px; margin-top: 4px;">
+              <span class="muted-text">输出：</span>{{ rec.model_output || rec.content || '（无输出内容）' }}
             </div>
             <div v-if="!rec._flagged" class="drawn-actions">
               <input v-model="rec._flagNote" class="inline-input" style="flex: 1;" placeholder="选填问题批注..." />
@@ -326,249 +290,220 @@ async function saveRuntimeConfig() {
       </div>
     </section>
 
-    <!-- 2. 问题样本队列复核、修正标准答案与回流评测集 -->
+    <!-- 2. 问题样本队列与实时纠偏回流（方案 A：修正答案在助教答疑时实时优先注入） -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">问题样本队列与修正回流</h2>
-          <div class="label-text">汇总学生评价反馈、内容举报、教师质量上报及管理员抽检样本，填写修正标准答案后回流质量回归评测集</div>
-        </div>
-        <span class="label-text">共 {{ localSamples.length }} 条</span>
+        <h2 class="section-title">问题样本队列与纠偏回流</h2>
+        <button type="button" class="btn btn-outline btn-sm" @click="showManualModal = true">
+          + 手工录入纠偏
+        </button>
       </div>
 
-      <div v-if="localSamples.length" class="sample-list">
-        <div v-for="s in localSamples" :key="s.id" class="sample-entry">
+      <!-- 状态 Tabs + 多维筛选 -->
+      <div class="queue-toolbar">
+        <div class="tab-strip">
+          <button
+            type="button"
+            class="tab-pill"
+            :class="{ active: activeTab === 'pending' }"
+            @click="activeTab = 'pending'"
+          >
+            待复核 <span class="tab-count">{{ tabCounts.pending }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-pill"
+            :class="{ active: activeTab === 'resolved' }"
+            @click="activeTab = 'resolved'"
+          >
+            已修正生效 <span class="tab-count">{{ tabCounts.resolved }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-pill"
+            :class="{ active: activeTab === 'blocked' }"
+            @click="activeTab = 'blocked'"
+          >
+            已合规屏蔽 <span class="tab-count">{{ tabCounts.blocked }}</span>
+          </button>
+          <button
+            type="button"
+            class="tab-pill"
+            :class="{ active: activeTab === 'all' }"
+            @click="activeTab = 'all'"
+          >
+            全部 <span class="tab-count">{{ tabCounts.all }}</span>
+          </button>
+        </div>
+
+        <div class="filter-row">
+          <select v-model="filterCourseId" class="select select-sm">
+            <option value="">全部课程</option>
+            <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.title }}</option>
+          </select>
+          <select v-model="filterType" class="select select-sm">
+            <option value="all">全部类型</option>
+            <option value="tutor_reply">智能助教回答</option>
+            <option value="outline">视频章节提纲</option>
+            <option value="question">智能生成试题</option>
+          </select>
+          <select v-model="filterReason" class="select select-sm">
+            <option value="">全部来源</option>
+            <option value="student_downvote">学生点踩</option>
+            <option value="reported">学生举报</option>
+            <option value="teacher_feedback">教师上报</option>
+            <option value="spot_check">随机抽检</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- 精简问题样本列表 -->
+      <div v-if="filteredSamples.length" class="sample-list">
+        <div v-for="s in filteredSamples" :key="s.id" class="sample-entry">
           <div class="sample-head">
-            <span class="badge">{{ displaySourceReason(s.source_reason) }} · {{ formatSampleType(s.sample_type) }}</span>
-            <span class="badge" :class="{ 'badge-link': s.synced_to_ai_eval, 'badge-danger': s.status === 'blocked' }">
-              {{ s.synced_to_ai_eval && s.status !== 'blocked' ? formatStatus('synced_eval') : formatStatus(s.status) }}
+            <div class="meta-badges">
+              <span class="badge">{{ displaySourceReason(s.source_reason) }}</span>
+              <span class="badge">{{ formatSampleType(s.sample_type) }}</span>
+              <span class="badge">{{ s.course_title || courseTitleMap[s.course_id] || '全站通用' }}</span>
+              <span v-if="s.created_at" class="muted-text" style="font-size: 12px;">{{ formatShortTime(s.created_at) }}</span>
+            </div>
+            <span
+              class="badge"
+              :class="{
+                'badge-link': normalizeSampleBucket(s.status) === 'resolved',
+                'badge-danger': normalizeSampleBucket(s.status) === 'blocked',
+              }"
+            >
+              {{ displaySampleStatus(s.status) }}
             </span>
           </div>
-          <div style="margin-top: 6px;"><strong>输入：</strong>{{ s.input_text }}</div>
-          <div class="muted-text" style="font-size: 13px; margin-top: 2px;">
-            原模型输出：{{ String(s.model_output || '').slice(0, 200) }}
+
+          <div class="sample-question"><strong>提问 / 输入：</strong>{{ s.input_text }}</div>
+
+          <div class="sample-output">
+            <span class="muted-text">原模型输出：</span>
+            <span>
+              {{
+                s.sample_type === 'question' || s.sample_type === 'outline' || expandedIds.has(s.id) || String(s.model_output || '').length <= 320
+                  ? (s.model_output || '（无输出内容）')
+                  : String(s.model_output || '').slice(0, 320) + '...'
+              }}
+            </span>
+            <button
+              v-if="s.sample_type !== 'question' && s.sample_type !== 'outline' && String(s.model_output || '').length > 320"
+              type="button"
+              class="link-toggle"
+              @click="toggleExpand(s.id)"
+            >
+              {{ expandedIds.has(s.id) ? '收起' : '展开全文' }}
+            </button>
           </div>
 
-          <div class="correction-box">
+          <div v-if="s.admin_note && editingId !== s.id" class="muted-text" style="font-size: 12.5px; margin-top: 4px;">
+            批注：{{ s.admin_note }}
+          </div>
+
+          <div v-if="s.corrected_output && editingId !== s.id" class="corrected-preview">
+            <strong>当前纠偏标准答案：</strong>{{ s.corrected_output }}
+          </div>
+
+          <!-- 点击「修正答案」时才展开编辑框 -->
+          <div v-if="editingId === s.id" class="correction-box">
             <textarea
               v-model="s._corrected"
               class="textarea"
-              rows="2"
-              placeholder="请输入人工修正后的期望标准答案..."
+              rows="3"
+              placeholder="请输入人工修正后的期望标准答案（保存后同课程相似提问将优先按此标准作答）..."
             ></textarea>
             <div class="corr-bottom">
               <input
                 v-model="s._note"
                 class="inline-input"
                 style="flex: 1;"
-                placeholder="请输入管理员复核批注说明..."
+                placeholder="复核批注（选填）..."
               />
               <div class="btn-row">
                 <button type="button" class="btn btn-primary btn-sm" @click="resolveSample(s, 'synced_eval')">
-                  保存修正并回流评测集
+                  保存并启用纠偏
                 </button>
-                <button type="button" class="btn btn-sm btn-danger" @click="resolveSample(s, 'blocked')">
-                  屏蔽问题回答
-                </button>
+                <button type="button" class="btn btn-outline btn-sm" @click="editingId = ''">取消</button>
               </div>
             </div>
           </div>
-        </div>
-      </div>
-      <p v-else class="muted-text" style="margin-bottom: 16px;">当前暂无待复核的问题样本。</p>
 
-      <!-- 手工录入问题样本 -->
-      <div class="card form-col" style="margin-top: 16px;">
-        <div class="label-text">手工登记问题样本</div>
-        <div class="grid-2">
-          <select v-model="spotCheck.sample_type" class="select">
-            <option value="tutor_reply">智能助教回答</option>
-            <option value="outline">视频章节提纲</option>
-            <option value="question">智能生成试题</option>
-          </select>
-          <select v-model="spotCheck.course_id" class="select">
-            <option value="">默认首门课程 / 全站通用</option>
-            <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.title }}</option>
-          </select>
-        </div>
-        <input v-model="spotCheck.input_text" class="input" placeholder="问题输入原文 / 考查知识点..." />
-        <input v-model="spotCheck.model_output" class="input" placeholder="模型错误输出摘要..." />
-        <input v-model="spotCheck.admin_note" class="input" placeholder="期望修正说明..." />
-        <div>
-          <button
-            type="button"
-            class="btn btn-outline btn-sm"
-            :disabled="!spotCheck.input_text.trim()"
-            @click="submitManualSpotCheck"
-          >
-            手工登记并同步至评测池
-          </button>
+          <div v-else class="sample-actions">
+            <button type="button" class="btn btn-primary btn-sm" @click="startEdit(s)">
+              {{ s.corrected_output ? '修改纠偏答案' : '修正答案并生效' }}
+            </button>
+            <button
+              v-if="s.status !== 'blocked'"
+              type="button"
+              class="btn btn-outline btn-sm btn-danger"
+              @click="resolveSample(s, 'blocked')"
+            >
+              合规屏蔽
+            </button>
+            <button type="button" class="btn btn-outline btn-sm btn-danger" @click="handleDeleteSample(s)">
+              删除
+            </button>
+          </div>
         </div>
       </div>
+      <p v-else class="muted-text" style="margin: 12px 0 18px;">当前筛选条件下暂无问题样本。</p>
     </section>
 
-    <!-- 3. 模型推理通道、接口密钥配置、调用限流与二期功能开关 -->
-    <section class="doc-section">
-      <div class="section-header">
-        <h2 class="section-title">模型推理通道、接口密钥与运行策略配置</h2>
-      </div>
+    <!-- 弹窗：手工录入纠偏样本 -->
+    <div v-if="showManualModal" class="modal-backdrop" @click.self="showManualModal = false">
+      <div class="popover-surface modal-wide" role="dialog" aria-modal="true" aria-label="手工录入纠偏">
+        <div class="section-header">
+          <h3 class="section-title">手工录入纠偏样本</h3>
+          <button type="button" class="btn btn-sm" @click="showManualModal = false">关闭</button>
+        </div>
 
-      <div class="card form-col">
-        <div class="grid-2">
-          <div class="field">
-            <label class="label-text">当前活跃推理模型通道</label>
-            <select v-model="localConfig.active_provider" class="select">
-              <option value="local">本地离线混合引擎（零外部依赖 / 私有化部署）</option>
-              <option value="openai">通用大模型通道（兼容主流国产与国际接口）</option>
-              <option value="gemini">多模态大模型通道</option>
+        <div class="form-col">
+          <div class="grid-2">
+            <select v-model="spotCheck.sample_type" class="select">
+              <option value="tutor_reply">智能助教回答</option>
+              <option value="outline">视频章节提纲</option>
+              <option value="question">智能生成试题</option>
+            </select>
+            <select v-model="spotCheck.course_id" class="select">
+              <option value="">默认首门课程 / 全站通用</option>
+              <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.title }}</option>
             </select>
           </div>
-
-          <div class="field">
-            <label class="label-text">知识库检索低置信度转人工阈值（0.05 ~ 0.95）</label>
-            <input v-model.number="localConfig.confidence_threshold" type="number" step="0.05" min="0.05" max="0.95" class="input" />
+          <input v-model="spotCheck.input_text" class="input" placeholder="问题输入原文 / 考查知识点..." />
+          <input v-model="spotCheck.model_output" class="input" placeholder="原模型输出摘要（选填）..." />
+          <textarea
+            v-model="spotCheck.corrected_output"
+            class="textarea"
+            rows="3"
+            placeholder="期望标准答案（填写后立即加入助教纠偏标准库并优先作答；留空则仅入待复核队列）..."
+          ></textarea>
+          <div style="display: flex; justify-content: flex-end; gap: 8px;">
+            <button type="button" class="btn" @click="showManualModal = false">取消</button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="!spotCheck.input_text.trim()"
+              @click="submitManualSpotCheck"
+            >
+              {{ spotCheck.corrected_output.trim() ? '保存并启用纠偏' : '加入待复核队列' }}
+            </button>
           </div>
-        </div>
-
-        <!-- 通用大模型接口地址、模型名与密钥在线配置 -->
-        <div v-if="localConfig.active_provider === 'openai'" class="drawn-card form-col">
-          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
-            <span class="label-text">通用大模型接口与密钥参数（保存后立即热生效，无需重启服务）</span>
-            <div style="display: flex; flex-wrap: wrap; gap: 6px;">
-              <button type="button" class="btn btn-outline btn-sm" @click="applyGatewayPreset('deepseek')">填入深度求索预设</button>
-              <button type="button" class="btn btn-outline btn-sm" @click="applyGatewayPreset('qwen')">填入通义千问预设</button>
-              <button type="button" class="btn btn-outline btn-sm" @click="applyGatewayPreset('siliconflow')">填入硅基流动预设</button>
-              <button type="button" class="btn btn-outline btn-sm" @click="applyGatewayPreset('local_ollama')">填入本地私有服务预设</button>
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div class="field">
-              <label class="label-text">接口服务地址</label>
-              <input v-model="localConfig.openai_base_url" class="input" placeholder="请输入大模型接口基础地址..." />
-            </div>
-            <div class="field">
-              <label class="label-text">
-                接口访问密钥
-                <span v-if="localConfig.has_openai_api_key" class="badge" style="margin-left: 6px;">
-                  已配置（{{ localConfig.openai_api_key_masked }}）
-                </span>
-                <span v-else class="muted-text" style="margin-left: 6px;">（尚未配置密钥）</span>
-              </label>
-              <input
-                v-model="localConfig.openai_api_key_input"
-                type="password"
-                autocomplete="new-password"
-                class="input"
-                :placeholder="localConfig.has_openai_api_key ? '留空保持原密钥不变，输入新密钥将覆盖更新...' : '请输入大模型接口访问密钥...'"
-              />
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div class="field">
-              <label class="label-text">对话与智能出题模型名称</label>
-              <input v-model="localConfig.openai_model" class="input" placeholder="请输入对话模型名称..." />
-            </div>
-            <div class="field">
-              <label class="label-text">文本向量嵌入模型名称（选填，留空自动启用本地混合检索）</label>
-              <input v-model="localConfig.openai_embedding_model" class="input" placeholder="留空则使用内置本地混合向量检索..." />
-            </div>
-          </div>
-        </div>
-
-        <!-- 多模态大模型接口与密钥在线配置 -->
-        <div v-if="localConfig.active_provider === 'gemini'" class="drawn-card form-col">
-          <span class="label-text">多模态大模型接口与密钥参数（保存后立即热生效）</span>
-          <div class="grid-2">
-            <div class="field">
-              <label class="label-text">
-                接口访问密钥
-                <span v-if="localConfig.has_gemini_api_key" class="badge" style="margin-left: 6px;">
-                  已配置（{{ localConfig.gemini_api_key_masked }}）
-                </span>
-                <span v-else class="muted-text" style="margin-left: 6px;">（尚未配置密钥）</span>
-              </label>
-              <input
-                v-model="localConfig.gemini_api_key_input"
-                type="password"
-                autocomplete="new-password"
-                class="input"
-                :placeholder="localConfig.has_gemini_api_key ? '留空保持原密钥不变，输入新密钥将覆盖更新...' : '请输入多模态模型接口访问密钥...'"
-              />
-            </div>
-            <div class="field">
-              <label class="label-text">对话与章节分析模型名称</label>
-              <input v-model="localConfig.gemini_model" class="input" placeholder="请输入多模态对话模型名称..." />
-            </div>
-          </div>
-          <div class="field">
-            <label class="label-text">文本向量嵌入模型名称</label>
-            <input v-model="localConfig.gemini_embedding_model" class="input" placeholder="请输入向量模型名称..." />
-          </div>
-        </div>
-
-        <!-- 视频语音识别策略配置 -->
-        <div class="grid-2">
-          <div class="field">
-            <label class="label-text">视频语音识别通道</label>
-            <select v-model="localConfig.asr_provider" class="select">
-              <option value="auto">智能自动级联（有云端密钥优先走云端，否则走本地离线识别）</option>
-              <option value="local_whisper">强制本地离线语音识别</option>
-              <option value="openai">通用云端语音识别接口</option>
-              <option value="gemini">多模态音频识别接口</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="label-text">本地离线语音识别模型规格</label>
-            <select v-model="localConfig.whisper_model_size" class="select">
-              <option value="tiny">超轻量极速规格（内存占用最小）</option>
-              <option value="base">标准均衡规格（默认推荐）</option>
-              <option value="small">增强精准规格</option>
-              <option value="medium">专业高精度规格（建议配合独立显卡）</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="grid-2">
-          <div class="field">
-            <label class="label-text">学生每分钟智能服务调用限额（次/分钟）</label>
-            <input v-model.number="localConfig.student_rate_limit" type="number" min="1" max="600" class="input" />
-          </div>
-          <div class="field">
-            <label class="label-text">授课教师每分钟智能服务调用限额（次/分钟）</label>
-            <input v-model.number="localConfig.teacher_rate_limit" type="number" min="1" max="1200" class="input" />
-          </div>
-        </div>
-
-        <div class="field">
-          <label class="label-text">输入与输出双向拦截敏感词（以逗号分隔）</label>
-          <input v-model="blockedKwStr" class="input" placeholder="输入需拦截的敏感词汇，多个词以逗号分隔..." />
-        </div>
-
-        <div class="label-text" style="margin-top: 8px;">二期前沿功能模块开关</div>
-        <label class="chk-line">
-          <input type="checkbox" v-model="localConfig.feature_flags.enable_v2_harness" />
-          <span>启用方向一：自动化质量回归评测门禁</span>
-        </label>
-        <label class="chk-line">
-          <input type="checkbox" v-model="localConfig.feature_flags.enable_v2_personalization" />
-          <span>启用方向二：深度个性化学习路径引擎</span>
-        </label>
-        <label class="chk-line">
-          <input type="checkbox" v-model="localConfig.feature_flags.enable_v2_rsi" />
-          <span>启用方向三：多步推理与自进化智能体</span>
-        </label>
-
-        <div>
-          <button type="button" class="btn btn-primary" @click="saveRuntimeConfig">保存运行时配置</button>
         </div>
       </div>
-    </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.modal-wide {
+  width: min(580px, 100%);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
 .draw-toolbar {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
@@ -617,15 +552,72 @@ async function saveRuntimeConfig() {
   padding-top: var(--spacing-4);
 }
 
+.queue-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--spacing-8);
+  margin-bottom: var(--spacing-12);
+  padding-bottom: var(--spacing-8);
+  border-bottom: 1px solid var(--color-hairline);
+}
+
+.tab-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tab-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--color-hairline);
+  background: #ffffff;
+  color: var(--color-ink-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.tab-pill.active {
+  background: var(--color-ink);
+  color: #ffffff;
+  border-color: var(--color-ink);
+  font-weight: 600;
+}
+
+.tab-count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.select-sm {
+  min-width: 124px;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
 .sample-list {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-16);
+  gap: var(--spacing-12);
 }
 
 .sample-entry {
-  padding-bottom: var(--spacing-16);
-  border-bottom: 1px solid var(--color-hairline);
+  padding: 12px 14px;
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-cards);
+  background: #ffffff;
 }
 
 .sample-head {
@@ -633,6 +625,59 @@ async function saveRuntimeConfig() {
   justify-content: space-between;
   align-items: center;
   gap: var(--spacing-8);
+  flex-wrap: wrap;
+}
+
+.meta-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sample-question {
+  margin-top: 8px;
+  font-size: 14px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  color: var(--color-ink);
+}
+
+.sample-output {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  color: var(--color-ink-secondary);
+}
+
+.link-toggle {
+  margin-left: 6px;
+  border: none;
+  background: transparent;
+  color: var(--color-brand);
+  cursor: pointer;
+  font-size: 12.5px;
+  padding: 0;
+}
+
+.corrected-preview {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--color-brand-soft);
+  font-size: 13px;
+  white-space: pre-wrap;
+  color: var(--color-ink);
+}
+
+.sample-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--color-hairline);
 }
 
 .correction-box {
@@ -640,6 +685,8 @@ async function saveRuntimeConfig() {
   display: flex;
   flex-direction: column;
   gap: var(--spacing-8);
+  padding-top: 8px;
+  border-top: 1px dashed var(--color-hairline);
 }
 
 .corr-bottom {
@@ -666,12 +713,5 @@ async function saveRuntimeConfig() {
   display: flex;
   flex-direction: column;
   gap: var(--spacing-4);
-}
-
-.chk-line {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-8);
-  cursor: pointer;
 }
 </style>

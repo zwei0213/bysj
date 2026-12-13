@@ -1,21 +1,106 @@
 """教师视频上传、分片续传、AI 章节大纲校准与讲义资料服务。"""
 
+import asyncio
+import os
 from pathlib import Path
+import shutil
+import threading
 from typing import Any
 import uuid
 from fastapi import UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
 from app.core.config import settings
 from app.core.enums import DocumentIndexStatus, OutlineStatus
 from app.core.errors import PlatformError
-from app.models.entities import ChunkUploadSession, CourseDocument, OutlineVersion, User, VideoResource
+from app.models.entities import ChunkUploadSession, Course, CourseDocument, LearningEvent, OutlineVersion, User, VideoNote, VideoResource
 from app.services.audit_helper import record_audit
-from app.services.file_parser_service import parse_document_bytes, parse_subtitle_bytes, probe_video_duration_sec
-from app.services.storage_service import ALLOWED_VIDEO_EXTS, merge_chunks_to_video, prepare_chunk_temp_dir, save_document_upload, save_video_upload, unlink_media_rel_url
+from app.services.file_parser_service import (
+    parse_document_bytes,
+    parse_document_bytes_async,
+    parse_subtitle_bytes,
+    probe_video_duration_sec,
+)
+from app.services.storage_service import (
+    ALLOWED_VIDEO_EXTS,
+    build_ai_fetch_media_url,
+    merge_chunks_to_video,
+    prepare_chunk_temp_dir,
+    safe_unlink_media_if_unreferenced,
+    save_document_upload,
+    save_video_upload,
+    unlink_media_rel_url,
+    validate_video_media_url,
+)
 
-from app.services.teacher.courses import check_course_storage_quota, ensure_course_owner_or_admin
+from app.services.teacher.courses import ensure_course_owner_or_admin
+
+MAX_SINGLE_CHUNK_BYTES = 64 * 1024 * 1024
+MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
+
+_UPLOAD_LOCKS_GUARD = threading.Lock()
+_UPLOAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_upload_lock(upload_id: str) -> threading.Lock:
+    with _UPLOAD_LOCKS_GUARD:
+        lock = _UPLOAD_LOCKS.get(upload_id)
+        if lock is None:
+            lock = threading.Lock()
+            _UPLOAD_LOCKS[upload_id] = lock
+        return lock
+
+
+def _release_upload_lock(upload_id: str) -> None:
+    with _UPLOAD_LOCKS_GUARD:
+        _UPLOAD_LOCKS.pop(upload_id, None)
+
+
+def _check_course_storage_quota(course: Course, additional_mb: float) -> None:
+    if not settings.enforce_course_storage_quota:
+        return
+    quota = float(course.storage_quota_mb or 0)
+    if quota <= 0:
+        return
+    used = float(course.storage_used_mb or 0.0)
+    if round(used + additional_mb, 2) > quota:
+        raise PlatformError(
+            "STORAGE_QUOTA_EXCEEDED",
+            f"课程存储空间不足（已用 {used:.2f} MB + 新增 {additional_mb:.2f} MB > 配额 {quota:.0f} MB）",
+            status_code=413,
+        )
+
+
+def collect_video_transcript_indices(db: Session, *, video_id: str) -> list[int]:
+    """收集指定视频在各版本提纲中可能写入 AI 知识库的 transcript_* 章节序号。"""
+    chapter_indices: set[int] = set()
+    versions = db.scalars(select(OutlineVersion).where(OutlineVersion.video_id == video_id)).all()
+    for ver in versions:
+        for idx, ch in enumerate(ver.chapters_json or [], start=1):
+            chapter_indices.add(int(ch.get("order_index") or idx))
+    if not chapter_indices:
+        chapter_indices = set(range(1, 9))
+    return sorted(chapter_indices)
+
+
+async def cleanup_video_transcript_vectors(
+    db: Session,
+    *,
+    video: VideoResource,
+    request_id: str | None = None,
+) -> bool:
+    """清理指定视频在各版本提纲中同步至 AI 知识库的 transcript_* 切片，返回是否存在降级失败。"""
+    any_degraded = False
+    for ch_idx in collect_video_transcript_indices(db, video_id=video.id):
+        res = await ai_client.delete_document(
+            course_id=video.course_id,
+            document_id=f"transcript_{video.id}_{ch_idx}",
+            request_id=request_id,
+        )
+        if isinstance(res, dict) and res.get("degraded"):
+            any_degraded = True
+    return any_degraded
 
 async def upload_video_and_trigger_ai(
     db: Session,
@@ -31,44 +116,54 @@ async def upload_video_and_trigger_ai(
     request_id: str | None = None,
 ) -> dict[str, Any]:
     course = ensure_course_owner_or_admin(db, course_id, teacher)
+    validated_media_url = validate_video_media_url(db, media_url, current_course_id=course_id)
     est_size_mb = round(max(20.0, duration_sec * 0.15), 2)
-    check_course_storage_quota(course, est_size_mb)
+    _check_course_storage_quota(course, est_size_mb)
 
     existing_count = db.scalar(select(func.count()).select_from(VideoResource).where(VideoResource.course_id == course_id)) or 0
     video = VideoResource(
         course_id=course_id,
         title=title,
-        media_url=media_url,
+        media_url=validated_media_url,
         duration_sec=duration_sec,
         order_index=existing_count + 1,
         file_size_mb=est_size_mb,
         outline_status=OutlineStatus.PROCESSING,
     )
     db.add(video)
-    db.flush()
     course.storage_used_mb = round((course.storage_used_mb or 0.0) + est_size_mb, 2)
+    db.commit()
+    video_id_val = video.id
 
-    job_data = await ai_client.submit_video_chapterization_job(
-        course_id=course_id,
-        payload={
-            "video_id": video.id,
-            "video_title": title,
-            "media_url": media_url,
-            "duration_sec": duration_sec,
-            "raw_transcript_text": raw_transcript_text,
-            "knowledge_points": knowledge_points,
-        },
-        idempotency_key=f"chapterize_{video.id}",
-        request_id=request_id,
-        run_inline=run_inline,
-        caller_role=teacher.role,
-        caller_id=teacher.id,
-    )
+    try:
+        job_data = await ai_client.submit_video_chapterization_job(
+            course_id=course_id,
+            payload={
+                "video_id": video_id_val,
+                "video_title": title,
+                "media_url": build_ai_fetch_media_url(validated_media_url),
+                "duration_sec": duration_sec,
+                "raw_transcript_text": raw_transcript_text,
+                "knowledge_points": knowledge_points,
+            },
+            idempotency_key=f"chapterize_{video_id_val}",
+            request_id=request_id,
+            run_inline=run_inline,
+            caller_role=teacher.role,
+            caller_id=teacher.id,
+        )
+    except Exception:
+        db.refresh(video)
+        if video.outline_status == OutlineStatus.PROCESSING:
+            video.outline_status = OutlineStatus.FAILED
+            db.commit()
+        raise
+    db.refresh(video)
     video.ai_job_id = job_data.get("job_id")
 
     if job_data.get("status") == "succeeded" and job_data.get("result"):
         apply_chapterization_result_to_video(db, video, job_data["result"])
-    elif job_data.get("status") == "failed":
+    elif job_data.get("status") == "failed" and video.outline_status != OutlineStatus.PUBLISHED:
         video.outline_status = OutlineStatus.FAILED
 
     record_audit(
@@ -86,6 +181,7 @@ async def upload_video_and_trigger_ai(
         "outline_status": video.outline_status,
         "ai_job_id": video.ai_job_id,
         "job_status": job_data.get("status"),
+        "error_message": job_data.get("error_message"),
     }
 
 
@@ -151,58 +247,71 @@ async def upload_real_video_file_and_trigger_ai(
 ) -> dict[str, Any]:
     course = ensure_course_owner_or_admin(db, course_id, teacher)
     disk_path, rel_media_url, ai_fetch_url, size_mb = await save_video_upload(video_file)
+
     try:
-        check_course_storage_quota(course, size_mb)
-    except PlatformError:
-        disk_path.unlink(missing_ok=True)
+        _check_course_storage_quota(course, size_mb)
+        probed_duration = await asyncio.to_thread(probe_video_duration_sec, disk_path, 300)
+
+        subtitle_segments: list[dict[str, Any]] = []
+        if subtitle_file and subtitle_file.filename:
+            sub_bytes = await subtitle_file.read(MAX_SUBTITLE_BYTES + 1)
+            if len(sub_bytes) > MAX_SUBTITLE_BYTES:
+                raise PlatformError("SUBTITLE_TOO_LARGE", "字幕文件不能超过 5 MB", status_code=413)
+            if sub_bytes:
+                subtitle_segments = await asyncio.to_thread(
+                    parse_subtitle_bytes, subtitle_file.filename, sub_bytes
+                )
+                if subtitle_segments:
+                    probed_duration = max(probed_duration, int(subtitle_segments[-1]["end_sec"]))
+
+        resolved_title = title.strip() or (video_file.filename or "新上传授课视频").rsplit(".", 1)[0]
+        existing_count = db.scalar(select(func.count()).select_from(VideoResource).where(VideoResource.course_id == course_id)) or 0
+        video = VideoResource(
+            course_id=course_id,
+            title=resolved_title,
+            media_url=rel_media_url,
+            duration_sec=probed_duration,
+            order_index=existing_count + 1,
+            file_size_mb=size_mb,
+            outline_status=OutlineStatus.PROCESSING,
+        )
+        db.add(video)
+        course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
+        db.commit()
+    except Exception:
+        db.rollback()
+        unlink_media_rel_url(rel_media_url)
         raise
 
-    probed_duration = probe_video_duration_sec(disk_path, default_sec=300)
-
-    subtitle_segments: list[dict[str, Any]] = []
-    if subtitle_file and subtitle_file.filename:
-        sub_bytes = await subtitle_file.read()
-        if sub_bytes:
-            subtitle_segments = parse_subtitle_bytes(subtitle_file.filename, sub_bytes)
-            if subtitle_segments:
-                probed_duration = max(probed_duration, int(subtitle_segments[-1]["end_sec"]))
-
-    resolved_title = title.strip() or (video_file.filename or "新上传授课视频").rsplit(".", 1)[0]
-    existing_count = db.scalar(select(func.count()).select_from(VideoResource).where(VideoResource.course_id == course_id)) or 0
-    video = VideoResource(
-        course_id=course_id,
-        title=resolved_title,
-        media_url=rel_media_url,
-        duration_sec=probed_duration,
-        order_index=existing_count + 1,
-        file_size_mb=size_mb,
-        outline_status=OutlineStatus.PROCESSING,
-    )
-    db.add(video)
-    db.flush()
-    course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
-
-    job_data = await ai_client.submit_video_chapterization_job(
-        course_id=course_id,
-        payload={
-            "video_id": video.id,
-            "video_title": resolved_title,
-            "media_url": ai_fetch_url,
-            "duration_sec": probed_duration,
-            "transcript_segments": subtitle_segments,
-            "knowledge_points": knowledge_points or [],
-        },
-        idempotency_key=f"chapterize_{video.id}",
-        request_id=request_id,
-        run_inline=run_inline,
-        caller_role=teacher.role,
-        caller_id=teacher.id,
-    )
+    try:
+        job_data = await ai_client.submit_video_chapterization_job(
+            course_id=course_id,
+            payload={
+                "video_id": video.id,
+                "video_title": resolved_title,
+                "media_url": ai_fetch_url,
+                "duration_sec": probed_duration,
+                "transcript_segments": subtitle_segments,
+                "knowledge_points": knowledge_points or [],
+            },
+            idempotency_key=f"chapterize_{video.id}",
+            request_id=request_id,
+            run_inline=run_inline,
+            caller_role=teacher.role,
+            caller_id=teacher.id,
+        )
+    except Exception:
+        db.refresh(video)
+        if video.outline_status == OutlineStatus.PROCESSING:
+            video.outline_status = OutlineStatus.FAILED
+            db.commit()
+        raise
+    db.refresh(video)
     video.ai_job_id = job_data.get("job_id")
 
     if job_data.get("status") == "succeeded" and job_data.get("result"):
         apply_chapterization_result_to_video(db, video, job_data["result"])
-    elif job_data.get("status") == "failed":
+    elif job_data.get("status") == "failed" and video.outline_status != OutlineStatus.PUBLISHED:
         video.outline_status = OutlineStatus.FAILED
 
     record_audit(
@@ -223,6 +332,7 @@ async def upload_real_video_file_and_trigger_ai(
         "outline_status": video.outline_status,
         "ai_job_id": video.ai_job_id,
         "job_status": job_data.get("status"),
+        "error_message": job_data.get("error_message"),
     }
 
 
@@ -247,7 +357,7 @@ def init_chunk_video_upload(
     size_mb = round(max(0.1, total_size / (1024 * 1024)), 2)
     if size_mb > settings.max_video_upload_mb:
         raise PlatformError("VIDEO_TOO_LARGE", f"视频超出最大允许体积 ({settings.max_video_upload_mb} MB)", status_code=413)
-    check_course_storage_quota(course, size_mb)
+    _check_course_storage_quota(course, size_mb)
 
     existing = db.scalars(
         select(ChunkUploadSession)
@@ -309,6 +419,16 @@ def init_chunk_video_upload(
     )
 
 
+def _scan_verified_chunk_indices(temp_dir: Path, total_chunks: int) -> list[int]:
+    if not temp_dir.is_dir():
+        return []
+    found: list[int] = []
+    for idx in range(total_chunks):
+        if (temp_dir / f"chunk_{idx:06d}.part").is_file():
+            found.append(idx)
+    return found
+
+
 def save_chunk_part(
     db: Session,
     *,
@@ -317,33 +437,56 @@ def save_chunk_part(
     chunk_index: int,
     chunk_bytes: bytes,
 ) -> dict[str, Any]:
-    sess = db.get(ChunkUploadSession, upload_id)
-    if not sess:
-        raise PlatformError("UPLOAD_SESSION_NOT_FOUND", "分片上传会话不存在", status_code=404)
-    ensure_course_owner_or_admin(db, sess.course_id, teacher)
-    if sess.status != "uploading":
-        raise PlatformError("UPLOAD_SESSION_CLOSED", "该分片上传会话已完成或已关闭", status_code=400)
-    if chunk_index < 0 or chunk_index >= sess.total_chunks:
-        raise PlatformError("INVALID_CHUNK_INDEX", f"非法的分片序号: {chunk_index}", status_code=400)
     if not chunk_bytes:
         raise PlatformError("EMPTY_CHUNK", "上传的分片内容为空", status_code=400)
+    if len(chunk_bytes) > MAX_SINGLE_CHUNK_BYTES:
+        raise PlatformError("CHUNK_TOO_LARGE", "单个分片大小不能超过 64 MB", status_code=413)
 
-    temp_dir = Path(sess.temp_dir) if sess.temp_dir else prepare_chunk_temp_dir(sess.upload_id)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    part_path = temp_dir / f"chunk_{chunk_index:06d}.part"
-    part_path.write_bytes(chunk_bytes)
+    lock = _get_upload_lock(upload_id)
+    with lock:
+        sess = db.get(ChunkUploadSession, upload_id)
+        if not sess:
+            raise PlatformError("UPLOAD_SESSION_NOT_FOUND", "分片上传会话不存在", status_code=404)
+        db.refresh(sess)
+        ensure_course_owner_or_admin(db, sess.course_id, teacher)
+        if sess.status != "uploading":
+            raise PlatformError("UPLOAD_SESSION_CLOSED", "该分片上传会话已完成或已关闭", status_code=400)
+        if chunk_index < 0 or chunk_index >= sess.total_chunks:
+            raise PlatformError("INVALID_CHUNK_INDEX", f"非法的分片序号: {chunk_index}", status_code=400)
 
-    received = sorted(set(int(x) for x in (sess.received_chunks_json or [])) | {chunk_index})
-    sess.received_chunks_json = received
-    sess.temp_dir = str(temp_dir)
-    db.commit()
-    return {
-        "upload_id": sess.upload_id,
-        "chunk_index": chunk_index,
-        "received_count": len(received),
-        "uploaded_chunks": received,
-        "total_chunks": sess.total_chunks,
-    }
+        temp_dir = Path(sess.temp_dir) if sess.temp_dir else prepare_chunk_temp_dir(sess.upload_id)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        part_path = temp_dir / f"chunk_{chunk_index:06d}.part"
+
+        existing_other_bytes = 0
+        for p in temp_dir.glob("chunk_*.part"):
+            if p.name == part_path.name:
+                continue
+            try:
+                existing_other_bytes += p.stat().st_size
+            except OSError:
+                continue
+
+        max_video_bytes = settings.max_video_upload_mb * 1024 * 1024
+        declared_cap = min(max_video_bytes, max(int(sess.total_size or 0), 0) + 1024 * 1024)
+        if existing_other_bytes + len(chunk_bytes) > declared_cap:
+            raise PlatformError("VIDEO_TOO_LARGE", "累计分片大小超出声明或允许的最大视频体积", status_code=413)
+
+        part_tmp = temp_dir / f"chunk_{chunk_index:06d}.part.tmp"
+        part_tmp.write_bytes(chunk_bytes)
+        os.replace(part_tmp, part_path)
+
+        received = _scan_verified_chunk_indices(temp_dir, sess.total_chunks)
+        sess.received_chunks_json = received
+        sess.temp_dir = str(temp_dir)
+        db.commit()
+        return {
+            "upload_id": sess.upload_id,
+            "chunk_index": chunk_index,
+            "received_count": len(received),
+            "uploaded_chunks": received,
+            "total_chunks": sess.total_chunks,
+        }
 
 
 async def complete_chunk_video_upload(
@@ -354,70 +497,134 @@ async def complete_chunk_video_upload(
     title: str = "",
     knowledge_points: list[str] | None = None,
     run_inline: bool = False,
+    subtitle_filename: str = "",
+    subtitle_text: str = "",
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    sess = db.get(ChunkUploadSession, upload_id)
-    if not sess:
-        raise PlatformError("UPLOAD_SESSION_NOT_FOUND", "分片上传会话不存在", status_code=404)
-    course = ensure_course_owner_or_admin(db, sess.course_id, teacher)
-    if sess.status != "uploading":
-        raise PlatformError("UPLOAD_SESSION_CLOSED", "该分片上传会话已合并完成", status_code=400)
+    subtitle_segments: list[dict[str, Any]] = []
+    clean_sub_text = (subtitle_text or "").strip()
+    if clean_sub_text:
+        sub_raw = clean_sub_text.encode("utf-8")
+        if len(sub_raw) > MAX_SUBTITLE_BYTES:
+            raise PlatformError("SUBTITLE_TOO_LARGE", "外挂字幕内容不能超过 5 MB", status_code=413)
+        sub_name = (subtitle_filename or "subtitle.srt").strip() or "subtitle.srt"
+        if Path(sub_name).suffix.lower() not in (".srt", ".vtt"):
+            sub_name = f"{sub_name}.srt"
+        subtitle_segments = await asyncio.to_thread(parse_subtitle_bytes, sub_name, sub_raw)
 
-    received_set = set(int(x) for x in (sess.received_chunks_json or []))
-    missing = [i for i in range(sess.total_chunks) if i not in received_set]
-    if missing:
-        raise PlatformError("CHUNKS_INCOMPLETE", f"仍有分片未上传完成: {missing[:10]}", status_code=400)
+    lock = _get_upload_lock(upload_id)
+    with lock:
+        sess = db.get(ChunkUploadSession, upload_id)
+        if not sess:
+            raise PlatformError("UPLOAD_SESSION_NOT_FOUND", "分片上传会话不存在", status_code=404)
+        db.refresh(sess)
+        course = ensure_course_owner_or_admin(db, sess.course_id, teacher)
+        resolved_title = title.strip() or sess.title or Path(sess.filename).stem
+        if sess.status == "completed":
+            existing_video = db.scalars(
+                select(VideoResource)
+                .where(VideoResource.course_id == course.id, VideoResource.title == resolved_title)
+                .order_by(VideoResource.created_at.desc())
+            ).first()
+            if existing_video:
+                return {
+                    "video_id": existing_video.id,
+                    "title": existing_video.title,
+                    "media_url": existing_video.media_url,
+                    "duration_sec": existing_video.duration_sec,
+                    "file_size_mb": existing_video.file_size_mb,
+                    "outline_status": existing_video.outline_status,
+                    "ai_job_id": existing_video.ai_job_id,
+                    "job_status": "succeeded" if existing_video.outline_status == OutlineStatus.DRAFT_REVIEW else "running",
+                    "error_message": None,
+                }
+            raise PlatformError("UPLOAD_SESSION_CLOSED", "该分片上传会话已合并完成", status_code=400)
+        if sess.status == "completing":
+            raise PlatformError("UPLOAD_COMPLETING", "该分片上传正在合并处理中，请稍后重试", status_code=409)
+        if sess.status != "uploading":
+            raise PlatformError("UPLOAD_SESSION_CLOSED", "该分片上传会话已合并完成", status_code=400)
 
-    temp_dir = Path(sess.temp_dir)
-    disk_path, rel_media_url, ai_fetch_url, size_mb = merge_chunks_to_video(
-        sess.filename, temp_dir, sess.total_chunks
-    )
+        temp_dir = Path(sess.temp_dir)
+        verified_chunks = _scan_verified_chunk_indices(temp_dir, sess.total_chunks)
+        verified_set = set(verified_chunks)
+        missing = [i for i in range(sess.total_chunks) if i not in verified_set]
+        if missing:
+            raise PlatformError("CHUNKS_INCOMPLETE", f"仍有分片未上传完成: {missing[:10]}", status_code=400)
+
+        sess.received_chunks_json = verified_chunks
+        sess.status = "completing"
+        sess_filename = sess.filename
+        sess_total_chunks = sess.total_chunks
+        db.commit()
+
+    rel_media_url: str | None = None
     try:
-        check_course_storage_quota(course, size_mb)
-    except PlatformError:
-        disk_path.unlink(missing_ok=True)
+        disk_path, rel_media_url, ai_fetch_url, size_mb = await asyncio.to_thread(
+            merge_chunks_to_video, sess_filename, temp_dir, sess_total_chunks
+        )
+        _check_course_storage_quota(course, size_mb)
+
+        probed_duration = await asyncio.to_thread(probe_video_duration_sec, disk_path, 300)
+        if subtitle_segments:
+            probed_duration = max(probed_duration, int(subtitle_segments[-1]["end_sec"]))
+
+        existing_count = (
+            db.scalar(select(func.count()).select_from(VideoResource).where(VideoResource.course_id == course.id)) or 0
+        )
+
+        video = VideoResource(
+            course_id=course.id,
+            title=resolved_title,
+            media_url=rel_media_url,
+            duration_sec=probed_duration,
+            order_index=existing_count + 1,
+            file_size_mb=size_mb,
+            outline_status=OutlineStatus.PROCESSING,
+        )
+        db.add(video)
+        sess.status = "completed"
+        course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
+        db.commit()
+    except Exception:
+        db.rollback()
+        if rel_media_url:
+            unlink_media_rel_url(rel_media_url)
+        sess_reset = db.get(ChunkUploadSession, upload_id)
+        if sess_reset and sess_reset.status == "completing":
+            sess_reset.status = "uploading" if temp_dir.is_dir() else "failed"
+            db.commit()
         raise
 
-    probed_duration = probe_video_duration_sec(disk_path, default_sec=300)
-    resolved_title = title.strip() or sess.title or Path(sess.filename).stem
-    existing_count = (
-        db.scalar(select(func.count()).select_from(VideoResource).where(VideoResource.course_id == course.id)) or 0
-    )
+    shutil.rmtree(temp_dir, ignore_errors=True)
 
-    video = VideoResource(
-        course_id=course.id,
-        title=resolved_title,
-        media_url=rel_media_url,
-        duration_sec=probed_duration,
-        order_index=existing_count + 1,
-        file_size_mb=size_mb,
-        outline_status=OutlineStatus.PROCESSING,
-    )
-    db.add(video)
-    sess.status = "completed"
-    course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
-    db.flush()
-
-    job_data = await ai_client.submit_video_chapterization_job(
-        course_id=course.id,
-        payload={
-            "video_id": video.id,
-            "video_title": resolved_title,
-            "media_url": ai_fetch_url,
-            "duration_sec": probed_duration,
-            "transcript_segments": [],
-            "knowledge_points": knowledge_points or [],
-        },
-        idempotency_key=f"chapterize_{video.id}",
-        request_id=request_id,
-        run_inline=run_inline,
-        caller_role=teacher.role,
-        caller_id=teacher.id,
-    )
+    try:
+        job_data = await ai_client.submit_video_chapterization_job(
+            course_id=course.id,
+            payload={
+                "video_id": video.id,
+                "video_title": resolved_title,
+                "media_url": ai_fetch_url,
+                "duration_sec": probed_duration,
+                "transcript_segments": subtitle_segments,
+                "knowledge_points": knowledge_points or [],
+            },
+            idempotency_key=f"chapterize_{video.id}",
+            request_id=request_id,
+            run_inline=run_inline,
+            caller_role=teacher.role,
+            caller_id=teacher.id,
+        )
+    except Exception:
+        db.refresh(video)
+        if video.outline_status == OutlineStatus.PROCESSING:
+            video.outline_status = OutlineStatus.FAILED
+            db.commit()
+        raise
+    db.refresh(video)
     video.ai_job_id = job_data.get("job_id")
     if job_data.get("status") == "succeeded" and job_data.get("result"):
         apply_chapterization_result_to_video(db, video, job_data["result"])
-    elif job_data.get("status") == "failed":
+    elif job_data.get("status") == "failed" and video.outline_status != OutlineStatus.PUBLISHED:
         video.outline_status = OutlineStatus.FAILED
 
     record_audit(
@@ -426,9 +633,10 @@ async def complete_chunk_video_upload(
         action="COMPLETE_CHUNK_VIDEO_UPLOAD",
         target_type="video_resource",
         target_id=video.id,
-        detail=f"分片合并上传视频《{resolved_title}》({sess.total_chunks} 片, {size_mb}MB) 并启动 AI 章节化 ({video.ai_job_id})",
+        detail=f"分片合并上传视频《{resolved_title}》({sess_total_chunks} 片, {size_mb}MB) 并启动 AI 章节化 ({video.ai_job_id})",
     )
     db.commit()
+    _release_upload_lock(upload_id)
     return {
         "video_id": video.id,
         "title": video.title,
@@ -438,6 +646,7 @@ async def complete_chunk_video_upload(
         "outline_status": video.outline_status,
         "ai_job_id": video.ai_job_id,
         "job_status": job_data.get("status"),
+        "error_message": job_data.get("error_message"),
     }
 
 
@@ -527,6 +736,7 @@ async def sync_video_ai_job(
         return {"video_id": video.id, "outline_status": video.outline_status, "job_status": "unreachable", "progress": 0}
 
     j_status = job_data.get("status", "running")
+    db.refresh(video)
     if j_status == "succeeded" and job_data.get("result") and video.outline_status == OutlineStatus.PROCESSING:
         apply_chapterization_result_to_video(db, video, job_data["result"])
         db.commit()
@@ -591,18 +801,22 @@ def save_calibrated_outline(
         raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在", status_code=404)
     ensure_course_owner_or_admin(db, video.course_id, teacher)
 
-    cleaned = [
-        {
-            "chapter_id": ch.get("chapter_id") or f"ch_{video.id}_{uuid.uuid4().hex[:6]}",
-            "order_index": idx + 1,
-            "title": str(ch.get("title", "")).strip() or f"第 {idx + 1} 节",
-            "summary": str(ch.get("summary", "")).strip(),
-            "start_sec": max(0, int(ch.get("start_sec", 0))),
-            "end_sec": max(1, int(ch.get("end_sec", video.duration_sec))),
-            "knowledge_points": ch.get("knowledge_points") or [],
-        }
-        for idx, ch in enumerate(chapters)
-    ]
+    cleaned: list[dict[str, Any]] = []
+    for idx, ch in enumerate(chapters):
+        start_s = max(0, int(ch.get("start_sec", 0)))
+        raw_end = int(ch.get("end_sec", max(start_s + 1, video.duration_sec)))
+        end_s = max(start_s + 1, raw_end)
+        cleaned.append(
+            {
+                "chapter_id": ch.get("chapter_id") or f"ch_{video.id}_{uuid.uuid4().hex[:6]}",
+                "order_index": idx + 1,
+                "title": str(ch.get("title", "")).strip() or f"第 {idx + 1} 节",
+                "summary": str(ch.get("summary", "")).strip(),
+                "start_sec": start_s,
+                "end_sec": end_s,
+                "knowledge_points": ch.get("knowledge_points") or [],
+            }
+        )
 
     max_ver = db.scalar(select(func.max(OutlineVersion.version_no)).where(OutlineVersion.video_id == video.id)) or 0
     ver = OutlineVersion(
@@ -631,6 +845,40 @@ def save_calibrated_outline(
     return ver
 
 
+async def _sync_published_outline_chunks(
+    *,
+    video: VideoResource,
+    target_ver: OutlineVersion,
+    teacher: User,
+    request_id: str | None = None,
+) -> None:
+    if video.is_hidden:
+        return
+    for ch in target_ver.chapters_json:
+        ch_start = int(ch.get("start_sec", 0))
+        ch_end = int(ch.get("end_sec", video.duration_sec))
+        seg_text = "\n".join(
+            s["text"]
+            for s in (video.transcript_json or [])
+            if int(s.get("start_sec", 0)) >= ch_start and int(s.get("start_sec", 0)) < max(ch_end, ch_start + 1)
+        )
+        await ai_client.upsert_document(
+            course_id=video.course_id,
+            document_id=f"transcript_{video.id}_{ch.get('order_index', 1)}",
+            title=f"{video.title} - {ch.get('title', '')}",
+            source_type="video_transcript",
+            content=f"{ch.get('title', '')}\n{ch.get('summary', '')}\n{seg_text}",
+            metadata={
+                "video_id": video.id,
+                "chapter_id": ch.get("chapter_id"),
+                "start_sec": ch_start,
+            },
+            request_id=request_id,
+            caller_role=teacher.role,
+            caller_id=teacher.id,
+        )
+
+
 async def publish_outline_version(
     db: Session,
     *,
@@ -648,37 +896,20 @@ async def publish_outline_version(
     if not target_ver or target_ver.video_id != video.id:
         raise PlatformError("OUTLINE_VERSION_NOT_FOUND", "指定的提纲历史版本不存在", status_code=404)
 
-    all_vers = db.scalars(select(OutlineVersion).where(OutlineVersion.video_id == video.id)).all()
+    all_vers = list(db.scalars(select(OutlineVersion).where(OutlineVersion.video_id == video.id)).all())
+    all_prev_indices: set[int] = set()
     for v in all_vers:
+        for idx, ch in enumerate(v.chapters_json or [], start=1):
+            all_prev_indices.add(int(ch.get("order_index") or idx))
         v.is_published = v.id == target_ver.id
+
+    new_indices = {
+        int(ch.get("order_index") or idx)
+        for idx, ch in enumerate(target_ver.chapters_json or [], start=1)
+    }
 
     video.published_version_id = target_ver.id
     video.outline_status = OutlineStatus.PUBLISHED
-
-    if not video.is_hidden:
-        for ch in target_ver.chapters_json:
-            ch_start = int(ch.get("start_sec", 0))
-            ch_end = int(ch.get("end_sec", video.duration_sec))
-            seg_text = "\n".join(
-                s["text"]
-                for s in (video.transcript_json or [])
-                if int(s.get("start_sec", 0)) >= ch_start and int(s.get("start_sec", 0)) < max(ch_end, ch_start + 1)
-            )
-            await ai_client.upsert_document(
-                course_id=video.course_id,
-                document_id=f"transcript_{video.id}_{ch.get('order_index', 1)}",
-                title=f"{video.title} - {ch.get('title', '')}",
-                source_type="video_transcript",
-                content=f"{ch.get('title', '')}\n{ch.get('summary', '')}\n{seg_text}",
-                metadata={
-                    "video_id": video.id,
-                    "chapter_id": ch.get("chapter_id"),
-                    "start_sec": ch_start,
-                },
-                request_id=request_id,
-                caller_role=teacher.role,
-                caller_id=teacher.id,
-            )
 
     record_audit(
         db,
@@ -689,6 +920,19 @@ async def publish_outline_version(
         detail=f"正式发布提纲版本 v{target_ver.version_no} 对学生端可见",
     )
     db.commit()
+
+    await _sync_published_outline_chunks(
+        video=video,
+        target_ver=target_ver,
+        teacher=teacher,
+        request_id=request_id,
+    )
+    for stale_idx in sorted(all_prev_indices - new_indices):
+        await ai_client.delete_document(
+            course_id=video.course_id,
+            document_id=f"transcript_{video.id}_{stale_idx}",
+            request_id=request_id,
+        )
     return target_ver
 
 
@@ -704,7 +948,7 @@ async def upload_course_document(
 ) -> CourseDocument:
     course = ensure_course_owner_or_admin(db, course_id, teacher)
     est_mb = round(max(0.2, len(content_text) / 50000), 2)
-    check_course_storage_quota(course, est_mb)
+    _check_course_storage_quota(course, est_mb)
 
     doc = CourseDocument(
         course_id=course_id,
@@ -715,20 +959,25 @@ async def upload_course_document(
         file_size_mb=est_mb,
     )
     db.add(doc)
-    db.flush()
     course.storage_used_mb = round((course.storage_used_mb or 0.0) + doc.file_size_mb, 2)
+    db.commit()
 
-    idx_res = await ai_client.upsert_document(
-        course_id=course_id,
-        document_id=doc.id,
-        title=title,
-        source_type="document",
-        content=content_text,
-        metadata={"file_format": file_format},
-        request_id=request_id,
-        caller_role=teacher.role,
-        caller_id=teacher.id,
-    )
+    try:
+        idx_res = await ai_client.upsert_document(
+            course_id=course_id,
+            document_id=doc.id,
+            title=title,
+            source_type="document",
+            content=content_text,
+            metadata={"file_format": file_format},
+            request_id=request_id,
+            caller_role=teacher.role,
+            caller_id=teacher.id,
+        )
+    except Exception:
+        doc.index_status = DocumentIndexStatus.STALE
+        db.commit()
+        raise
     doc.index_status = DocumentIndexStatus.READY if not idx_res.get("degraded") else DocumentIndexStatus.STALE
     record_audit(
         db,
@@ -755,11 +1004,28 @@ async def upload_real_document_file(
     orig_name = document_file.filename or "document.pdf"
     raw_bytes, rel_file_url, size_mb = await save_document_upload(document_file)
     try:
-        check_course_storage_quota(course, size_mb)
-        file_format, extracted_text = parse_document_bytes(orig_name, raw_bytes)
+        _check_course_storage_quota(course, size_mb)
+
+        async def _cloud_ocr(images: list[str]) -> list[str] | None:
+            return await ai_client.extract_ocr_pages(
+                course_id=course_id,
+                images=images,
+                request_id=request_id,
+                caller_role=teacher.role,
+                caller_id=teacher.id,
+            )
+
+        file_format, extracted_text = await parse_document_bytes_async(
+            orig_name,
+            raw_bytes,
+            cloud_ocr_fn=_cloud_ocr,
+        )
     except PlatformError:
         unlink_media_rel_url(rel_file_url)
         raise
+    except Exception as exc:
+        unlink_media_rel_url(rel_file_url)
+        raise PlatformError("DOCUMENT_PARSE_FAILED", f"文档解析失败，请检查文件是否损坏: {exc}", status_code=400) from exc
 
     resolved_title = title.strip() or orig_name
     doc = CourseDocument(
@@ -771,21 +1037,31 @@ async def upload_real_document_file(
         index_status=DocumentIndexStatus.INDEXING,
         file_size_mb=size_mb,
     )
-    db.add(doc)
-    db.flush()
-    course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
+    try:
+        db.add(doc)
+        course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
+        db.commit()
+    except Exception:
+        db.rollback()
+        unlink_media_rel_url(rel_file_url)
+        raise
 
-    idx_res = await ai_client.upsert_document(
-        course_id=course_id,
-        document_id=doc.id,
-        title=resolved_title,
-        source_type="document",
-        content=extracted_text,
-        metadata={"file_format": file_format, "file_url": rel_file_url},
-        request_id=request_id,
-        caller_role=teacher.role,
-        caller_id=teacher.id,
-    )
+    try:
+        idx_res = await ai_client.upsert_document(
+            course_id=course_id,
+            document_id=doc.id,
+            title=resolved_title,
+            source_type="document",
+            content=extracted_text,
+            metadata={"file_format": file_format, "file_url": rel_file_url},
+            request_id=request_id,
+            caller_role=teacher.role,
+            caller_id=teacher.id,
+        )
+    except Exception:
+        doc.index_status = DocumentIndexStatus.STALE
+        db.commit()
+        raise
     doc.index_status = DocumentIndexStatus.READY if not idx_res.get("degraded") else DocumentIndexStatus.STALE
     record_audit(
         db,
@@ -823,8 +1099,9 @@ async def delete_course_document(
     if doc.index_status != DocumentIndexStatus.REMOVED:
         course.storage_used_mb = round(max(0.0, (course.storage_used_mb or 0.0) - (doc.file_size_mb or 0.0)), 2)
 
-    unlink_media_rel_url(doc.file_url)
-    await ai_client.delete_document(course_id=doc.course_id, document_id=doc.id, request_id=request_id)
+    file_url_bak = doc.file_url
+    doc_course_id = doc.course_id
+    doc_id_bak = doc.id
     title_bak = doc.title
     db.delete(doc)
     record_audit(
@@ -836,4 +1113,99 @@ async def delete_course_document(
         detail=f"删除讲义《{title_bak}》并清理 AI 知识库索引",
     )
     db.commit()
+
+    safe_unlink_media_if_unreferenced(db, file_url_bak)
+    await ai_client.delete_document(course_id=doc_course_id, document_id=doc_id_bak, request_id=request_id)
     return {"deleted": True, "id": document_id, "storage_used_mb": course.storage_used_mb}
+
+
+async def delete_course_video(
+    db: Session,
+    *,
+    teacher: User,
+    video_id: str,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    video = db.get(VideoResource, video_id)
+    if not video:
+        raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在", status_code=404)
+    course = ensure_course_owner_or_admin(db, video.course_id, teacher)
+
+    chapter_indices = collect_video_transcript_indices(db, video_id=video.id)
+    media_url_bak = video.media_url
+    video_course_id = video.course_id
+    video_id_bak = video.id
+
+    if not video.is_hidden:
+        course.storage_used_mb = round(max(0.0, (course.storage_used_mb or 0.0) - (video.file_size_mb or 0.0)), 2)
+
+    title_bak = video.title
+    db.execute(delete(VideoNote).where(VideoNote.video_id == video.id))
+    db.execute(delete(LearningEvent).where(LearningEvent.video_id == video.id))
+    db.execute(delete(OutlineVersion).where(OutlineVersion.video_id == video.id))
+    db.delete(video)
+
+    record_audit(
+        db,
+        actor=teacher,
+        action="DELETE_COURSE_VIDEO",
+        target_type="video_resource",
+        target_id=video_id,
+        detail=f"删除授课视频《{title_bak}》并清理提纲版本与 AI 知识库转写切片",
+    )
+    db.commit()
+
+    for ch_idx in chapter_indices:
+        await ai_client.delete_document(
+            course_id=video_course_id,
+            document_id=f"transcript_{video_id_bak}_{ch_idx}",
+            request_id=request_id,
+        )
+    safe_unlink_media_if_unreferenced(db, media_url_bak)
+    return {"deleted": True, "id": video_id, "storage_used_mb": course.storage_used_mb}
+
+
+async def update_course_video(
+    db: Session,
+    *,
+    teacher: User,
+    video_id: str,
+    title: str,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    video = db.get(VideoResource, video_id)
+    if not video:
+        raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在", status_code=404)
+    ensure_course_owner_or_admin(db, video.course_id, teacher)
+
+    clean_title = (title or "").strip()
+    if not clean_title:
+        raise PlatformError("VALIDATION_ERROR", "视频名称不能为空", status_code=400)
+
+    old_title = video.title
+    video.title = clean_title
+    if clean_title != old_title and video.published_version_id:
+        target_ver = db.get(OutlineVersion, video.published_version_id)
+        if target_ver:
+            await _sync_published_outline_chunks(
+                video=video,
+                target_ver=target_ver,
+                teacher=teacher,
+                request_id=request_id,
+            )
+
+    record_audit(
+        db,
+        actor=teacher,
+        action="UPDATE_COURSE_VIDEO",
+        target_type="video_resource",
+        target_id=video.id,
+        detail=f"修改授课视频名称：《{old_title}》 -> 《{clean_title}》",
+    )
+    db.commit()
+    return {
+        "id": video.id,
+        "course_id": video.course_id,
+        "title": video.title,
+        "outline_status": video.outline_status,
+    }

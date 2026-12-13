@@ -9,11 +9,11 @@ import math
 import re
 from typing import Any
 from app.core.config import settings
+from app.core.text_utils import extract_weighted_features
 
 logger = logging.getLogger(__name__)
 
 LOCAL_EMBEDDING_DIM = 64
-_STOP_CHARS = set("的了在是我有和就不人都一上也很到说要去你会着没看好这那吗呢吧啊请问么什如何怎样为能可中与及或把被让给对从向")
 
 
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
@@ -25,34 +25,10 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     return max(0.0, dot / (norm_a * norm_b))
 
 
-def _extract_weighted_features(text: str) -> list[tuple[str, float]]:
-    lowered = (text or "").lower()
-    features: list[tuple[str, float]] = []
-
-    ascii_tokens = re.findall(r"[a-z0-9_+#.-]{2,}", lowered)
-    for idx, tok in enumerate(ascii_tokens):
-        features.append((f"w:{tok}", 2.8))
-        if idx + 1 < len(ascii_tokens):
-            features.append((f"wb:{tok}_{ascii_tokens[idx + 1]}", 1.8))
-
-    cjk_chars = re.findall(r"[\u4e00-\u9fff]", lowered)
-    for idx in range(len(cjk_chars) - 1):
-        bg = cjk_chars[idx] + cjk_chars[idx + 1]
-        if bg[0] in _STOP_CHARS or bg[1] in _STOP_CHARS:
-            continue
-        features.append((f"bg:{bg}", 1.8))
-
-    if not features:
-        for ch in cjk_chars:
-            if ch not in _STOP_CHARS:
-                features.append((f"ch:{ch}", 1.0))
-    return features
-
-
 def compute_local_feature_hash_vector(text: str, dim: int = LOCAL_EMBEDDING_DIM) -> list[float]:
     """基于 Weinberger 有符号特征哈希生成确定性 64 维 L2 归一化向量。"""
     vec = [0.0] * dim
-    for feat, weight in _extract_weighted_features(text):
+    for feat, weight in extract_weighted_features(text):
         digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
         bucket = int.from_bytes(digest[:4], "little") % dim
         sign = 1.0 if (digest[4] & 1) == 0 else -1.0
@@ -72,8 +48,11 @@ class EmbeddingClient:
         provider = settings.ai_provider.lower().strip()
         if provider == "openai" and settings.openai_api_key and settings.openai_embedding_model:
             model = settings.openai_embedding_model.strip()
+            if model.startswith("openai/"):
+                model = model[len("openai/"):]
             kwargs: dict[str, Any] = {
-                "model": model if "/" in model else f"openai/{model}",
+                "model": model,
+                "custom_llm_provider": "openai",
                 "api_key": settings.openai_api_key,
                 "timeout": 20.0,
             }
@@ -90,37 +69,59 @@ class EmbeddingClient:
             }
         return None
 
-    def embed_texts_sync(self, texts: list[str]) -> list[list[float]]:
+    def _embedding_batch_size(self, kwargs: dict[str, Any]) -> int:
+        # 阿里云百炼 text-embedding-v4 单次上限为 10 条；Gemini batchEmbedContents 单次上限为 100 条
+        return 10 if kwargs.get("custom_llm_provider") == "openai" else 100
+
+    def embed_texts_with_status_sync(self, texts: list[str]) -> tuple[list[list[float]], bool]:
         if not texts:
-            return []
+            return [], False
         kwargs = self._resolve_litellm_embedding_kwargs()
         if not kwargs:
-            return self.embed_local_hash(texts)
+            return self.embed_local_hash(texts), False
+        batch_size = self._embedding_batch_size(kwargs)
         try:
             import litellm
 
-            resp = litellm.embedding(input=texts, **kwargs)
-            data = sorted(resp.data, key=lambda x: x["index"])
-            return [item["embedding"] for item in data]
+            vectors: list[list[float]] = []
+            for start in range(0, len(texts), batch_size):
+                batch = texts[start : start + batch_size]
+                resp = litellm.embedding(input=batch, **kwargs)
+                data = sorted(resp.data, key=lambda x: x["index"])
+                vectors.extend(item["embedding"] for item in data)
+            return vectors, False
         except Exception as exc:
             logger.warning("Sync embedding degraded to local 64d feature-hash vector: %s", exc)
-            return self.embed_local_hash(texts)
+            return self.embed_local_hash(texts), True
 
-    async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+    async def embed_texts_with_status_async(self, texts: list[str]) -> tuple[list[list[float]], bool]:
         if not texts:
-            return []
+            return [], False
         kwargs = self._resolve_litellm_embedding_kwargs()
         if not kwargs:
-            return self.embed_local_hash(texts)
+            return self.embed_local_hash(texts), False
+        batch_size = self._embedding_batch_size(kwargs)
         try:
             import litellm
 
-            resp = await litellm.aembedding(input=texts, **kwargs)
-            data = sorted(resp.data, key=lambda x: x["index"])
-            return [item["embedding"] for item in data]
+            vectors: list[list[float]] = []
+            for start in range(0, len(texts), batch_size):
+                batch = texts[start : start + batch_size]
+                resp = await litellm.aembedding(input=batch, **kwargs)
+                data = sorted(resp.data, key=lambda x: x["index"])
+                vectors.extend(item["embedding"] for item in data)
+            return vectors, False
         except Exception as exc:
             logger.warning("Async embedding degraded to local 64d feature-hash vector: %s", exc)
-            return self.embed_local_hash(texts)
+            return self.embed_local_hash(texts), True
+
+    def embed_texts_sync(self, texts: list[str]) -> list[list[float]]:
+        vectors, _degraded = self.embed_texts_with_status_sync(texts)
+        return vectors
+
+    async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+        vectors, _degraded = await self.embed_texts_with_status_async(texts)
+        return vectors
 
 
 embedding_client = EmbeddingClient()

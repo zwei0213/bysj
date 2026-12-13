@@ -1,32 +1,53 @@
-from collections import Counter
 import math
 import re
 import time
 from typing import Any
+from app.core.config import settings
+from app.core.errors import AppError
+from app.core.text_utils import lexical_cosine_similarity
 from app.providers.asr_provider import asr_client
 from app.providers.embedding_provider import compute_local_feature_hash_vector, cosine_similarity
 from app.providers.llm_provider import llm_client
 from app.services.telemetry_store import telemetry_store
-from app.services.vector_store import _tokenize_mixed, knowledge_store
+from app.services.vector_store import knowledge_store
 
 _TRANSITION_PREFIX_RE = re.compile(
     r"^(接下来|接着|下面我们|下面来看|第二部分|第三部分|第四部分|第五部分|最后我们|最后来看|此外|另一方面|下面进入|现在进入|本节总结|总结一下|首先我们|第一部分)"
 )
+_HMS_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:[.,](\d+))?$")
 
 
-def _lexical_cosine(text_a: str, text_b: str) -> float:
-    toks_a = Counter(_tokenize_mixed(text_a))
-    toks_b = Counter(_tokenize_mixed(text_b))
-    if not toks_a or not toks_b:
-        return 0.0
-    dot = sum(cnt * toks_b.get(tok, 0) for tok, cnt in toks_a.items())
-    norm_a = math.sqrt(sum(v * v for v in toks_a.values())) or 1.0
-    norm_b = math.sqrt(sum(v * v for v in toks_b.values())) or 1.0
-    return max(0.0, dot / (norm_a * norm_b))
+def _safe_int_sec(val: Any, default: int = 0) -> int:
+    """将任意秒数输入（None/int/float/浮点字符串/MM:SS/HH:MM:SS/非法值）安全转换为非负整数秒。"""
+    if val is None or isinstance(val, bool):
+        return max(0, int(default))
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        return max(0, int(round(val))) if math.isfinite(val) else max(0, int(default))
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned:
+            return max(0, int(default))
+        m = _HMS_RE.match(cleaned)
+        if m:
+            hrs = int(m.group(1) or 0)
+            mins = int(m.group(2))
+            secs = int(m.group(3))
+            frac = float(f"0.{m.group(4)}") if m.group(4) else 0.0
+            return max(0, int(round(hrs * 3600 + mins * 60 + secs + frac)))
+        stripped = cleaned.rstrip("sS秒").strip()
+        try:
+            fval = float(stripped)
+            if math.isfinite(fval):
+                return max(0, int(round(fval)))
+        except ValueError:
+            return max(0, int(default))
+    return max(0, int(default))
 
 
 def _window_similarity(text_a: str, text_b: str) -> float:
-    lex = _lexical_cosine(text_a, text_b)
+    lex = lexical_cosine_similarity(text_a, text_b)
     vec_a = compute_local_feature_hash_vector(text_a)
     vec_b = compute_local_feature_hash_vector(text_b)
     dense = cosine_similarity(vec_a, vec_b)
@@ -47,10 +68,11 @@ class V1SemanticChapterizer:
 
     async def chapterize(self, *, course_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         started = time.perf_counter()
+        llm_client.ensure_api_configured()
         video_id = payload.get("video_id", "vid_unknown")
         video_title = payload.get("video_title", "未命名授课视频")
         media_url = (payload.get("media_url") or "").strip()
-        duration_sec = max(1, int(payload.get("duration_sec") or 600))
+        duration_sec = max(1, _safe_int_sec(payload.get("duration_sec"), 600))
         raw_text = (payload.get("raw_transcript_text") or "").strip()
         provided_segments: list[dict[str, Any]] = payload.get("transcript_segments") or []
         topic_hints: list[str] = payload.get("knowledge_points") or []
@@ -137,7 +159,7 @@ class V1SemanticChapterizer:
                     if int(s["start_sec"]) >= ch_start and int(s["start_sec"]) < max(ch_end, ch_start + 1)
                 ) or ch.get("summary", "")
                 doc_id = f"transcript_{video_id}_{ch.get('order_index', 1)}"
-                knowledge_store.upsert_document(
+                await knowledge_store.upsert_document_async(
                     course_id,
                     doc_id,
                     title=f"{video_title} - {ch.get('title', '')}",
@@ -175,9 +197,10 @@ class V1SemanticChapterizer:
     async def regenerate_single_chapter(self, *, course_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """按指定时间区间与教师指令重新生成单个章节的标题、摘要与知识点。"""
         started = time.perf_counter()
+        llm_client.ensure_api_configured()
         video_title = str(payload.get("video_title") or "授课视频").strip()
-        start_sec = max(0, int(payload.get("start_sec") or 0))
-        end_sec = max(start_sec + 1, int(payload.get("end_sec") or max(60, start_sec + 60)))
+        start_sec = _safe_int_sec(payload.get("start_sec"), 0)
+        end_sec = max(start_sec + 1, _safe_int_sec(payload.get("end_sec"), max(60, start_sec + 60)))
         raw_segments: list[dict[str, Any]] = payload.get("transcript_segments") or []
         current_title = str(payload.get("current_title") or "").strip()
         instruction = str(payload.get("instruction") or "").strip()
@@ -187,8 +210,8 @@ class V1SemanticChapterizer:
             for s in raw_segments
             if isinstance(s, dict)
             and str(s.get("text") or "").strip()
-            and int(s.get("end_sec", end_sec)) > start_sec
-            and int(s.get("start_sec", 0)) < end_sec
+            and _safe_int_sec(s.get("end_sec"), end_sec) > start_sec
+            and _safe_int_sec(s.get("start_sec"), 0) < end_sec
         ]
         if not matched_segs:
             matched_segs = [s for s in raw_segments if isinstance(s, dict) and str(s.get("text") or "").strip()]
@@ -398,18 +421,29 @@ class V1SemanticChapterizer:
         *,
         duration_sec: int,
     ) -> list[dict[str, Any]]:
-        valid_items = [c for c in raw_chapters if isinstance(c, dict) and c.get("title")]
+        duration_sec = max(1, _safe_int_sec(duration_sec, 1))
+        valid_items = [c for c in raw_chapters if isinstance(c, dict) and str(c.get("title") or "").strip()]
         if not valid_items:
             valid_items = fallback_chapters
 
-        valid_items = valid_items[:8]
+        max_chapters = min(8, duration_sec)
+        valid_items = valid_items[:max_chapters]
+        n_items = len(valid_items)
         normalized: list[dict[str, Any]] = []
         cursor = 0
         for idx, ch in enumerate(valid_items):
-            raw_start = int(ch.get("start_sec", cursor))
-            start_sec = 0 if idx == 0 else max(cursor, min(raw_start, max(cursor, duration_sec - 1)))
-            default_end = duration_sec if idx == len(valid_items) - 1 else max(start_sec + 1, int(ch.get("end_sec", start_sec + 60)))
-            end_sec = duration_sec if idx == len(valid_items) - 1 else min(duration_sec, max(start_sec + 1, default_end))
+            remaining_after = n_items - 1 - idx
+            max_end = duration_sec - remaining_after
+            max_start = max_end - 1
+
+            raw_start = _safe_int_sec(ch.get("start_sec"), cursor)
+            start_sec = 0 if idx == 0 else max(cursor, min(raw_start, max_start))
+            if idx == n_items - 1:
+                end_sec = duration_sec
+            else:
+                fallback_span = max(1, (duration_sec - start_sec) // (remaining_after + 1))
+                raw_end = _safe_int_sec(ch.get("end_sec"), start_sec + fallback_span)
+                end_sec = min(max_end, max(start_sec + 1, raw_end))
             cursor = end_sec
 
             clean_title, _ = telemetry_store.sanitize_output_text(str(ch.get("title") or f"第 {idx + 1} 节").strip())
@@ -446,15 +480,18 @@ class V1SemanticChapterizer:
         topic_hints: list[str],
     ) -> tuple[list[dict[str, Any]], bool]:
         if provided_segments:
-            cleaned = [
-                {
-                    "start_sec": int(seg.get("start_sec", idx * 60)),
-                    "end_sec": max(int(seg.get("start_sec", idx * 60)) + 1, int(seg.get("end_sec", (idx + 1) * 60))),
-                    "text": str(seg.get("text", "")).strip(),
-                }
-                for idx, seg in enumerate(provided_segments)
-                if isinstance(seg, dict) and str(seg.get("text", "")).strip()
-            ]
+            cleaned: list[dict[str, Any]] = []
+            for idx, seg in enumerate(provided_segments):
+                if isinstance(seg, dict) and str(seg.get("text", "")).strip():
+                    s_sec = _safe_int_sec(seg.get("start_sec"), idx * 60)
+                    e_sec = max(s_sec + 1, _safe_int_sec(seg.get("end_sec"), max(s_sec + 1, (idx + 1) * 60)))
+                    cleaned.append(
+                        {
+                            "start_sec": s_sec,
+                            "end_sec": e_sec,
+                            "text": str(seg.get("text", "")).strip(),
+                        }
+                    )
             if cleaned:
                 return cleaned, False
 
@@ -473,7 +510,14 @@ class V1SemanticChapterizer:
                     result.append({"start_sec": start, "end_sec": end, "text": sent})
                 return result, False
 
-        # 既无音轨转写结果、又无 raw_transcript_text 和有效 provided_segments：合成占位提纲并标记 placeholder=True -> degraded=True
+        if not settings.allow_local_fallback:
+            raise AppError(
+                "EMPTY_VIDEO_TRANSCRIPT",
+                "未能从视频中识别出有效语音内容，且未提供字幕文件或讲稿文本，无法生成章节提纲。",
+                status_code=400,
+            )
+
+        # 仅离线测试/评估模式下合成占位提纲并标记 placeholder=True -> degraded=True
         topics = topic_hints or [
             f"{video_title}背景与问题定义",
             f"{video_title}核心数学原理与结构",

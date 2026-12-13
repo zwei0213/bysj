@@ -34,6 +34,9 @@ async function tryRefreshAccessToken() {
       localStorage.setItem('slp_access_token', data.access_token)
       if (data.refresh_token) localStorage.setItem('slp_refresh_token', data.refresh_token)
       if (data.user) localStorage.setItem('slp_user', JSON.stringify(data.user))
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('slp:auth-refreshed', { detail: data }))
+      }
       return true
     } catch {
       return false
@@ -49,12 +52,18 @@ function clearExpiredSessionAndRedirect() {
   localStorage.removeItem('slp_access_token')
   localStorage.removeItem('slp_refresh_token')
   localStorage.removeItem('slp_user')
-  if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
-    window.location.href = '/login'
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('slp:session-expired'))
+    if (window.location.pathname !== '/login') {
+      window.location.href = '/login'
+    }
   }
 }
 
-export async function apiRequest(path, { method = 'GET', body = undefined, headers = {}, _retried = false } = {}) {
+export async function apiRequest(
+  path,
+  { method = 'GET', body = undefined, headers = {}, includeMeta = false, _retried = false } = {}
+) {
   const token = localStorage.getItem('slp_access_token')
   const isFormData = typeof FormData !== 'undefined' && body instanceof FormData
   const isBinary =
@@ -88,7 +97,7 @@ export async function apiRequest(path, { method = 'GET', body = undefined, heade
   if (resp.status === 401 && !_retried && !path.startsWith('/api/v1/auth/')) {
     const refreshed = await tryRefreshAccessToken()
     if (refreshed) {
-      return apiRequest(path, { method, body, headers, _retried: true })
+      return apiRequest(path, { method, body, headers, includeMeta, _retried: true })
     }
     clearExpiredSessionAndRedirect()
   }
@@ -106,6 +115,9 @@ export async function apiRequest(path, { method = 'GET', body = undefined, heade
     err.details = payload?.error?.details || []
     throw err
   }
+  if (includeMeta) {
+    return { data: payload?.data ?? payload, meta: payload?.meta ?? null }
+  }
   return payload?.data ?? payload
 }
 
@@ -114,7 +126,7 @@ export async function apiRequest(path, { method = 'GET', body = undefined, heade
  */
 export async function apiStreamRequest(
   path,
-  { method = 'POST', body = undefined, headers = {}, onEvent = () => {}, _retried = false } = {}
+  { method = 'POST', body = undefined, headers = {}, onEvent = () => {}, signal = undefined, _retried = false } = {}
 ) {
   const token = localStorage.getItem('slp_access_token')
   const reqHeaders = {
@@ -131,12 +143,13 @@ export async function apiStreamRequest(
     method,
     headers: reqHeaders,
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   })
 
   if (resp.status === 401 && !_retried && !path.startsWith('/api/v1/auth/')) {
     const refreshed = await tryRefreshAccessToken()
     if (refreshed) {
-      return apiStreamRequest(path, { method, body, headers, onEvent, _retried: true })
+      return apiStreamRequest(path, { method, body, headers, onEvent, signal, _retried: true })
     }
     clearExpiredSessionAndRedirect()
   }
@@ -157,31 +170,52 @@ export async function apiStreamRequest(
   let currentEvent = 'message'
   let donePayload = null
 
+  const processLine = (rawLine) => {
+    const line = rawLine.trim()
+    if (!line) {
+      currentEvent = 'message'
+      return
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim()
+    } else if (line.startsWith('data:')) {
+      const jsonText = line.slice(5).trim()
+      let parsed = null
+      try {
+        parsed = JSON.parse(jsonText)
+      } catch {
+        // 忽略非 JSON 心跳行
+      }
+      if (parsed) {
+        if (currentEvent === 'error') {
+          const err = new Error(parsed?.message || parsed?.error?.message || '流式请求失败')
+          err.code = parsed?.code || parsed?.error?.code || 'STREAM_ERROR'
+          err.isStreamEventError = true
+          throw err
+        }
+        onEvent(currentEvent, parsed)
+        if (currentEvent === 'done') donePayload = parsed
+      }
+    }
+  }
+
   while (true) {
     const { value, done } = await reader.read()
-    if (done) break
+    if (done) {
+      buffer += decoder.decode()
+      if (buffer.trim()) {
+        for (const rawLine of buffer.split(/\r?\n/)) {
+          processLine(rawLine)
+        }
+      }
+      break
+    }
     buffer += decoder.decode(value, { stream: true })
     const lines = buffer.split(/\r?\n/)
     buffer = lines.pop() || ''
 
     for (const rawLine of lines) {
-      const line = rawLine.trim()
-      if (!line) {
-        currentEvent = 'message'
-        continue
-      }
-      if (line.startsWith('event:')) {
-        currentEvent = line.slice(6).trim()
-      } else if (line.startsWith('data:')) {
-        const jsonText = line.slice(5).trim()
-        try {
-          const parsed = JSON.parse(jsonText)
-          onEvent(currentEvent, parsed)
-          if (currentEvent === 'done') donePayload = parsed
-        } catch {
-          // 忽略非 JSON 心跳行
-        }
-      }
+      processLine(rawLine)
     }
   }
   return donePayload
@@ -194,12 +228,38 @@ export async function apiUploadWithProgress(path, bodyData, onProgress, options 
   const resolvedOpts = typeof options === 'string' ? { method: options } : (options || {})
   const method = (resolvedOpts.method || 'POST').toUpperCase()
   const extraHeaders = resolvedOpts.headers || {}
+  const timeoutMs = Number(resolvedOpts.timeoutMs || 180000)
+  const signal = resolvedOpts.signal || null
   const _retried = Boolean(resolvedOpts._retried)
+
+  if (signal?.aborted) {
+    const abortErr = new Error('上传已取消')
+    abortErr.aborted = true
+    abortErr.retryable = false
+    throw abortErr
+  }
 
   try {
     return await new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest()
+      let abortedBySignal = false
+      const onSignalAbort = () => {
+        abortedBySignal = true
+        try {
+          xhr.abort()
+        } catch {
+          // ignore
+        }
+      }
+      if (signal) {
+        signal.addEventListener('abort', onSignalAbort, { once: true })
+      }
+      const cleanupSignal = () => {
+        if (signal) signal.removeEventListener('abort', onSignalAbort)
+      }
+
       xhr.open(method, `${API_BASE}${path}`, true)
+      xhr.timeout = timeoutMs
       xhr.setRequestHeader('X-Request-ID', makeRequestId())
       const token = localStorage.getItem('slp_access_token')
       if (token) {
@@ -229,6 +289,7 @@ export async function apiUploadWithProgress(path, bodyData, onProgress, options 
       }
 
       xhr.onload = () => {
+        cleanupSignal()
         let payload = null
         try {
           payload = xhr.responseText ? JSON.parse(xhr.responseText) : null
@@ -242,12 +303,41 @@ export async function apiUploadWithProgress(path, bodyData, onProgress, options 
           const err = new Error(msg)
           err.code = payload?.error?.code || 'UPLOAD_ERROR'
           err.status = xhr.status
+          err.retryable = xhr.status === 408 || xhr.status === 429 || xhr.status >= 500
           err.details = payload?.error?.details || []
           reject(err)
         }
       }
 
-      xhr.onerror = () => reject(new Error('网络异常导致文件上传中断，请检查网络连接'))
+      xhr.onerror = () => {
+        cleanupSignal()
+        const err = new Error('网络异常导致文件上传中断，请检查网络连接')
+        err.code = 'NETWORK_ERROR'
+        err.retryable = true
+        reject(err)
+      }
+      xhr.ontimeout = () => {
+        cleanupSignal()
+        const err = new Error('分片上传请求超时，准备自动重传')
+        err.code = 'UPLOAD_TIMEOUT'
+        err.retryable = true
+        reject(err)
+      }
+      xhr.onabort = () => {
+        cleanupSignal()
+        if (abortedBySignal || signal?.aborted) {
+          const err = new Error('上传已取消')
+          err.code = 'UPLOAD_ABORTED'
+          err.aborted = true
+          err.retryable = false
+          reject(err)
+          return
+        }
+        const err = new Error('上传连接意外中止')
+        err.code = 'UPLOAD_ABORTED'
+        err.retryable = true
+        reject(err)
+      }
       xhr.send(bodyData)
     })
   } catch (err) {
@@ -266,8 +356,13 @@ export async function apiUploadWithProgress(path, bodyData, onProgress, options 
   }
 }
 
-export function apiPutChunkWithProgress(path, chunkBody, onProgress, headers = {}) {
-  return apiUploadWithProgress(path, chunkBody, onProgress, { method: 'PUT', headers })
+export function apiPutChunkWithProgress(path, chunkBody, onProgress, headers = {}, options = {}) {
+  return apiUploadWithProgress(path, chunkBody, onProgress, {
+    ...options,
+    method: 'PUT',
+    headers,
+    timeoutMs: options?.timeoutMs || 90000,
+  })
 }
 
 /**

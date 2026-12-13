@@ -1,6 +1,6 @@
 """AI 运营治理接口 (/v1/ops/*) 请求数据传输对象 (Pydantic v2 DTOs)。"""
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class RetryJobDTO(BaseModel):
@@ -21,6 +21,7 @@ class FeedbackSampleDTO(BaseModel):
     input_text: str = Field(..., min_length=1)
     model_output: str = ""
     expected_correction: str | None = None
+    status: str = "queued_for_harness_eval"
     tags: list[str] = Field(default_factory=list)
 
 
@@ -36,8 +37,23 @@ class RuntimeConfigPatchDTO(BaseModel):
     openai_model: str | None = None
     openai_embedding_model: str | None = None
     openai_asr_model: str | None = None
+    openai_ocr_model: str | None = None
+    dashscope_api_base: str | None = None
+    dashscope_api_key: str | None = None
     gemini_api_key: str | None = None
     gemini_model: str | None = None
     gemini_embedding_model: str | None = None
     asr_provider: str | None = None
     whisper_model_size: str | None = None
+
+    @field_validator("rate_limit_per_minute")
+    @classmethod
+    def validate_rate_limit_per_minute(cls, value: dict[str, int] | None) -> dict[str, int] | None:
+        if value is None:
+            return None
+        cleaned: dict[str, int] = {}
+        for role, quota in value.items():
+            if isinstance(quota, bool) or not isinstance(quota, int) or quota < 1:
+                raise ValueError(f"rate_limit_per_minute['{role}'] 必须为 >= 1 的正整数")
+            cleaned[str(role)] = quota
+        return cleaned

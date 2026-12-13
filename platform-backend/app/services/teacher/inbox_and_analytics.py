@@ -261,7 +261,7 @@ async def submit_teacher_quality_feedback(
     )
     db.add(sample)
     db.flush()
-    sync_res = await ai_client.ops_submit_feedback_sample(
+    ai_res = await ai_client.ops_submit_feedback_sample(
         {
             "sample_id": sample.id,
             "course_id": course_id,
@@ -269,11 +269,12 @@ async def submit_teacher_quality_feedback(
             "source_reason": "teacher_feedback",
             "input_text": sample.input_text,
             "model_output": sample.model_output,
+            "status": "pending",
             "tags": [reason.strip()] if reason.strip() else ["teacher_feedback"],
         },
         request_id=request_id,
     )
-    sample.synced_to_ai_eval = not sync_res.get("degraded", False)
+    sample.synced_to_ai_eval = not bool(ai_res.get("degraded", False))
     record_audit(
         db,
         actor=teacher,

@@ -3,17 +3,46 @@
 from collections import defaultdict
 import csv
 import io
+from pathlib import Path
+import secrets
+import shutil
 from typing import Any
 from fastapi import UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
+from app.clients.ai_service_client import ai_client
 from app.core.enums import CourseStatus, DocumentIndexStatus, InboxStatus, TeacherApprovalStatus, UserRole
 from app.core.errors import PlatformError, utc_now_iso
 from app.core.security import hash_password
-from app.models.entities import ClassGroup, Course, CourseDocument, Enrollment, ExamPaper, UnansweredQuestion, User, VideoResource
+from app.models.entities import (
+    ChunkUploadSession,
+    ClassGroup,
+    Course,
+    CourseDocument,
+    CourseFaq,
+    CourseTutorConfig,
+    Enrollment,
+    LearningEvent,
+    OutlineVersion,
+    QualitySample,
+    QuestionBankItem,
+    QuizSession,
+    TutorMessage,
+    TutorThread,
+    UnansweredQuestion,
+    User,
+    VideoNote,
+    VideoResource,
+    WrongQuestionRecord,
+)
 from app.services.audit_helper import record_audit
-from app.services.storage_service import save_cover_upload
-from app.services.xlsx_service import parse_tabular_upload
+from app.services.storage_service import (
+    refresh_signed_media_url,
+    safe_unlink_media_if_unreferenced,
+    save_cover_upload,
+    validate_cover_url,
+)
+from app.services.xlsx_service import parse_tabular_upload, pick_dict_field
 
 def ensure_course_owner_or_admin(db: Session, course_id: str, user: User) -> Course:
     course = db.get(Course, course_id)
@@ -24,18 +53,7 @@ def ensure_course_owner_or_admin(db: Session, course_id: str, user: User) -> Cou
     return course
 
 
-def check_course_storage_quota(course: Course, additional_mb: float) -> None:
-    quota = float(course.storage_quota_mb or 2048)
-    used = float(course.storage_used_mb or 0.0)
-    if used + max(0.0, additional_mb) > quota:
-        raise PlatformError("STORAGE_QUOTA_EXCEEDED", "已超出该课程存储配额上限", status_code=400)
-
-
-def query_teacher_courses(db: Session, *, teacher: User) -> list[dict[str, Any]]:
-    stmt = select(Course).order_by(Course.created_at.desc())
-    if teacher.role != UserRole.ADMIN:
-        stmt = stmt.where(Course.teacher_id == teacher.id)
-    courses = list(db.scalars(stmt).all())
+def _serialize_teacher_courses(db: Session, courses: list[Course]) -> list[dict[str, Any]]:
     if not courses:
         return []
 
@@ -60,12 +78,6 @@ def query_teacher_courses(db: Session, *, teacher: User) -> list[dict[str, Any]]
         .order_by(CourseDocument.created_at.desc())
     ).all():
         docs_by_course[d.course_id].append(d)
-
-    exams_by_course: dict[str, list[ExamPaper]] = defaultdict(list)
-    for ex in db.scalars(
-        select(ExamPaper).where(ExamPaper.course_id.in_(course_ids)).order_by(ExamPaper.created_at.desc())
-    ).all():
-        exams_by_course[ex.course_id].append(ex)
 
     pending_counts = dict(
         db.execute(
@@ -101,7 +113,7 @@ def query_teacher_courses(db: Session, *, teacher: User) -> list[dict[str, Any]]
                 {
                     "id": v.id,
                     "title": v.title,
-                    "media_url": v.media_url,
+                    "media_url": refresh_signed_media_url(v.media_url),
                     "duration_sec": v.duration_sec,
                     "file_size_mb": v.file_size_mb,
                     "is_hidden": bool(v.is_hidden),
@@ -116,32 +128,29 @@ def query_teacher_courses(db: Session, *, teacher: User) -> list[dict[str, Any]]
                     "id": d.id,
                     "title": d.title,
                     "file_format": d.file_format,
-                    "file_url": d.file_url,
+                    "file_url": refresh_signed_media_url(d.file_url),
                     "index_status": d.index_status,
                     "file_size_mb": d.file_size_mb,
                     "created_at": d.created_at,
                 }
                 for d in docs_by_course[c.id]
             ],
-            "exams": [
-                {
-                    "id": ex.id,
-                    "title": ex.title,
-                    "question_ids": ex.question_ids_json,
-                    "question_count": len(ex.question_ids_json),
-                    "time_limit_min": ex.time_limit_min,
-                    "max_attempts": ex.max_attempts,
-                    "target_class_id": ex.target_class_id,
-                    "start_time": ex.start_time,
-                    "end_time": ex.end_time,
-                    "is_published": ex.is_published,
-                    "created_at": ex.created_at,
-                }
-                for ex in exams_by_course[c.id]
-            ],
         }
         for c in courses
     ]
+
+
+def query_teacher_courses(db: Session, *, teacher: User) -> list[dict[str, Any]]:
+    stmt = select(Course).order_by(Course.created_at.desc())
+    if teacher.role != UserRole.ADMIN:
+        stmt = stmt.where(Course.teacher_id == teacher.id)
+    courses = list(db.scalars(stmt).all())
+    return _serialize_teacher_courses(db, courses)
+
+
+def get_teacher_course_detail(db: Session, *, teacher: User, course_id: str) -> dict[str, Any]:
+    course = ensure_course_owner_or_admin(db, course_id, teacher)
+    return _serialize_teacher_courses(db, [course])[0]
 
 
 def create_new_course(
@@ -158,12 +167,13 @@ def create_new_course(
     end_date: str = "",
     submit_for_review: bool,
 ) -> dict[str, Any]:
+    validated_cover_url = validate_cover_url(db, cover_url)
     course = Course(
         code=code.strip(),
         title=title.strip(),
         subtitle=subtitle.strip(),
-        category=category.strip() or "人工智能",
-        cover_url=cover_url.strip(),
+        category=category.strip() or "未分类",
+        cover_url=validated_cover_url,
         description=description.strip(),
         start_date=start_date.strip(),
         end_date=end_date.strip(),
@@ -209,6 +219,7 @@ def update_teacher_course(
     status: str | None = None,
 ) -> dict[str, Any]:
     course = ensure_course_owner_or_admin(db, course_id, teacher)
+    old_cover_url = course.cover_url
     if code is not None:
         course.code = code.strip()
     if title is not None and title.strip():
@@ -218,7 +229,7 @@ def update_teacher_course(
     if category is not None and category.strip():
         course.category = category.strip()
     if cover_url is not None:
-        course.cover_url = cover_url.strip()
+        course.cover_url = validate_cover_url(db, cover_url, current_course_id=course.id)
     if cover_color is not None and cover_color.strip():
         course.cover_color = cover_color.strip()
     if description is not None:
@@ -242,6 +253,8 @@ def update_teacher_course(
         detail=f"更新课程《{course.title}》信息 (status={course.status})",
     )
     db.commit()
+    if old_cover_url and old_cover_url != course.cover_url:
+        safe_unlink_media_if_unreferenced(db, old_cover_url)
     return {
         "id": course.id,
         "code": course.code,
@@ -257,6 +270,96 @@ def update_teacher_course(
     }
 
 
+async def delete_teacher_course(
+    db: Session,
+    *,
+    teacher: User,
+    course_id: str,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    from app.services.teacher.media_and_outlines import collect_video_transcript_indices
+
+    course = ensure_course_owner_or_admin(db, course_id, teacher)
+    title_bak = course.title
+    cover_url_bak = course.cover_url
+
+    docs = list(db.scalars(select(CourseDocument).where(CourseDocument.course_id == course_id)).all())
+    doc_cleanups = [(d.id, d.file_url) for d in docs]
+
+    videos = list(db.scalars(select(VideoResource).where(VideoResource.course_id == course_id)).all())
+    video_cleanups = [
+        (v.id, v.media_url, collect_video_transcript_indices(db, video_id=v.id))
+        for v in videos
+    ]
+
+    synced_inbox_ids = [
+        inbox.id
+        for inbox in db.scalars(
+            select(UnansweredQuestion).where(
+                UnansweredQuestion.course_id == course_id,
+                UnansweredQuestion.synced_to_kb.is_(True),
+            )
+        ).all()
+    ]
+
+    chunk_dirs = [
+        Path(s.temp_dir)
+        for s in db.scalars(select(ChunkUploadSession).where(ChunkUploadSession.course_id == course_id)).all()
+        if s.temp_dir
+    ]
+
+    video_ids = [v.id for v in videos]
+    if video_ids:
+        db.execute(delete(OutlineVersion).where(OutlineVersion.video_id.in_(video_ids)))
+    db.execute(delete(VideoNote).where(VideoNote.course_id == course_id))
+    db.execute(delete(LearningEvent).where(LearningEvent.course_id == course_id))
+    db.execute(delete(VideoResource).where(VideoResource.course_id == course_id))
+    db.execute(delete(ChunkUploadSession).where(ChunkUploadSession.course_id == course_id))
+    db.execute(delete(CourseDocument).where(CourseDocument.course_id == course_id))
+    db.execute(delete(CourseFaq).where(CourseFaq.course_id == course_id))
+    db.execute(delete(CourseTutorConfig).where(CourseTutorConfig.course_id == course_id))
+    db.execute(delete(UnansweredQuestion).where(UnansweredQuestion.course_id == course_id))
+    db.execute(delete(QualitySample).where(QualitySample.course_id == course_id))
+    db.execute(delete(TutorMessage).where(TutorMessage.course_id == course_id))
+    db.execute(delete(TutorThread).where(TutorThread.course_id == course_id))
+    db.execute(delete(WrongQuestionRecord).where(WrongQuestionRecord.course_id == course_id))
+    db.execute(delete(QuizSession).where(QuizSession.course_id == course_id))
+    db.execute(delete(QuestionBankItem).where(QuestionBankItem.course_id == course_id))
+    db.execute(delete(Enrollment).where(Enrollment.course_id == course_id))
+    db.execute(delete(ClassGroup).where(ClassGroup.course_id == course_id))
+    db.delete(course)
+
+    record_audit(
+        db,
+        actor=teacher,
+        action="DELETE_COURSE",
+        target_type="course",
+        target_id=course_id,
+        detail=f"删除课程《{title_bak}》并清理关联媒体、提纲与 AI 向量切片",
+    )
+    db.commit()
+
+    # 仅在数据库事务提交成功后，安全回收未被引用的磁盘文件与 AI 向量切片
+    for doc_id, doc_url in doc_cleanups:
+        safe_unlink_media_if_unreferenced(db, doc_url)
+        await ai_client.delete_document(course_id=course_id, document_id=doc_id, request_id=request_id)
+    for vid_id, vid_url, ch_indices in video_cleanups:
+        for ch_idx in ch_indices:
+            await ai_client.delete_document(
+                course_id=course_id,
+                document_id=f"transcript_{vid_id}_{ch_idx}",
+                request_id=request_id,
+            )
+        safe_unlink_media_if_unreferenced(db, vid_url)
+    for inbox_id in synced_inbox_ids:
+        await ai_client.delete_document(course_id=course_id, document_id=f"teacher_qa_{inbox_id}", request_id=request_id)
+    safe_unlink_media_if_unreferenced(db, cover_url_bak)
+    for c_dir in chunk_dirs:
+        shutil.rmtree(c_dir, ignore_errors=True)
+
+    return {"deleted": True, "id": course_id}
+
+
 async def upload_course_cover(
     db: Session,
     *,
@@ -265,6 +368,7 @@ async def upload_course_cover(
     cover_file: UploadFile,
 ) -> dict[str, Any]:
     course = ensure_course_owner_or_admin(db, course_id, teacher)
+    old_cover_url = course.cover_url
     rel_url, _size_mb = await save_cover_upload(cover_file)
     course.cover_url = rel_url
     course.updated_at = utc_now_iso()
@@ -277,6 +381,8 @@ async def upload_course_cover(
         detail=f"上传课程封面 {rel_url}",
     )
     db.commit()
+    if old_cover_url and old_cover_url != rel_url:
+        safe_unlink_media_if_unreferenced(db, old_cover_url)
     return {"course_id": course.id, "cover_url": rel_url}
 
 
@@ -302,6 +408,54 @@ def create_class_for_course(
     )
     db.commit()
     return {"id": cls.id, "name": cls.name, "term": cls.term}
+
+
+def update_course_class(
+    db: Session,
+    *,
+    teacher: User,
+    class_id: str,
+    name: str | None = None,
+    term: str | None = None,
+) -> dict[str, str]:
+    cls = db.get(ClassGroup, class_id)
+    if not cls:
+        raise PlatformError("CLASS_NOT_FOUND", "教学班级不存在", status_code=404)
+    ensure_course_owner_or_admin(db, cls.course_id, teacher)
+    if name is not None and name.strip():
+        cls.name = name.strip()
+    if term is not None:
+        cls.term = term.strip()
+    record_audit(
+        db,
+        actor=teacher,
+        action="UPDATE_CLASS_GROUP",
+        target_type="class_group",
+        target_id=cls.id,
+        detail=f"更新教学班级 {cls.name} ({cls.term})",
+    )
+    db.commit()
+    return {"id": cls.id, "name": cls.name, "term": cls.term}
+
+
+def delete_course_class(db: Session, *, teacher: User, class_id: str) -> dict[str, Any]:
+    cls = db.get(ClassGroup, class_id)
+    if not cls:
+        raise PlatformError("CLASS_NOT_FOUND", "教学班级不存在", status_code=404)
+    ensure_course_owner_or_admin(db, cls.course_id, teacher)
+    cls_name = cls.name
+    db.execute(update(Enrollment).where(Enrollment.class_id == class_id).values(class_id=None))
+    db.delete(cls)
+    record_audit(
+        db,
+        actor=teacher,
+        action="DELETE_CLASS_GROUP",
+        target_type="class_group",
+        target_id=class_id,
+        detail=f"删除教学班级 {cls_name}",
+    )
+    db.commit()
+    return {"deleted": True, "id": class_id}
 
 
 def query_course_students(
@@ -348,13 +502,6 @@ def query_course_students(
     return items
 
 
-def _pick_dict_field(row: dict[str, str], aliases: tuple[str, ...]) -> str:
-    lowered = {k.strip().lower(): v.strip() for k, v in row.items() if k}
-    for alias in aliases:
-        if alias.lower() in lowered and lowered[alias.lower()]:
-            return lowered[alias.lower()]
-    return ""
-
 
 def _upsert_course_roster_records(
     db: Session,
@@ -365,14 +512,20 @@ def _upsert_course_roster_records(
     default_class_id: str | None,
     default_group_name: str,
 ) -> tuple[int, int, int]:
-    resolved_cls_id = default_class_id
-    if not resolved_cls_id:
+    resolved_cls_id = (default_class_id or "").strip() or None
+    if resolved_cls_id:
+        cls_obj = db.get(ClassGroup, resolved_cls_id)
+        if not cls_obj or cls_obj.course_id != course.id:
+            raise PlatformError("CLASS_NOT_FOUND", "指定的班级不存在或不属于该课程", status_code=404)
+    else:
         first_cls = db.scalar(select(ClassGroup).where(ClassGroup.course_id == course.id))
         resolved_cls_id = first_cls.id if first_cls else None
 
     enrolled_count = 0
     created_accounts_count = 0
     updated_count = 0
+    seen_users: dict[str, User] = {}
+    seen_enrollments: dict[str, Enrollment] = {}
 
     for rec in records:
         uname = rec.get("username", "").strip()
@@ -381,11 +534,17 @@ def _upsert_course_roster_records(
         dname = rec.get("display_name", "").strip() or uname
         email = rec.get("email", "").strip()
         grp = rec.get("group_name", "").strip() or default_group_name.strip()
-        pwd = rec.get("password", "").strip() or "Student#2026"
-        if len(pwd) < 8:
-            pwd = "Student#2026"
+        pwd = rec.get("password", "").strip()
+        if not pwd or len(pwd) < 8:
+            pwd = f"Stu@{secrets.token_urlsafe(9)}"
 
-        stu = db.scalar(select(User).where(User.username == uname))
+        stu = seen_users.get(uname) or db.scalar(select(User).where(User.username == uname))
+        if stu and stu.role != UserRole.STUDENT:
+            raise PlatformError(
+                "FORBIDDEN_ROSTER_ROLE",
+                f"账号 '{uname}' 为非学生角色 ({stu.role})，不能作为学生导入课程花名册",
+                status_code=400,
+            )
         if not stu:
             stu = User(
                 username=uname,
@@ -401,8 +560,9 @@ def _upsert_course_roster_records(
             db.add(stu)
             db.flush()
             created_accounts_count += 1
+        seen_users[uname] = stu
 
-        existing_enr = db.scalar(
+        existing_enr = seen_enrollments.get(stu.id) or db.scalar(
             select(Enrollment).where(Enrollment.course_id == course.id, Enrollment.student_id == stu.id)
         )
         if existing_enr:
@@ -410,17 +570,19 @@ def _upsert_course_roster_records(
                 existing_enr.class_id = resolved_cls_id
             if grp:
                 existing_enr.group_name = grp
+            seen_enrollments[stu.id] = existing_enr
             updated_count += 1
         else:
-            db.add(
-                Enrollment(
-                    course_id=course.id,
-                    class_id=resolved_cls_id,
-                    student_id=stu.id,
-                    group_name=grp,
-                    progress_pct=0.0,
-                )
+            new_enr = Enrollment(
+                course_id=course.id,
+                class_id=resolved_cls_id,
+                student_id=stu.id,
+                group_name=grp,
+                progress_pct=0.0,
             )
+            db.add(new_enr)
+            db.flush()
+            seen_enrollments[stu.id] = new_enr
             enrolled_count += 1
 
     return enrolled_count, created_accounts_count, updated_count
@@ -464,11 +626,11 @@ def import_course_students_text(
                     if has_header:
                         row_dict = {header_cols[i]: (r[i].strip() if i < len(r) else "") for i in range(len(header_cols))}
                         records.append({
-                            "username": _pick_dict_field(row_dict, ("username", "学号", "账号", "用户名")),
-                            "display_name": _pick_dict_field(row_dict, ("display_name", "姓名", "学生姓名")),
-                            "email": _pick_dict_field(row_dict, ("email", "邮箱")),
-                            "group_name": _pick_dict_field(row_dict, ("group_name", "小组", "分组")),
-                            "password": _pick_dict_field(row_dict, ("password", "密码")),
+                            "username": pick_dict_field(row_dict, ("username", "学号", "账号", "用户名")),
+                            "display_name": pick_dict_field(row_dict, ("display_name", "姓名", "学生姓名")),
+                            "email": pick_dict_field(row_dict, ("email", "邮箱")),
+                            "group_name": pick_dict_field(row_dict, ("group_name", "小组", "分组")),
+                            "password": pick_dict_field(row_dict, ("password", "密码")),
                         })
                     else:
                         records.append({
@@ -516,11 +678,11 @@ def import_course_students_tabular(
     parsed_rows = parse_tabular_upload(filename, raw_bytes)
     records = [
         {
-            "username": _pick_dict_field(r, ("username", "学号", "账号", "用户名", "student_no")),
-            "display_name": _pick_dict_field(r, ("display_name", "姓名", "学生姓名", "name")),
-            "email": _pick_dict_field(r, ("email", "邮箱")),
-            "group_name": _pick_dict_field(r, ("group_name", "学习小组", "小组", "分组", "group")),
-            "password": _pick_dict_field(r, ("password", "密码", "初始密码")),
+            "username": pick_dict_field(r, ("username", "学号", "账号", "用户名", "student_no")),
+            "display_name": pick_dict_field(r, ("display_name", "姓名", "学生姓名", "name")),
+            "email": pick_dict_field(r, ("email", "邮箱")),
+            "group_name": pick_dict_field(r, ("group_name", "学习小组", "小组", "分组", "group")),
+            "password": pick_dict_field(r, ("password", "密码", "初始密码")),
         }
         for r in parsed_rows
     ]
@@ -562,10 +724,11 @@ def update_student_enrollment(
     ensure_course_owner_or_admin(db, enr.course_id, teacher)
 
     if class_id is not None:
-        if class_id == "":
+        clean_cls_id = class_id.strip()
+        if not clean_cls_id:
             enr.class_id = None
         else:
-            cls = db.get(ClassGroup, class_id)
+            cls = db.get(ClassGroup, clean_cls_id)
             if not cls or cls.course_id != enr.course_id:
                 raise PlatformError("CLASS_NOT_FOUND", "指定的班级不属于该课程", status_code=404)
             enr.class_id = cls.id

@@ -15,6 +15,13 @@ export const adminApi = {
   fetchOverview() {
     return apiRequest('/api/v1/admin/overview')
   },
+  fetchDropoutWarnings({ courseId = '', classId = '' } = {}) {
+    const params = new URLSearchParams()
+    if (courseId) params.set('course_id', courseId)
+    if (classId) params.set('class_id', classId)
+    const qs = params.toString()
+    return apiRequest(`/api/v1/admin/dropout-warnings${qs ? `?${qs}` : ''}`)
+  },
   downloadCoursesCsv(filters = {}) {
     const qs = buildReportQuery(filters)
     return apiDownloadBlob(`/api/v1/admin/reports/courses.csv${qs}`, 'platform_operations_report.csv')
@@ -147,7 +154,7 @@ export const adminApi = {
   retryAiJob(jobId) {
     return apiRequest(`/api/v1/admin/ai-jobs/${encodeURIComponent(jobId)}/retries`, {
       method: 'POST',
-      body: { run_inline: true },
+      body: { run_inline: false },
     })
   },
   fetchAiIndexes() {
@@ -156,7 +163,7 @@ export const adminApi = {
   rebuildAiIndex(courseId) {
     return apiRequest(`/api/v1/admin/ai-indexes/${encodeURIComponent(courseId)}/rebuilds`, {
       method: 'POST',
-      body: { run_inline: true },
+      body: { run_inline: false },
     })
   },
 
@@ -164,8 +171,14 @@ export const adminApi = {
   drawSpotCheckSamples(payload) {
     return apiRequest('/api/v1/admin/spot-checks/draw', { method: 'POST', body: payload })
   },
-  fetchFeedbackSamples() {
-    return apiRequest('/api/v1/admin/feedback-samples')
+  fetchFeedbackSamples({ status = '', courseId = '', sampleType = '', sourceReason = '' } = {}) {
+    const params = new URLSearchParams()
+    if (status) params.set('status', status)
+    if (courseId) params.set('course_id', courseId)
+    if (sampleType) params.set('sample_type', sampleType)
+    if (sourceReason) params.set('source_reason', sourceReason)
+    const qs = params.toString()
+    return apiRequest(`/api/v1/admin/feedback-samples${qs ? `?${qs}` : ''}`)
   },
   createSpotCheckSample(payload) {
     return apiRequest('/api/v1/admin/feedback-samples', { method: 'POST', body: payload })
@@ -174,6 +187,11 @@ export const adminApi = {
     return apiRequest(`/api/v1/admin/feedback-samples/${encodeURIComponent(sampleId)}`, {
       method: 'PATCH',
       body: payload,
+    })
+  },
+  deleteFeedbackSample(sampleId) {
+    return apiRequest(`/api/v1/admin/feedback-samples/${encodeURIComponent(sampleId)}`, {
+      method: 'DELETE',
     })
   },
   fetchAiRuntimeConfig() {
@@ -197,6 +215,9 @@ export const adminApi = {
   publishAnnouncement(payload) {
     return apiRequest('/api/v1/admin/announcements', { method: 'POST', body: payload })
   },
+  patchAnnouncement(annId, payload) {
+    return apiRequest(`/api/v1/admin/announcements/${encodeURIComponent(annId)}`, { method: 'PATCH', body: payload })
+  },
   deleteAnnouncement(annId) {
     return apiRequest(`/api/v1/admin/announcements/${encodeURIComponent(annId)}`, { method: 'DELETE' })
   },
@@ -211,8 +232,8 @@ export const adminApi = {
     if (role) {
       params.set('actor_role', role)
     }
-    const kw = (keyword || action || '').trim()
-    if (kw) params.set('keyword', kw)
+    if (action && action.trim()) params.set('action', action.trim())
+    if (keyword && keyword.trim()) params.set('keyword', keyword.trim())
     if (startDate) params.set('start_date', startDate)
     if (endDate) params.set('end_date', endDate)
     const qs = params.toString()

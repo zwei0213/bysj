@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
 from app.core.config import settings
 from app.core.database import engine
+from app.core.enums import zh_ticket_status
 from app.core.errors import PlatformError, utc_now_iso
 from app.core.rate_limit import get_role_ai_rate_limits
 from app.models.entities import Announcement, AuditLog, Course, CourseDocument, QuestionBankItem, QuizSession, SupportTicket, TutorMessage, User, VideoResource
@@ -50,6 +51,39 @@ def create_system_announcement(
     record_audit(db, actor=admin, action="PUBLISH_ANNOUNCEMENT", target_type="announcement", target_id=ann.id, detail=ann.title)
     db.commit()
     return {"id": ann.id, "title": ann.title}
+
+
+def update_system_announcement(
+    db: Session,
+    *,
+    admin: User,
+    ann_id: str,
+    title: str | None = None,
+    content: str | None = None,
+    target_role: str | None = None,
+    is_active: bool | None = None,
+) -> dict[str, Any]:
+    ann = db.get(Announcement, ann_id)
+    if not ann:
+        raise PlatformError("ANNOUNCEMENT_NOT_FOUND", "系统公告不存在", status_code=404)
+    if title is not None and title.strip():
+        ann.title = title.strip()
+    if content is not None and content.strip():
+        ann.content = content.strip()
+    if target_role is not None:
+        ann.target_role = target_role
+    if is_active is not None:
+        ann.is_active = is_active
+    record_audit(db, actor=admin, action="UPDATE_ANNOUNCEMENT", target_type="announcement", target_id=ann.id, detail=ann.title)
+    db.commit()
+    return {
+        "id": ann.id,
+        "title": ann.title,
+        "content": ann.content,
+        "target_role": ann.target_role,
+        "is_active": ann.is_active,
+        "created_at": ann.created_at,
+    }
 
 
 def delete_system_announcement(db: Session, *, admin: User, ann_id: str) -> dict[str, Any]:
@@ -121,11 +155,12 @@ def update_ticket_status(
     tkt.updated_at = utc_now_iso()
 
     reply_info = f"处理回复：{tkt.assignee_note}" if tkt.assignee_note else f"当前负责处理人：{tkt.assignee_name}"
+    status_zh = zh_ticket_status(tkt.status)
     create_user_notification(
         db,
         user_id=tkt.submitter_id,
         title=f"工单进度更新：{tkt.subject}",
-        content=f"您提交的工单状态已变更为 [{tkt.status}]。{reply_info}",
+        content=f"您提交的工单状态已变更为「{status_zh}」。{reply_info}",
         notif_type="support_ticket",
     )
 
@@ -135,7 +170,7 @@ def update_ticket_status(
         action="RESOLVE_TICKET",
         target_type="support_ticket",
         target_id=tkt.id,
-        detail=f"status={tkt.status}, assignee={tkt.assignee_name}",
+        detail=f"状态={status_zh}, 处理人={tkt.assignee_name}",
     )
     db.commit()
     return {

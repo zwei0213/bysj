@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { commonApi } from '../api/modules/common'
-import { formatStatus, formatRole } from '../utils/labels'
+import { formatStatus, formatRole, formatLocalDateTime } from '../utils/labels'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -12,6 +12,18 @@ const route = useRoute()
 const mobileNavOpen = ref(false)
 const announcements = ref([])
 const activeAnnIdx = ref(0)
+const teacherTreeOpen = ref(true)
+const adminTreeOpen = ref(true)
+
+const currentTeacherTab = computed(() => {
+  if (!route.path.startsWith('/teacher')) return ''
+  return String(route.query.tab || 'outline')
+})
+
+const currentAdminDomain = computed(() => {
+  if (!route.path.startsWith('/admin')) return ''
+  return String(route.query.domain || 'overview')
+})
 
 // 系统通知中心
 const showNotifPanel = ref(false)
@@ -31,6 +43,7 @@ const showPwdModal = ref(false)
 const submittingPwd = ref(false)
 const pwdForm = ref({ current_password: '', new_password: '', confirm_password: '' })
 const pwdMsg = ref({ type: '', text: '' })
+let pwdCloseTimer = null
 
 const roleLabel = computed(() => {
   if (auth.role === 'teacher') {
@@ -130,8 +143,7 @@ function ticketStatusLabel(st) {
 }
 
 function formatShortTime(ts) {
-  if (!ts) return ''
-  return String(ts).replace('T', ' ').slice(0, 16)
+  return formatLocalDateTime(ts)
 }
 
 function onKeydown(e) {
@@ -154,6 +166,10 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
+  if (pwdCloseTimer) {
+    clearTimeout(pwdCloseTimer)
+    pwdCloseTimer = null
+  }
 })
 
 watch(() => auth.role, () => {
@@ -196,8 +212,8 @@ async function submitPasswordChange() {
     pwdMsg.value = { type: 'err', text: '请输入当前原密码' }
     return
   }
-  if (pwdForm.value.new_password.length < 8) {
-    pwdMsg.value = { type: 'err', text: '新密码长度不能少于 8 位' }
+  if (!pwdForm.value.new_password) {
+    pwdMsg.value = { type: 'err', text: '请输入新密码' }
     return
   }
   if (pwdForm.value.new_password !== pwdForm.value.confirm_password) {
@@ -212,15 +228,23 @@ async function submitPasswordChange() {
     })
     pwdMsg.value = { type: 'ok', text: '密码已更新。' }
     pwdForm.value = { current_password: '', new_password: '', confirm_password: '' }
-    setTimeout(() => {
+    if (pwdCloseTimer) clearTimeout(pwdCloseTimer)
+    pwdCloseTimer = setTimeout(() => {
       pwdMsg.value = { type: '', text: '' }
       showPwdModal.value = false
+      pwdCloseTimer = null
     }, 900)
   } catch (err) {
     pwdMsg.value = { type: 'err', text: err.message || '修改失败' }
   } finally {
     submittingPwd.value = false
   }
+}
+function formatNotifContent(text) {
+  return String(text || '').replace(
+    /\b(draft|pending_review|published|rejected|takedown|closed|archived|open|in_progress|resolved)\b/g,
+    (m) => formatStatus(m)
+  )
 }
 </script>
 
@@ -255,83 +279,150 @@ async function submitPasswordChange() {
       </div>
 
       <div class="sidebar-group" v-if="auth.isAuthenticated">
-        <div class="sidebar-section-label">工作区页面</div>
+        <div class="sidebar-section-label">学习空间</div>
         <nav class="page-tree">
           <router-link
             to="/student"
             class="tree-row"
-            :class="{ active: route.path.startsWith('/student') && route.path !== '/student/wrong-book' }"
+            :class="{ active: route.path === '/student' || route.path.startsWith('/student/courses/') }"
+            @click="mobileNavOpen = false"
           >
-            <span class="tree-handle" aria-hidden="true">
-              <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
-                <circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/>
-                <circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/>
-                <circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/>
-              </svg>
-            </span>
             <svg class="icon-16" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><path d="M5.5 6h5M5.5 9h5M5.5 12h3"/></svg>
-            <span>学习中心</span>
+            <span>今日学习</span>
+          </router-link>
+
+          <router-link
+            to="/student/catalog"
+            class="tree-row"
+            :class="{ active: route.path === '/student/catalog' }"
+            @click="mobileNavOpen = false"
+          >
+            <svg class="icon-16" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>
+            <span>选课中心</span>
           </router-link>
 
           <router-link
             to="/student/wrong-book"
             class="tree-row"
             :class="{ active: route.path === '/student/wrong-book' }"
+            @click="mobileNavOpen = false"
           >
-            <span class="tree-handle" aria-hidden="true">
-              <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
-                <circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/>
-                <circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/>
-                <circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/>
-              </svg>
-            </span>
             <svg class="icon-16" viewBox="0 0 16 16"><path d="M4 2.5h8.5v11H4a1.5 1.5 0 0 1-1.5-1.5V4A1.5 1.5 0 0 1 4 2.5Z"/><path d="M5.5 6h4.5M5.5 9h3"/></svg>
-            <span>错题本与靶向重练</span>
+            <span>错题本</span>
           </router-link>
 
-          <router-link
-            v-if="(auth.role === 'teacher' && auth.isTeacherApproved) || auth.role === 'admin'"
-            to="/teacher"
-            class="tree-row"
-            :class="{ active: route.path.startsWith('/teacher') }"
-          >
-            <span class="tree-handle" aria-hidden="true">
-              <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
-                <circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/>
-                <circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/>
-                <circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/>
-              </svg>
-            </span>
-            <svg class="icon-16" viewBox="0 0 16 16"><path d="M2.5 3.5h11v9h-11z"/><path d="M6 3.5v9M8.5 6.5h3M8.5 9.5h2"/></svg>
-            <span>教师教学工作台</span>
-          </router-link>
+          <template v-if="(auth.role === 'teacher' && auth.isTeacherApproved) || auth.role === 'admin'">
+            <div class="sidebar-section-label sidebar-sub-group">
+              <button type="button" class="group-toggle-btn" @click="teacherTreeOpen = !teacherTreeOpen">
+                <span>{{ teacherTreeOpen ? '▾' : '▸' }} 教师教学工作台</span>
+              </button>
+            </div>
+            <div v-show="teacherTreeOpen" class="sub-tree">
+              <router-link
+                :to="{ path: '/teacher', query: { tab: 'outline' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentTeacherTab === 'outline' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>提纲校准与版本</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/teacher', query: { tab: 'resources' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentTeacherTab === 'resources' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>课程与资料管理</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/teacher', query: { tab: 'questions' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentTeacherTab === 'questions' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>题库审阅与组卷</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/teacher', query: { tab: 'operations' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentTeacherTab === 'operations' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>答疑与学情分析</span>
+              </router-link>
+            </div>
+          </template>
 
-          <router-link
-            v-if="auth.role === 'admin'"
-            to="/admin"
-            class="tree-row"
-            :class="{ active: route.path.startsWith('/admin') }"
-          >
-            <span class="tree-handle" aria-hidden="true">
-              <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
-                <circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/>
-                <circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/>
-                <circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/>
-              </svg>
-            </span>
-            <svg class="icon-16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/></svg>
-            <span>运营与智能治理中枢</span>
-          </router-link>
+          <template v-if="auth.role === 'admin'">
+            <div class="sidebar-section-label sidebar-sub-group">
+              <button type="button" class="group-toggle-btn" @click="adminTreeOpen = !adminTreeOpen">
+                <span>{{ adminTreeOpen ? '▾' : '▸' }} 运营与治理中枢</span>
+              </button>
+            </div>
+            <div v-show="adminTreeOpen" class="sub-tree">
+              <router-link
+                :to="{ path: '/admin', query: { domain: 'overview' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentAdminDomain === 'overview' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>数据总览与报表</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/admin', query: { domain: 'org_users' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentAdminDomain === 'org_users' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>账号 · 组织 · 权限</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/admin', query: { domain: 'courses' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentAdminDomain === 'courses' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>课程与分类治理</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/admin', query: { domain: 'ai_ops' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentAdminDomain === 'ai_ops' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>智能任务监控</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/admin', query: { domain: 'ai_quality' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentAdminDomain === 'ai_quality' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>质检抽检与纠偏</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/admin', query: { domain: 'ai_settings' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentAdminDomain === 'ai_settings' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>模型与安全设置</span>
+              </router-link>
+              <router-link
+                :to="{ path: '/admin', query: { domain: 'system_ops' } }"
+                class="tree-row tree-sub-row"
+                :class="{ active: currentAdminDomain === 'system_ops' }"
+                @click="mobileNavOpen = false"
+              >
+                <span>公告 · 工单 · 审计</span>
+              </router-link>
+            </div>
+          </template>
         </nav>
       </div>
 
       <div class="sidebar-footer" v-if="auth.isAuthenticated">
         <div class="sidebar-section-label">账户与支持</div>
-        <button type="button" class="btn sidebar-action" @click="toggleNotifPanel">
-          <svg class="icon-16" viewBox="0 0 16 16"><path d="M8 2.5a3.5 3.5 0 0 1 3.5 3.5v2.5l1.2 1.8H3.3L4.5 8.5V6A3.5 3.5 0 0 1 8 2.5ZM6.5 12a1.5 1.5 0 0 0 3 0"/></svg>
-          <span>消息通知</span>
-          <span v-if="unreadNotifCount > 0" class="notif-pill" style="margin-left: auto;">{{ unreadNotifCount }}</span>
-        </button>
         <button type="button" class="btn sidebar-action" @click="showPwdModal = true">
           <svg class="icon-16" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>
           <span>修改密码</span>
@@ -374,7 +465,7 @@ async function submitPasswordChange() {
                 </div>
               </div>
 
-              <p v-if="loadingNotifs" class="muted-text" style="font-size: 12px;">正在同步通知...</p>
+              <p v-if="loadingNotifs" class="muted-text">正在同步通知...</p>
               <div v-else-if="notifications.length" class="notif-list">
                 <div
                   v-for="n in notifications"
@@ -392,13 +483,19 @@ async function submitPasswordChange() {
                     </span>
                     <span class="label-text">{{ formatShortTime(n.created_at) }}</span>
                   </div>
-                  <div class="notif-content">{{ n.content || n.message }}</div>
+                  <div class="notif-content">{{ formatNotifContent(n.content || n.message) }}</div>
                   <div v-if="!n.is_read" style="margin-top: 4px;">
                     <span class="cit-hint">点击标记已读</span>
                   </div>
                 </div>
               </div>
-              <p v-else class="muted-text" style="font-size: 12px;">暂无个人系统通知。</p>
+              <div v-else class="empty-state empty-state-compact">
+                <div class="empty-state-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </div>
+                <div class="empty-state-title">暂无个人通知</div>
+                <p class="empty-state-desc">课程审核、作业提醒与系统消息会出现在这里。</p>
+              </div>
             </div>
           </div>
 
@@ -465,42 +562,51 @@ async function submitPasswordChange() {
         </div>
 
         <div class="form-stack">
-          <div class="label-text">提交新反馈工单</div>
-          <select v-model="ticketForm.category" class="select">
-            <option>课程与平台反馈</option>
-            <option>智能助教回答质量反馈</option>
-            <option>账号与权限申请</option>
-          </select>
-          <input v-model="ticketForm.subject" class="input" placeholder="简要描述遇到的问题主题..." />
-          <textarea v-model="ticketForm.description" class="textarea" rows="3" placeholder="附上相关课程或现象描述..."></textarea>
+          <div class="field-group">
+            <label for="ticket-category">工单分类</label>
+            <select id="ticket-category" v-model="ticketForm.category" class="select">
+              <option>课程与平台反馈</option>
+              <option>智能助教回答质量反馈</option>
+              <option>账号与权限申请</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="ticket-subject">问题主题</label>
+            <input id="ticket-subject" v-model="ticketForm.subject" class="input" placeholder="简要描述遇到的问题主题..." />
+          </div>
+          <div class="field-group">
+            <label for="ticket-desc">详细说明</label>
+            <textarea id="ticket-desc" v-model="ticketForm.description" class="textarea" rows="3" placeholder="附上相关课程或现象描述..."></textarea>
+          </div>
           <div v-if="ticketMsg.text" :class="ticketMsg.type === 'err' ? 'msg-err' : 'msg-ok'" role="alert">
             {{ ticketMsg.text }}
           </div>
           <div class="modal-actions">
-            <button type="button" class="btn btn-primary btn-sm" :disabled="submittingTicket" @click="submitTicket">
+            <button type="button" class="btn" @click="showTicketModal = false">取消</button>
+            <button type="button" class="btn btn-primary" :disabled="submittingTicket" @click="submitTicket">
               {{ submittingTicket ? '提交中...' : '提交新工单' }}
             </button>
           </div>
         </div>
 
-        <hr class="hairline" style="margin: 16px 0;" />
+        <hr class="hairline" />
 
         <div>
-          <div class="section-header" style="margin-bottom: 8px;">
+          <div class="section-header" style="margin-bottom: 12px;">
             <span class="label-text">我的历史反馈工单 ({{ myTickets.length }})</span>
-            <button type="button" class="btn btn-sm" @click="loadMyTickets">刷新进度</button>
+            <button v-if="myTickets.length" type="button" class="btn btn-sm" @click="loadMyTickets">刷新进度</button>
           </div>
 
-          <p v-if="loadingTickets" class="muted-text" style="font-size: 12px;">正在加载工单记录...</p>
+          <p v-if="loadingTickets" class="muted-text">正在加载工单记录...</p>
           <div v-else-if="myTickets.length" class="my-ticket-list">
             <div v-for="t in myTickets" :key="t.id" class="my-ticket-card">
               <div class="my-ticket-head">
                 <strong>[{{ String(t.category || '').replace(/AI/g, '智能') }}] {{ t.subject }}</strong>
-                <span class="badge" :class="{ 'badge-link': t.status === 'in_progress' }">
+                <span class="badge" :class="{ 'badge-link': t.status === 'in_progress', 'badge-success': t.status === 'resolved' }">
                   {{ ticketStatusLabel(t.status) }}
                 </span>
               </div>
-              <div v-if="t.description" class="muted-text" style="font-size: 12px; margin-top: 2px;">
+              <div v-if="t.description" class="muted-text" style="margin-top: 4px;">
                 {{ t.description }}
               </div>
               <div class="my-ticket-reply">
@@ -512,7 +618,10 @@ async function submitPasswordChange() {
               </div>
             </div>
           </div>
-          <p v-else class="muted-text" style="font-size: 12px;">暂无历史提交工单记录。</p>
+          <div v-else class="empty-state empty-state-compact">
+            <div class="empty-state-title">暂无历史工单</div>
+            <p class="empty-state-desc">提交工单后可在此跟踪分派人与处理回复。</p>
+          </div>
         </div>
       </div>
     </div>
@@ -525,12 +634,18 @@ async function submitPasswordChange() {
           <button type="button" class="btn btn-sm" @click="showPwdModal = false">关闭</button>
         </div>
         <div class="form-stack">
-          <label class="label-text">当前原密码</label>
-          <input v-model="pwdForm.current_password" type="password" class="input" placeholder="输入原密码" />
-          <label class="label-text">新密码（不少于 8 位）</label>
-          <input v-model="pwdForm.new_password" type="password" class="input" placeholder="至少 8 位字符" />
-          <label class="label-text">确认新密码</label>
-          <input v-model="pwdForm.confirm_password" type="password" class="input" placeholder="再次输入新密码" />
+          <div class="field-group">
+            <label for="pwd-current">当前原密码</label>
+            <input id="pwd-current" v-model="pwdForm.current_password" type="password" class="input" placeholder="输入原密码" />
+          </div>
+          <div class="field-group">
+            <label for="pwd-new">新密码</label>
+            <input id="pwd-new" v-model="pwdForm.new_password" type="password" class="input" placeholder="输入新密码" />
+          </div>
+          <div class="field-group">
+            <label for="pwd-confirm">确认新密码</label>
+            <input id="pwd-confirm" v-model="pwdForm.confirm_password" type="password" class="input" placeholder="再次输入新密码" />
+          </div>
           <div v-if="pwdMsg.text" :class="pwdMsg.type === 'err' ? 'msg-err' : 'msg-ok'" role="alert">
             {{ pwdMsg.text }}
           </div>
@@ -579,8 +694,8 @@ async function submitPasswordChange() {
   width: var(--sidebar-width);
   flex-shrink: 0;
   border-right: 1px solid var(--color-hairline);
-  background-color: var(--color-paper);
-  padding: var(--spacing-16) var(--spacing-8);
+  background-color: var(--surface-sidebar);
+  padding: var(--spacing-16) var(--spacing-12);
   display: flex;
   flex-direction: column;
   gap: var(--spacing-24);
@@ -593,11 +708,11 @@ async function submitPasswordChange() {
 .sidebar-workspace {
   display: flex;
   align-items: center;
-  gap: var(--spacing-8);
-  padding: var(--spacing-4) var(--spacing-8);
-  border-radius: var(--radius-cards);
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-buttons);
   cursor: pointer;
-  transition: background-color 150ms ease;
+  transition: background-color 140ms ease;
 }
 
 .sidebar-workspace:hover {
@@ -605,17 +720,17 @@ async function submitPasswordChange() {
 }
 
 .ws-monogram {
-  width: 22px;
-  height: 22px;
-  border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-cards);
-  background-color: var(--surface-white-page);
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: var(--radius-md);
+  background-color: var(--neutral-900);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: var(--text-label);
+  font-size: var(--text-sm);
   font-weight: var(--font-weight-semibold);
-  color: var(--color-ink);
+  color: #ffffff;
   flex-shrink: 0;
 }
 
@@ -624,13 +739,14 @@ async function submitPasswordChange() {
 }
 
 .ws-name {
-  font-size: var(--text-body);
+  font-size: var(--text-base);
   font-weight: var(--font-weight-semibold);
   line-height: 1.3;
+  color: var(--color-ink);
 }
 
 .ws-user {
-  font-size: var(--text-label);
+  font-size: var(--text-xs);
   color: var(--color-ink-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -638,11 +754,47 @@ async function submitPasswordChange() {
 }
 
 .sidebar-section-label {
-  padding: 0 var(--spacing-8) var(--spacing-4);
-  font-size: var(--text-label);
-  font-weight: var(--font-weight-medium);
-  letter-spacing: var(--tracking-label);
+  padding: 0 var(--spacing-8) var(--spacing-8);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
   color: var(--color-ink-muted);
+}
+
+.sidebar-sub-group {
+  margin-top: var(--spacing-16);
+  padding-top: var(--spacing-12);
+  border-top: 1px solid var(--color-hairline);
+}
+
+.group-toggle-btn {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.04em;
+  color: var(--color-ink-muted);
+  cursor: pointer;
+}
+
+.group-toggle-btn:hover {
+  color: var(--color-ink);
+}
+
+.sub-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: var(--spacing-8);
+}
+
+.tree-sub-row {
+  padding: 7px 12px;
+  font-size: var(--text-sm);
 }
 
 .page-tree {
@@ -652,42 +804,56 @@ async function submitPasswordChange() {
 }
 
 .tree-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: var(--spacing-4) var(--spacing-8) var(--spacing-4) 2px;
-  border-radius: var(--radius-cards);
-  color: var(--color-ink-secondary);
-  font-size: var(--text-body);
-  line-height: var(--leading-body);
+  gap: var(--spacing-8);
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  color: var(--color-ink-muted); /* De-emphasize inactive nav items (§2.4) */
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.4;
   text-decoration: none;
   transition: background-color 150ms ease, color 150ms ease;
 }
 
-.tree-row:hover,
-.tree-row.active {
+.tree-row .icon-16 {
+  color: var(--color-icon); /* Icons softer than adjacent text (§2.7.1) */
+  transition: color 150ms ease;
+}
+
+.tree-row:hover {
   background-color: var(--color-hover-grey);
   color: var(--color-ink);
   text-decoration: none;
 }
 
+.tree-row:hover .icon-16 {
+  color: var(--color-ink-secondary);
+}
+
 .tree-row.active {
-  font-weight: var(--font-weight-medium);
+  background-color: var(--surface-white-page);
+  color: var(--color-ink);
+  font-weight: var(--font-weight-semibold);
+  box-shadow: var(--shadow-xs);
+  text-decoration: none;
 }
 
-.tree-handle {
-  width: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-ink-subtle);
-  opacity: 0;
-  transition: opacity 150ms ease;
+.tree-row.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: var(--radius-pills);
+  background-color: var(--brand-600); /* Accent bar on active nav item (§8.2) */
 }
 
-.tree-row:hover .tree-handle,
-.tree-row:focus-visible .tree-handle {
-  opacity: 1;
+.tree-row.active .icon-16 {
+  color: var(--brand-600);
 }
 
 .sidebar-footer {
@@ -709,13 +875,13 @@ async function submitPasswordChange() {
 .paper-canvas {
   flex: 1;
   min-width: 0;
-  padding: 0 clamp(24px, 6vw, 96px);
+  padding: 0 clamp(20px, 3vw, 40px);
 }
 
 .canvas-topbar {
-  max-width: var(--page-max-width);
+  max-width: 1380px;
   margin: 0 auto;
-  padding: var(--spacing-12) 0 var(--spacing-8);
+  padding: 12px 0 10px;
   border-bottom: 1px solid var(--color-hairline);
   display: flex;
   justify-content: space-between;
@@ -750,12 +916,12 @@ async function submitPasswordChange() {
 .notif-dropdown {
   position: absolute;
   right: 0;
-  top: calc(100% + 6px);
-  width: min(360px, 88vw);
-  max-height: 400px;
+  top: calc(100% + var(--spacing-8));
+  width: min(380px, 88vw);
+  max-height: 420px;
   overflow-y: auto;
   padding: var(--spacing-16);
-  z-index: 90;
+  z-index: var(--z-popover);
 }
 
 .notif-list {
@@ -765,15 +931,17 @@ async function submitPasswordChange() {
 }
 
 .notif-item {
-  padding: var(--spacing-8);
+  padding: var(--spacing-12);
   border: 1px solid var(--color-hairline);
   border-radius: var(--radius-cards);
   cursor: pointer;
-  transition: background-color 150ms ease;
+  transition: background-color 150ms ease, border-color 150ms ease;
 }
 
 .notif-item.unread {
-  background-color: rgba(46, 170, 220, 0.06);
+  background-color: var(--brand-50);
+  border-color: var(--brand-200);
+  border-left: 3px solid var(--brand-600);
 }
 
 .notif-item:hover {
@@ -788,30 +956,36 @@ async function submitPasswordChange() {
 }
 
 .notif-title {
-  font-size: 13px;
+  font-size: var(--text-label);
   font-weight: var(--font-weight-semibold);
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  color: var(--color-ink);
 }
 
 .unread-dot {
   width: 6px;
   height: 6px;
   border-radius: var(--radius-pills);
-  background-color: var(--color-link-blue);
+  background-color: var(--brand-600);
   flex-shrink: 0;
 }
 
 .notif-content {
-  margin-top: 2px;
-  font-size: 12.5px;
+  margin-top: var(--spacing-4);
+  font-size: var(--text-label);
   color: var(--color-ink-secondary);
 }
 
+.notif-item.unread .notif-content {
+  color: var(--brand-800); /* Same-hue secondary text on tinted unread card (§2.3) */
+}
+
 .cit-hint {
-  font-size: 11px;
-  color: var(--color-link-blue);
+  font-size: var(--text-xs);
+  color: var(--brand-700);
+  font-weight: var(--font-weight-medium);
 }
 
 .top-notices {
@@ -855,14 +1029,14 @@ async function submitPasswordChange() {
 .form-stack {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-8);
+  gap: var(--spacing-16); /* Outer spacing strictly > inner field-group 4px gap (§3.6.a) */
 }
 
 .modal-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--spacing-8);
-  margin-top: var(--spacing-4);
+  margin-top: var(--spacing-8);
 }
 
 .my-ticket-list {

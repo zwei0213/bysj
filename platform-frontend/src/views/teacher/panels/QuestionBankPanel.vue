@@ -10,30 +10,32 @@ const props = defineProps({
 const emit = defineEmits(['notify'])
 
 const questions = ref([])
-const exams = ref([])
-const courseChapters = ref([])
 const loading = ref(false)
 const generating = ref(false)
+const genErrorTip = ref('')
 
-// 题库筛选栏状态
+const showAiGenModal = ref(false)
+
+// 按视频分离题库页签：'all' | video_id | '__unassigned__'
+const activeVideoTab = ref('all')
 const filterStatus = ref('') // '' | pending_review | approved | rejected
 const filterKp = ref('')
 
-// AI 批量命题表单
+// 1. 按视频智能批量命题表单
 const genForm = ref({
-  chapter_ids: [],
-  knowledge_points_str: '核心概念, 推导与应用',
+  video_id: '',
+  knowledge_points_str: '',
   question_types: ['single_choice', 'multiple_choice', 'true_false'],
   difficulty: 'mixed',
   count: 3,
 })
 
-// 手动新增试题折叠表单
+// 2. 手动新增试题折叠表单
 const showManualForm = ref(false)
 const creatingManual = ref(false)
 const manualForm = ref({
+  video_id: '',
   question_type: 'single_choice',
-  chapter_id: '',
   knowledge_point: '核心概念',
   difficulty: 'medium',
   stem: '',
@@ -47,20 +49,32 @@ const manualForm = ref({
   explanation: '',
 })
 
-// 完整组卷配置表单
-const selectedExamQids = ref([])
-const examForm = ref({
-  title: '阶段随堂测验',
-  time_limit_min: 30,
-  max_attempts: 3,
-  target_class_id: '',
-  start_time: '',
-  end_time: '',
+const courseVideos = computed(() => props.course?.videos || [])
+
+const videoTitleMap = computed(() => {
+  const m = {}
+  for (const v of courseVideos.value) {
+    m[v.id] = v.title
+  }
+  return m
 })
+
+const unassignedCount = computed(() => {
+  return questions.value.filter((q) => !q.video_id || !videoTitleMap.value[q.video_id]).length
+})
+
+function countByVideo(videoId) {
+  return questions.value.filter((q) => q.video_id === videoId).length
+}
 
 const displayedQuestions = computed(() => {
   const kw = filterKp.value.trim().toLowerCase()
   return questions.value.filter((q) => {
+    if (activeVideoTab.value === '__unassigned__') {
+      if (q.video_id && videoTitleMap.value[q.video_id]) return false
+    } else if (activeVideoTab.value !== 'all') {
+      if (q.video_id !== activeVideoTab.value) return false
+    }
     if (filterStatus.value && q.review_status !== filterStatus.value) return false
     if (kw) {
       const hitKp = String(q.knowledge_point || '').toLowerCase().includes(kw)
@@ -71,46 +85,47 @@ const displayedQuestions = computed(() => {
   })
 })
 
-async function loadCourseChapters() {
-  const vids = props.course?.videos || []
-  const all = []
-  for (const v of vids) {
-    try {
-      const res = await teacherApi.fetchOutlineVersions(v.id)
-      const latest = res?.versions?.[0]
-      for (const ch of latest?.chapters || []) {
-        if (ch.chapter_id) {
-          all.push({
-            chapter_id: ch.chapter_id,
-            label: `${v.title} · ${ch.title}`,
-          })
-        }
-      }
-    } catch {
-      // 忽略尚无章节的视频
+watch(
+  courseVideos,
+  (vids) => {
+    if (!vids.length) {
+      genForm.value.video_id = ''
+      manualForm.value.video_id = ''
+      activeVideoTab.value = 'all'
+      return
     }
-  }
-  courseChapters.value = all
-}
+    if (!vids.some((v) => v.id === genForm.value.video_id)) {
+      genForm.value.video_id = vids[0].id
+    }
+    if (manualForm.value.video_id && !vids.some((v) => v.id === manualForm.value.video_id)) {
+      manualForm.value.video_id = vids[0].id
+    } else if (!manualForm.value.video_id) {
+      manualForm.value.video_id = vids[0].id
+    }
+    if (
+      activeVideoTab.value !== 'all' &&
+      activeVideoTab.value !== '__unassigned__' &&
+      !vids.some((v) => v.id === activeVideoTab.value)
+    ) {
+      activeVideoTab.value = 'all'
+    }
+  },
+  { immediate: true }
+)
 
-async function loadQuestionsAndExams() {
+async function loadQuestions() {
   if (!props.courseId) return
   loading.value = true
   try {
-    const [qRes, exRes] = await Promise.all([
-      teacherApi.fetchQuestions(props.courseId, {
-        reviewStatus: filterStatus.value,
-        knowledgePoint: filterKp.value,
-      }),
-      teacherApi.fetchExams(props.courseId).catch(() => ({ items: [] })),
-    ])
+    const qRes = await teacherApi.fetchQuestions(props.courseId)
     questions.value = (qRes.items || []).map((q) => ({
       ...q,
       options: Array.isArray(q.options) ? q.options : [],
       answer: Array.isArray(q.answer) ? q.answer : ['A'],
       _expandedEdit: false,
     }))
-    exams.value = exRes?.items || (Array.isArray(exRes) ? exRes : [])
+  } catch (err) {
+    emit('notify', `加载题库失败：${err.message || '请稍后重试'}`)
   } finally {
     loading.value = false
   }
@@ -119,14 +134,26 @@ async function loadQuestionsAndExams() {
 watch(
   () => props.courseId,
   () => {
-    selectedExamQids.value = []
-    loadQuestionsAndExams()
-    loadCourseChapters()
+    activeVideoTab.value = 'all'
+    loadQuestions()
   },
   { immediate: true }
 )
 
-watch(() => props.course?.videos?.length, loadCourseChapters)
+function openAiGenModal() {
+  genErrorTip.value = ''
+  if (activeVideoTab.value !== 'all' && activeVideoTab.value !== '__unassigned__') {
+    genForm.value.video_id = activeVideoTab.value
+  }
+  showAiGenModal.value = true
+}
+
+function openManualCreate() {
+  if (activeVideoTab.value !== 'all' && activeVideoTab.value !== '__unassigned__') {
+    manualForm.value.video_id = activeVideoTab.value
+  }
+  showManualForm.value = true
+}
 
 function onManualTypeChange() {
   if (manualForm.value.question_type === 'true_false') {
@@ -166,8 +193,8 @@ async function createManualQuestion() {
   creatingManual.value = true
   try {
     await teacherApi.createQuestion(props.courseId, {
+      video_id: manualForm.value.video_id || null,
       question_type: manualForm.value.question_type,
-      chapter_id: manualForm.value.chapter_id || null,
       knowledge_point: manualForm.value.knowledge_point.trim() || '核心概念',
       difficulty: manualForm.value.difficulty,
       stem: manualForm.value.stem.trim(),
@@ -184,8 +211,11 @@ async function createManualQuestion() {
       })
     }
     showManualForm.value = false
+    if (manualForm.value.video_id) {
+      activeVideoTab.value = manualForm.value.video_id
+    }
     emit('notify', '手动新增试题已保存并自动采纳入库。')
-    await loadQuestionsAndExams()
+    await loadQuestions()
   } catch (err) {
     emit('notify', `新增试题失败：${err.message}`)
   } finally {
@@ -195,341 +225,265 @@ async function createManualQuestion() {
 
 async function generateAiQuestions() {
   if (generating.value) return
+  if (!genForm.value.video_id) {
+    genErrorTip.value = '请先选择要出题的授课视频'
+    return
+  }
   generating.value = true
+  genErrorTip.value = ''
   try {
-    const kps = genForm.value.knowledge_points_str.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+    const kps = genForm.value.knowledge_points_str
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
     const types = genForm.value.question_types.length
       ? genForm.value.question_types
       : ['single_choice', 'multiple_choice', 'true_false']
 
     const res = await teacherApi.generateQuestions(props.courseId, {
-      chapter_ids: genForm.value.chapter_ids,
+      video_id: genForm.value.video_id,
       knowledge_points: kps,
       question_types: types,
       difficulty: genForm.value.difficulty,
       count: Number(genForm.value.count) || 3,
     })
-    emit('notify', `已生成 ${res.generated_count} 道待审试题，请逐题校对选项与标准答案后采纳。`)
-    await loadQuestionsAndExams()
+    activeVideoTab.value = genForm.value.video_id
+    showAiGenModal.value = false
+    const vTitle = videoTitleMap.value[genForm.value.video_id] || '所选视频'
+    emit('notify', `已围绕《${vTitle}》生成 ${res.generated_count} 道待审试题，请在下方审阅采纳。`)
+    await loadQuestions()
+  } catch (err) {
+    genErrorTip.value = `智能命题失败：${err.message}`
+    emit('notify', genErrorTip.value)
   } finally {
     generating.value = false
   }
 }
 
+const showQualityModal = ref(false)
+const submittingQuality = ref(false)
+const qualityTargetQuestion = ref(null)
+const qualityReason = ref('')
+
 async function saveOrReviewQuestion(q, nextStatus = null) {
   const targetStatus = nextStatus || q.review_status
-  await teacherApi.reviewQuestion(q.id, {
-    stem: q.stem,
-    options: q.options,
-    answer: q.answer,
-    explanation: q.explanation,
-    difficulty: q.difficulty,
-    knowledge_point: q.knowledge_point,
-    review_status: targetStatus,
-  })
-  q.review_status = targetStatus
-  emit('notify', nextStatus ? `题目状态已更新为：${formatStatus(targetStatus)}` : '题目选项、标准答案与解析已保存。')
+  try {
+    await teacherApi.reviewQuestion(q.id, {
+      stem: q.stem,
+      options: q.options,
+      answer: q.answer,
+      explanation: q.explanation,
+      difficulty: q.difficulty,
+      knowledge_point: q.knowledge_point,
+      video_id: q.video_id || null,
+      review_status: targetStatus,
+    })
+    q.review_status = targetStatus
+    if (!nextStatus) {
+      q._expandedEdit = false
+    }
+    emit('notify', nextStatus ? `题目状态已更新为：${formatStatus(targetStatus)}` : '题目修改已保存。')
+  } catch (err) {
+    emit('notify', `题目操作失败：${err.message}`)
+  }
 }
 
 async function removeQuestion(q) {
-  await teacherApi.deleteQuestion(q.id)
-  questions.value = questions.value.filter((item) => item.id !== q.id)
-  selectedExamQids.value = selectedExamQids.value.filter((id) => id !== q.id)
-  emit('notify', '题目已从题库删除。')
-}
-
-async function reportQuestionQuality(q) {
-  await teacherApi.submitQualityFeedback(props.courseId, {
-    sample_type: 'question',
-    question_id: q.id,
-    input_text: `命题知识点：${q.knowledge_point}`,
-    model_output: `${q.stem}\n答案：${(q.answer || []).join(',')}`,
-    reason: '智能候选题目干扰项或标准答案存在瑕疵',
-    note: '教师审题标记问题样本',
-  })
-  emit('notify', '已将该题上报至管理端智能命题质量样本池。')
-}
-
-async function publishExam() {
-  if (!selectedExamQids.value.length || !examForm.value.title.trim()) return
-  const payload = {
-    title: examForm.value.title.trim(),
-    question_ids: selectedExamQids.value,
-    time_limit_min: Math.max(5, Number(examForm.value.time_limit_min) || 30),
-    max_attempts: Math.max(1, Number(examForm.value.max_attempts) || 3),
-    target_class_id: examForm.value.target_class_id || null,
-    start_time: examForm.value.start_time ? new Date(examForm.value.start_time).toISOString() : null,
-    end_time: examForm.value.end_time ? new Date(examForm.value.end_time).toISOString() : null,
+  try {
+    await teacherApi.deleteQuestion(q.id)
+    questions.value = questions.value.filter((item) => item.id !== q.id)
+    emit('notify', '题目已从题库删除。')
+  } catch (err) {
+    emit('notify', `删除题目失败：${err.message}`)
   }
-  const res = await teacherApi.publishExam(props.courseId, payload)
-  selectedExamQids.value = []
-  emit('notify', `试卷《${res.title}》已发布至学生端。`)
-  await loadQuestionsAndExams()
 }
 
-async function removeExam(ex) {
-  await teacherApi.deleteExam(ex.id)
-  exams.value = exams.value.filter((item) => item.id !== ex.id)
-  emit('notify', `试卷《${ex.title}》已撤回删除。`)
+function openQualityModal(q) {
+  qualityTargetQuestion.value = q
+  qualityReason.value = ''
+  showQualityModal.value = true
+}
+
+async function submitQuestionQuality() {
+  const q = qualityTargetQuestion.value
+  const reason = qualityReason.value.trim()
+  if (!q || !reason || submittingQuality.value) return
+  submittingQuality.value = true
+  try {
+    await teacherApi.submitQualityFeedback(props.courseId, {
+      sample_type: 'question',
+      input_text: `考点：${q.knowledge_point || '未标注'} | 题干：${q.stem}`,
+      model_output: JSON.stringify({
+        question_type: q.question_type,
+        options: q.options,
+        answer: q.answer,
+      }),
+      reason,
+    })
+    showQualityModal.value = false
+    emit('notify', '已上报 AI 试题质量问题至评测样本池。')
+  } catch (err) {
+    emit('notify', `上报质量问题失败：${err.message}`)
+  } finally {
+    submittingQuality.value = false
+  }
 }
 </script>
 
 <template>
   <div>
-    <!-- 1. 智能批量命题与完整组卷工具卡 -->
+    <!-- 顶部标题栏与新建试题操作 -->
+    <div class="qb-top-bar">
+      <div class="section-header" style="margin-bottom: 0; flex: 1;">
+        <h2 class="section-title">题库审阅与管理 ({{ questions.length }})</h2>
+      </div>
+
+      <div class="qb-create-actions">
+        <button type="button" class="btn btn-outline btn-sm" @click="openManualCreate">
+          + 手动新增试题
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" @click="openAiGenModal">
+          + 智能按视频出题
+        </button>
+      </div>
+    </div>
+
+    <!-- 题库审阅与管理 -->
     <section class="doc-section">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">章节/知识点命题与组卷配置</h2>
-          <div class="label-text">智能生成题目默认处于待审状态，校对选项与标准答案并采纳后可勾选组卷</div>
-        </div>
-        <button type="button" class="btn btn-outline btn-sm" @click="showManualForm = !showManualForm">
-          {{ showManualForm ? '收起手动录入' : '+ 手动新增试题' }}
+      <!-- 按视频分标签切换 -->
+      <div class="tabs-bar" style="margin-bottom: 12px;">
+        <button
+          type="button"
+          class="tab-pill"
+          :class="{ active: activeVideoTab === 'all' }"
+          @click="activeVideoTab = 'all'"
+        >
+          全部视频 ({{ questions.length }})
+        </button>
+        <button
+          v-for="v in courseVideos"
+          :key="v.id"
+          type="button"
+          class="tab-pill"
+          :class="{ active: activeVideoTab === v.id }"
+          @click="activeVideoTab = v.id"
+        >
+          {{ v.title }} ({{ countByVideo(v.id) }})
+        </button>
+        <button
+          v-if="unassignedCount > 0"
+          type="button"
+          class="tab-pill"
+          :class="{ active: activeVideoTab === '__unassigned__' }"
+          @click="activeVideoTab = '__unassigned__'"
+        >
+          其他试题 ({{ unassignedCount }})
         </button>
       </div>
 
-      <!-- 手动新增试题折叠面板 -->
-      <div v-if="showManualForm" class="card form-col" style="margin-bottom: 16px; background-color: var(--surface-white-page);">
-        <div class="label-text">手动新增标准试题（保存后直接采纳入库）</div>
-        <div class="gen-row">
-          <select v-model="manualForm.question_type" class="select" style="width: 120px;" @change="onManualTypeChange">
-            <option value="single_choice">单选题</option>
-            <option value="multiple_choice">多选题</option>
-            <option value="true_false">判断题</option>
-          </select>
-          <select v-model="manualForm.difficulty" class="select" style="width: 110px;">
-            <option value="easy">基础</option>
-            <option value="medium">中等</option>
-            <option value="hard">进阶</option>
-          </select>
-          <select v-if="courseChapters.length" v-model="manualForm.chapter_id" class="select" style="width: 190px;">
-            <option value="">不限定关联章节</option>
-            <option v-for="ch in courseChapters" :key="ch.chapter_id" :value="ch.chapter_id">{{ ch.label }}</option>
-          </select>
-          <input v-model="manualForm.knowledge_point" class="input" style="flex: 1; min-width: 140px;" placeholder="所属知识点" />
-        </div>
-
-        <textarea v-model="manualForm.stem" class="textarea" rows="2" placeholder="输入题干内容..."></textarea>
-
-        <div class="opt-editor-grid">
-          <div v-for="opt in manualForm.options" :key="opt.key" class="opt-edit-line">
-            <button
-              type="button"
-              class="btn btn-sm ans-pill"
-              :class="{ 'ans-active': manualForm.answer.includes(opt.key) }"
-              title="点击设为标准答案"
-              @click="toggleAnswerKey(manualForm, opt.key)"
-            >
-              {{ manualForm.answer.includes(opt.key) ? `✓ ${opt.key}` : opt.key }}
-            </button>
-            <input v-model="opt.text" class="input" :placeholder="`选项 ${opt.key} 文本...`" />
-          </div>
-        </div>
-
-        <input v-model="manualForm.explanation" class="input" placeholder="答案解析说明..." />
-
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <span class="label-text">点击选项左侧字母切换标准答案（当前答案：{{ manualForm.answer.join(',') }}）</span>
-          <button type="button" class="btn btn-primary btn-sm" :disabled="creatingManual || !manualForm.stem.trim()" @click="createManualQuestion">
-            {{ creatingManual ? '保存中...' : '保存并入库' }}
-          </button>
-        </div>
-      </div>
-
-      <!-- 智能批量命题 + 组卷卡片 -->
-      <div class="card tool-stack">
-        <div class="label-text">智能批量命题</div>
-        <div class="gen-row">
-          <input
-            v-model="genForm.knowledge_points_str"
-            class="input kp-input"
-            placeholder="输入考查知识点（逗号分隔）"
-          />
-          <select v-model="genForm.difficulty" class="select diff-select">
-            <option value="mixed">综合难度</option>
-            <option value="easy">基础</option>
-            <option value="medium">中等</option>
-            <option value="hard">进阶</option>
-          </select>
-          <input v-model.number="genForm.count" type="number" min="1" max="15" class="input cnt-input" title="题量" />
-          <button type="button" class="btn btn-primary btn-sm" :disabled="generating" @click="generateAiQuestions">
-            {{ generating ? '生成中...' : '智能批量命题' }}
-          </button>
-        </div>
-
-        <!-- 题型多选复选框 -->
-        <div class="check-strip">
-          <span class="label-text">生成题型：</span>
-          <label class="chk-pill">
-            <input type="checkbox" value="single_choice" v-model="genForm.question_types" />
-            <span>单选题</span>
-          </label>
-          <label class="chk-pill">
-            <input type="checkbox" value="multiple_choice" v-model="genForm.question_types" />
-            <span>多选题</span>
-          </label>
-          <label class="chk-pill">
-            <input type="checkbox" value="true_false" v-model="genForm.question_types" />
-            <span>判断题</span>
-          </label>
-        </div>
-
-        <!-- 关联章节多选 -->
-        <div v-if="courseChapters.length" class="check-strip">
-          <span class="label-text">限定章节（可选多选）：</span>
-          <label v-for="ch in courseChapters" :key="ch.chapter_id" class="chk-pill">
-            <input type="checkbox" :value="ch.chapter_id" v-model="genForm.chapter_ids" />
-            <span>{{ ch.label }}</span>
-          </label>
-        </div>
-
-        <!-- 完整组卷发布区 -->
-        <div class="exam-section">
-          <div class="label-text" style="margin-bottom: 6px;">
-            勾选下方「已采纳」试题发布正式试卷（当前已勾选 {{ selectedExamQids.length }} 题）
-          </div>
-          <div class="exam-grid">
-            <div class="field">
-              <label class="label-text">试卷标题</label>
-              <input v-model="examForm.title" class="input" placeholder="如：期中阶段测验" />
-            </div>
-            <div class="field">
-              <label class="label-text">限时（分钟）</label>
-              <input v-model.number="examForm.time_limit_min" type="number" min="5" max="180" class="input" />
-            </div>
-            <div class="field">
-              <label class="label-text">允许作答次数</label>
-              <input v-model.number="examForm.max_attempts" type="number" min="1" max="20" class="input" />
-            </div>
-            <div class="field">
-              <label class="label-text">发放目标班级</label>
-              <select v-model="examForm.target_class_id" class="select">
-                <option value="">本课全部班级</option>
-                <option v-for="cl in (course?.classes || [])" :key="cl.id" :value="cl.id">{{ cl.name }}</option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="label-text">开放时间（可选）</label>
-              <input v-model="examForm.start_time" type="datetime-local" class="input" />
-            </div>
-            <div class="field">
-              <label class="label-text">截止时间（可选）</label>
-              <input v-model="examForm.end_time" type="datetime-local" class="input" />
-            </div>
-          </div>
-          <div style="margin-top: 8px;">
-            <button type="button" class="btn btn-outline btn-sm" :disabled="!selectedExamQids.length" @click="publishExam">
-              发布勾选组卷（已选 {{ selectedExamQids.length }} 题）
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 已发布试卷列表 -->
-      <div v-if="exams.length" style="margin-top: 16px;">
-        <div class="label-text" style="margin-bottom: 8px;">已发布试卷列表 ({{ exams.length }})</div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>试卷名称</th>
-                <th>题量 / 时长 / 限次</th>
-                <th>开放时段</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="ex in exams" :key="ex.id">
-                <td><strong>{{ ex.title }}</strong></td>
-                <td>
-                  {{ ex.question_count ?? ex.question_ids?.length ?? '—' }} 题 ·
-                  {{ ex.time_limit_min || 30 }} 分钟 ·
-                  限 {{ ex.max_attempts || 3 }} 次
-                </td>
-                <td class="label-text">
-                  {{ ex.start_time ? String(ex.start_time).slice(0, 16).replace('T', ' ') : '即刻' }}
-                  ~
-                  {{ ex.end_time ? String(ex.end_time).slice(0, 16).replace('T', ' ') : '长期有效' }}
-                </td>
-                <td>
-                  <button type="button" class="btn btn-sm btn-danger" @click="removeExam(ex)">删除试卷</button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- 2. 课程题库审阅与编辑列表 -->
-    <section class="doc-section">
-      <div class="section-header">
-        <h2 class="section-title">题库审阅与编辑列表</h2>
-        <span class="label-text">显示 {{ displayedQuestions.length }} / {{ questions.length }} 题</span>
-      </div>
-
-      <!-- 状态与知识点筛选栏 -->
+      <!-- 状态与关键词筛选栏 -->
       <div class="filter-bar">
         <div class="status-pills">
-          <button type="button" class="btn btn-sm" :class="{ 'is-filter-on': filterStatus === '' }" @click="filterStatus = ''; loadQuestionsAndExams()">
-            全部
+          <button type="button" class="btn btn-sm" :class="{ 'is-filter-on': filterStatus === '' }" @click="filterStatus = ''">
+            全部 ({{ displayedQuestions.length }})
           </button>
-          <button type="button" class="btn btn-sm" :class="{ 'is-filter-on': filterStatus === 'pending_review' }" @click="filterStatus = 'pending_review'; loadQuestionsAndExams()">
+          <button type="button" class="btn btn-sm" :class="{ 'is-filter-on': filterStatus === 'pending_review' }" @click="filterStatus = 'pending_review'">
             待审核
           </button>
-          <button type="button" class="btn btn-sm" :class="{ 'is-filter-on': filterStatus === 'approved' }" @click="filterStatus = 'approved'; loadQuestionsAndExams()">
+          <button type="button" class="btn btn-sm" :class="{ 'is-filter-on': filterStatus === 'approved' }" @click="filterStatus = 'approved'">
             已采纳
           </button>
-          <button type="button" class="btn btn-sm" :class="{ 'is-filter-on': filterStatus === 'rejected' }" @click="filterStatus = 'rejected'; loadQuestionsAndExams()">
+          <button type="button" class="btn btn-sm" :class="{ 'is-filter-on': filterStatus === 'rejected' }" @click="filterStatus = 'rejected'">
             已淘汰
           </button>
         </div>
 
         <input
           v-model="filterKp"
-          class="inline-input"
-          style="width: 220px; border-bottom: 1px solid var(--color-hairline);"
-          placeholder="按知识点或题干关键词过滤..."
+          class="input"
+          style="width: 220px; padding: 6px 10px;"
+          placeholder="按题干或考点过滤..."
         />
       </div>
 
       <p v-if="loading" class="muted-text">正在加载题库...</p>
 
       <div v-else-if="displayedQuestions.length" class="q-list">
-        <div v-for="q in displayedQuestions" :key="q.id" class="block-row q-block">
-          <span class="block-handle" aria-hidden="true">⋮⋮</span>
-          <div class="block-body q-fields">
-            <div class="q-top">
-              <div class="q-badges">
-                <input
-                  v-if="q.review_status === 'approved'"
-                  type="checkbox"
-                  :value="q.id"
-                  v-model="selectedExamQids"
-                  title="勾选纳入组卷"
-                />
-                <span class="badge" :class="{ 'badge-danger': q.review_status === 'rejected' }">
-                  {{ formatStatus(q.review_status) }}
-                </span>
-                <input v-model="q.knowledge_point" class="inline-input kp-badge-input" title="修改知识点" />
-                <span class="badge">{{ formatQuestionType(q.question_type) }} · {{ formatDifficulty(q.difficulty) }}</span>
-              </div>
-              <div class="btn-row">
-                <button type="button" class="btn btn-sm" @click="q._expandedEdit = !q._expandedEdit">
-                  {{ q._expandedEdit ? '收起选项' : '编辑选项/答案' }}
-                </button>
-                <button type="button" class="btn btn-sm btn-outline" @click="saveOrReviewQuestion(q, null)">保存修改</button>
-                <button type="button" class="btn btn-sm btn-primary" @click="saveOrReviewQuestion(q, 'approved')">采纳</button>
-                <button type="button" class="btn btn-sm" @click="saveOrReviewQuestion(q, 'rejected')">淘汰</button>
-                <button type="button" class="btn btn-sm" title="上报智能命题质量问题" @click="reportQuestionQuality(q)">上报问题</button>
-                <button type="button" class="btn btn-sm btn-danger" @click="removeQuestion(q)">删除</button>
+        <div v-for="q in displayedQuestions" :key="q.id" class="card q-card">
+          <div class="q-top">
+            <div class="q-badges">
+              <span
+                class="badge"
+                :class="{
+                  'badge-success': q.review_status === 'approved',
+                  'badge-warning': q.review_status === 'pending_review',
+                  'badge-danger': q.review_status === 'rejected',
+                }"
+              >
+                {{ formatStatus(q.review_status) }}
+              </span>
+              <span v-if="q.video_id && videoTitleMap[q.video_id]" class="badge badge-link">
+                {{ videoTitleMap[q.video_id] }}
+              </span>
+              <span class="badge">{{ q.knowledge_point }}</span>
+              <span class="badge">{{ formatQuestionType(q.question_type) }} · {{ formatDifficulty(q.difficulty) }}</span>
+            </div>
+
+            <div class="btn-row">
+              <button
+                v-if="q.review_status !== 'approved'"
+                type="button"
+                class="btn btn-sm btn-primary"
+                @click="saveOrReviewQuestion(q, 'approved')"
+              >
+                采纳
+              </button>
+              <button
+                v-if="q.review_status !== 'rejected'"
+                type="button"
+                class="btn btn-sm"
+                @click="saveOrReviewQuestion(q, 'rejected')"
+              >
+                淘汰
+              </button>
+              <button type="button" class="btn btn-sm btn-outline" @click="q._expandedEdit = !q._expandedEdit">
+                {{ q._expandedEdit ? '收起编辑' : '编辑' }}
+              </button>
+              <button type="button" class="btn btn-sm" @click="openQualityModal(q)">
+                上报 AI 质量问题
+              </button>
+            </div>
+          </div>
+
+          <!-- 阅读态：清晰展示题干、选项、标准答案与解析 -->
+          <template v-if="!q._expandedEdit">
+            <div class="q-stem-read">{{ q.stem }}</div>
+            <div class="opt-summary">
+              <span v-for="o in q.options" :key="o.key" style="margin-right: 12px;">
+                <strong>{{ o.key }}.</strong> {{ o.text }}
+              </span>
+              <span class="badge badge-link">答案：{{ (q.answer || []).join(',') }}</span>
+            </div>
+            <div v-if="q.explanation" class="muted-text" style="font-size: 13px; margin-top: 6px;">
+              解析：{{ q.explanation }}
+            </div>
+          </template>
+
+          <!-- 编辑态：展开完整编辑表单 -->
+          <div v-else class="q-edit-drawer">
+            <div class="gen-row">
+              <div class="field" style="flex: 1;">
+                <label class="label-text">考查知识点</label>
+                <input v-model="q.knowledge_point" class="input" />
               </div>
             </div>
 
-            <input v-model="q.stem" class="input stem-edit" aria-label="题干编辑" />
+            <div class="field">
+              <label class="label-text">题干内容</label>
+              <textarea v-model="q.stem" class="textarea" rows="2"></textarea>
+            </div>
 
-            <!-- 展开态：逐项编辑选项文本与标准答案 -->
-            <div v-if="q._expandedEdit" class="opt-editor-grid">
+            <div class="opt-editor-grid">
               <div v-for="o in q.options" :key="o.key" class="opt-edit-line">
                 <button
                   type="button"
@@ -544,25 +498,239 @@ async function removeExam(ex) {
               </div>
             </div>
 
-            <!-- 折叠态：紧凑展示选项与答案 -->
-            <div v-else class="opt-summary">
-              <span v-for="o in q.options" :key="o.key" style="margin-right: 12px;">
-                <strong>{{ o.key }}.</strong> {{ o.text }}
-              </span>
-              <span class="badge badge-link">标准答案：{{ (q.answer || []).join(',') }}</span>
+            <div class="field">
+              <label class="label-text">答案解析</label>
+              <input v-model="q.explanation" class="input" placeholder="答案解析（学生交卷后可见）..." />
             </div>
 
-            <input v-model="q.explanation" class="inline-input exp-edit" placeholder="答案解析（学生交卷后可见）..." />
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+              <button type="button" class="btn btn-sm btn-danger" @click="removeQuestion(q)">删除题目</button>
+              <div style="display: flex; gap: 6px;">
+                <button type="button" class="btn btn-sm" @click="q._expandedEdit = false">取消</button>
+                <button type="button" class="btn btn-sm btn-primary" @click="saveOrReviewQuestion(q, null)">保存修改</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
-      <p v-else class="muted-text">未找到符合条件的试题，可调整筛选条件或在上方新增/生成试题。</p>
+      <p v-else class="muted-text">当前视频分类下暂无符合条件的试题，可点击右上角「+ 智能按视频出题」。</p>
     </section>
+
+    <!-- 弹窗 1：智能按视频出题 -->
+    <div v-if="showAiGenModal" class="modal-backdrop" @click.self="showAiGenModal = false">
+      <div class="popover-surface modal-wide" role="dialog" aria-modal="true" aria-label="智能按视频出题">
+        <div class="section-header">
+          <h3 class="section-title">智能按视频出题</h3>
+          <button type="button" class="btn btn-sm" @click="showAiGenModal = false">关闭</button>
+        </div>
+
+        <div class="tool-stack">
+          <div class="field">
+            <label class="label-text">选择目标视频</label>
+            <select v-model="genForm.video_id" class="select" :disabled="!courseVideos.length">
+              <option v-if="!courseVideos.length" value="">当前课程暂无授课视频</option>
+              <option v-for="v in courseVideos" :key="v.id" :value="v.id">{{ v.title }}</option>
+            </select>
+          </div>
+
+          <div class="gen-row">
+            <div class="field" style="flex: 1; min-width: 180px;">
+              <label class="label-text">考查方向（选填）</label>
+              <input v-model="genForm.knowledge_points_str" class="input" placeholder="留空则围绕视频自动提炼" />
+            </div>
+            <div class="field diff-select">
+              <label class="label-text">难度</label>
+              <select v-model="genForm.difficulty" class="select">
+                <option value="mixed">综合难度</option>
+                <option value="easy">基础</option>
+                <option value="medium">中等</option>
+                <option value="hard">进阶</option>
+              </select>
+            </div>
+            <div class="field cnt-input">
+              <label class="label-text">题量</label>
+              <input v-model.number="genForm.count" type="number" min="1" max="15" class="input" />
+            </div>
+          </div>
+
+          <div class="check-strip">
+            <span class="label-text">生成题型：</span>
+            <label class="chk-pill">
+              <input type="checkbox" value="single_choice" v-model="genForm.question_types" />
+              <span>单选题</span>
+            </label>
+            <label class="chk-pill">
+              <input type="checkbox" value="multiple_choice" v-model="genForm.question_types" />
+              <span>多选题</span>
+            </label>
+            <label class="chk-pill">
+              <input type="checkbox" value="true_false" v-model="genForm.question_types" />
+              <span>判断题</span>
+            </label>
+          </div>
+
+          <div v-if="genErrorTip" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <div class="block-body" style="font-size: 13px;">{{ genErrorTip }}</div>
+          </div>
+
+          <div style="display: flex; justify-content: flex-end; gap: 8px;">
+            <button type="button" class="btn" @click="showAiGenModal = false">取消</button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="generating || !genForm.video_id"
+              @click="generateAiQuestions"
+            >
+              {{ generating ? '生成中...' : '开始智能出题' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 弹窗 2：手动新增试题 -->
+    <div v-if="showManualForm" class="modal-backdrop" @click.self="showManualForm = false">
+      <div class="popover-surface modal-wide" role="dialog" aria-modal="true" aria-label="手动新增试题">
+        <div class="section-header">
+          <h3 class="section-title">手动新增试题</h3>
+          <button type="button" class="btn btn-sm" @click="showManualForm = false">关闭</button>
+        </div>
+
+        <div class="form-col">
+          <div class="gen-row">
+            <select v-model="manualForm.video_id" class="select" style="min-width: 190px; flex: 1;">
+              <option value="">不限定关联视频</option>
+              <option v-for="v in courseVideos" :key="v.id" :value="v.id">{{ v.title }}</option>
+            </select>
+            <select v-model="manualForm.question_type" class="select" style="width: 110px;" @change="onManualTypeChange">
+              <option value="single_choice">单选题</option>
+              <option value="multiple_choice">多选题</option>
+              <option value="true_false">判断题</option>
+            </select>
+            <select v-model="manualForm.difficulty" class="select" style="width: 100px;">
+              <option value="easy">基础</option>
+              <option value="medium">中等</option>
+              <option value="hard">进阶</option>
+            </select>
+            <input v-model="manualForm.knowledge_point" class="input" style="flex: 1; min-width: 130px;" placeholder="考查要点" />
+          </div>
+
+          <textarea v-model="manualForm.stem" class="textarea" rows="2" placeholder="输入题干内容..."></textarea>
+
+          <div class="opt-editor-grid">
+            <div v-for="opt in manualForm.options" :key="opt.key" class="opt-edit-line">
+              <button
+                type="button"
+                class="btn btn-sm ans-pill"
+                :class="{ 'ans-active': manualForm.answer.includes(opt.key) }"
+                title="点击设为标准答案"
+                @click="toggleAnswerKey(manualForm, opt.key)"
+              >
+                {{ manualForm.answer.includes(opt.key) ? `✓ ${opt.key}` : opt.key }}
+              </button>
+              <input v-model="opt.text" class="input" :placeholder="`选项 ${opt.key} 文本...`" />
+            </div>
+          </div>
+
+          <input v-model="manualForm.explanation" class="input" placeholder="答案解析说明..." />
+
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span class="label-text">当前标准答案：{{ manualForm.answer.join(',') }}</span>
+            <div style="display: flex; gap: 8px;">
+              <button type="button" class="btn" @click="showManualForm = false">取消</button>
+              <button type="button" class="btn btn-primary btn-sm" :disabled="creatingManual || !manualForm.stem.trim()" @click="createManualQuestion">
+                {{ creatingManual ? '保存中...' : '保存并入库' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <!-- 弹窗 3：上报 AI 试题质量问题 -->
+    <div v-if="showQualityModal" class="modal-backdrop" @click.self="showQualityModal = false">
+      <div class="popover-surface modal-wide" role="dialog" aria-modal="true" aria-label="上报 AI 试题质量问题">
+        <div class="section-header">
+          <h3 class="section-title">上报 AI 试题质量问题</h3>
+          <button type="button" class="btn btn-sm" @click="showQualityModal = false">关闭</button>
+        </div>
+
+        <div class="form-col">
+          <div class="muted-text" style="font-size: 13px;">
+            题目：{{ qualityTargetQuestion?.stem }}
+          </div>
+          <textarea
+            v-model="qualityReason"
+            class="textarea"
+            rows="3"
+            placeholder="请描述题目瑕疵（如题干表述歧义、标准答案有误、选项重合度过高等）..."
+          ></textarea>
+          <div style="display: flex; justify-content: flex-end; gap: 8px;">
+            <button type="button" class="btn" @click="showQualityModal = false">取消</button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="submittingQuality || !qualityReason.trim()"
+              @click="submitQuestionQuality"
+            >
+              {{ submittingQuality ? '提交中...' : '提交至质量评测样本池' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.qb-top-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--spacing-12);
+  flex-wrap: wrap;
+  margin-bottom: var(--spacing-16);
+}
+
+.qb-create-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.modal-wide {
+  width: min(640px, 100%);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
+.q-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.q-card {
+  padding: 14px 16px;
+}
+
+.q-stem-read {
+  margin-top: 8px;
+  font-weight: var(--font-weight-medium);
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+.q-edit-drawer {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--color-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .tool-stack,
 .form-col {
   display: flex;
@@ -572,7 +740,7 @@ async function removeExam(ex) {
 
 .gen-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: var(--spacing-8);
   flex-wrap: wrap;
 }
@@ -596,40 +764,18 @@ async function removeExam(ex) {
   cursor: pointer;
 }
 
-.exam-section {
-  padding-top: var(--spacing-12);
-  border-top: 1px solid var(--color-hairline);
-}
-
-.exam-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--spacing-8);
-}
-
-@media (max-width: 680px) {
-  .exam-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 .field {
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.kp-input {
-  flex: 1;
-  min-width: 180px;
-}
-
 .diff-select {
-  width: 110px;
+  width: 115px;
 }
 
 .cnt-input {
-  width: 68px;
+  width: 72px;
 }
 
 .filter-bar {
@@ -654,23 +800,6 @@ async function removeExam(ex) {
   font-weight: var(--font-weight-semibold);
 }
 
-.q-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.q-block {
-  padding-top: var(--spacing-12);
-  padding-bottom: var(--spacing-12);
-  border-bottom: 1px solid var(--color-hairline);
-}
-
-.q-fields {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-8);
-}
-
 .q-top {
   display: flex;
   justify-content: space-between;
@@ -685,18 +814,6 @@ async function removeExam(ex) {
   align-items: center;
   gap: var(--spacing-4);
   flex-wrap: wrap;
-}
-
-.kp-badge-input {
-  width: 110px;
-  font-size: 12px;
-  padding: 1px 6px;
-  background-color: var(--color-hover-grey);
-  border-radius: var(--radius-cards);
-}
-
-.stem-edit {
-  font-weight: var(--font-weight-medium);
 }
 
 .opt-editor-grid {
@@ -732,10 +849,5 @@ async function removeExam(ex) {
 .opt-summary {
   font-size: 13px;
   color: var(--color-ink-secondary);
-}
-
-.exp-edit {
-  border-bottom: 1px solid var(--color-hairline);
-  font-size: 13px;
 }
 </style>

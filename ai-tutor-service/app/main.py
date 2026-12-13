@@ -8,6 +8,7 @@ from app.api.v1.routes import router as v1_router
 from app.core.config import settings
 from app.core.errors import register_exception_handlers
 from app.core.schemas import ok_response
+from app.providers.asr_provider import asr_client
 from app.services.job_manager import job_manager
 from app.services.telemetry_store import telemetry_store
 from app.services.vector_store import knowledge_store
@@ -71,8 +72,8 @@ def render_prometheus_metrics() -> str:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.validate_production_security()
+    asr_client.cleanup_stale_tmp_media()
     telemetry_store.restore_persisted_provider_settings()
-    register_job_handlers()
     job_manager.recover_interrupted_jobs()
     yield
 

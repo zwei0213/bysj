@@ -8,6 +8,7 @@ import base64
 from collections import deque
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -23,6 +24,8 @@ from cryptography.fernet import Fernet, InvalidToken
 from app.core.config import settings
 from app.core.errors import AppError
 from app.core.schemas import utc_now_iso
+from app.core.text_utils import lexical_cosine_similarity
+from app.core.url_safety import validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +35,38 @@ _GATEWAY_FIELDS = (
     "openai_model",
     "openai_embedding_model",
     "openai_asr_model",
+    "openai_ocr_model",
+    "dashscope_api_base",
+    "dashscope_api_key",
     "gemini_api_key",
     "gemini_model",
     "gemini_embedding_model",
     "asr_provider",
     "whisper_model_size",
 )
+_GATEWAY_FIELDS_SET = frozenset(_GATEWAY_FIELDS)
+_SECRET_GATEWAY_FIELDS = frozenset({"openai_api_key", "dashscope_api_key", "gemini_api_key"})
+_FORBIDDEN_RUNTIME_FIELDS = frozenset(
+    {
+        "ai_service_key",
+        "ai_ops_key",
+        "webhook_signing_secret",
+        "data_dir",
+        "qdrant_url",
+        "qdrant_api_key",
+        "qdrant_collection_prefix",
+        "app_env",
+        "allowed_internal_hosts",
+        "max_media_download_mb",
+        "host",
+        "port",
+        "allow_local_fallback",
+    }
+)
+
+
+def _qa_similarity(query: str, candidate: str) -> float:
+    return lexical_cosine_similarity(query, candidate, boost_substring=True)
 
 
 def parse_iso_timestamp(value: str | None) -> datetime | None:
@@ -105,6 +134,15 @@ class TelemetryAndConfigStore:
         self._initialized_path: str | None = None
         self._rate_windows: dict[str, deque[float]] = {}
         self._rate_scope_path: str | None = None
+        self._last_rate_sweep: float = 0.0
+        self._cached_cfg_path: str | None = None
+        self._cached_raw_cfg: dict[str, Any] | None = None
+        self._cached_safety: tuple[bool, bool, tuple[str, ...], tuple[tuple[str, re.Pattern[str]], ...]] | None = None
+
+    def _invalidate_config_cache(self) -> None:
+        self._cached_cfg_path = None
+        self._cached_raw_cfg = None
+        self._cached_safety = None
 
     def _default_runtime_config(self) -> dict[str, Any]:
         return {
@@ -141,50 +179,52 @@ class TelemetryAndConfigStore:
         with closing(conn):
             if self._initialized_path != str(db_file):
                 with self._lock:
-                    conn.execute("PRAGMA journal_mode=WAL;")
-                    conn.execute("PRAGMA synchronous=NORMAL;")
-                    conn.executescript(
-                        """
-                        CREATE TABLE IF NOT EXISTS usage_events (
-                            event_id TEXT PRIMARY KEY,
-                            capability TEXT NOT NULL,
-                            course_id TEXT NOT NULL,
-                            latency_ms INTEGER NOT NULL,
-                            prompt_tokens INTEGER NOT NULL,
-                            completion_tokens INTEGER NOT NULL,
-                            total_tokens INTEGER NOT NULL,
-                            estimated_cost_usd REAL NOT NULL,
-                            provider TEXT NOT NULL,
-                            degraded INTEGER NOT NULL DEFAULT 0,
-                            created_at TEXT NOT NULL
-                        );
-                        CREATE INDEX IF NOT EXISTS idx_usage_course ON usage_events(course_id);
-                        CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_events(created_at);
-                        CREATE TABLE IF NOT EXISTS feedback_samples (
-                            sample_id TEXT PRIMARY KEY,
-                            course_id TEXT NOT NULL,
-                            sample_type TEXT NOT NULL,
-                            source_reason TEXT NOT NULL,
-                            input_text TEXT NOT NULL,
-                            model_output TEXT NOT NULL,
-                            expected_correction TEXT,
-                            tags_json TEXT NOT NULL,
-                            status TEXT NOT NULL,
-                            created_at TEXT NOT NULL
-                        );
-                        CREATE TABLE IF NOT EXISTS runtime_kv (
-                            key TEXT PRIMARY KEY,
-                            value_json TEXT NOT NULL
-                        );
-                        """
-                    )
-                    if not conn.execute("SELECT 1 FROM runtime_kv WHERE key = 'runtime_config'").fetchone():
-                        conn.execute(
-                            "INSERT INTO runtime_kv (key, value_json) VALUES ('runtime_config', ?)",
-                            (json.dumps(self._default_runtime_config(), ensure_ascii=False),),
+                    if self._initialized_path != str(db_file):
+                        conn.execute("PRAGMA journal_mode=WAL;")
+                        conn.execute("PRAGMA synchronous=NORMAL;")
+                        conn.executescript(
+                            """
+                            CREATE TABLE IF NOT EXISTS usage_events (
+                                event_id TEXT PRIMARY KEY,
+                                capability TEXT NOT NULL,
+                                course_id TEXT NOT NULL,
+                                latency_ms INTEGER NOT NULL,
+                                prompt_tokens INTEGER NOT NULL,
+                                completion_tokens INTEGER NOT NULL,
+                                total_tokens INTEGER NOT NULL,
+                                estimated_cost_usd REAL NOT NULL,
+                                provider TEXT NOT NULL,
+                                degraded INTEGER NOT NULL DEFAULT 0,
+                                created_at TEXT NOT NULL
+                            );
+                            CREATE INDEX IF NOT EXISTS idx_usage_course ON usage_events(course_id);
+                            CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_events(created_at);
+                            CREATE TABLE IF NOT EXISTS feedback_samples (
+                                sample_id TEXT PRIMARY KEY,
+                                course_id TEXT NOT NULL,
+                                sample_type TEXT NOT NULL,
+                                source_reason TEXT NOT NULL,
+                                input_text TEXT NOT NULL,
+                                model_output TEXT NOT NULL,
+                                expected_correction TEXT,
+                                tags_json TEXT NOT NULL,
+                                status TEXT NOT NULL,
+                                created_at TEXT NOT NULL
+                            );
+                            CREATE TABLE IF NOT EXISTS runtime_kv (
+                                key TEXT PRIMARY KEY,
+                                value_json TEXT NOT NULL
+                            );
+                            """
                         )
-                    conn.commit()
-                    self._initialized_path = str(db_file)
+                        if not conn.execute("SELECT 1 FROM runtime_kv WHERE key = 'runtime_config'").fetchone():
+                            conn.execute(
+                                "INSERT INTO runtime_kv (key, value_json) VALUES ('runtime_config', ?)",
+                                (json.dumps(self._default_runtime_config(), ensure_ascii=False),),
+                            )
+                        conn.commit()
+                        self._initialized_path = str(db_file)
+                        self._invalidate_config_cache()
             try:
                 yield conn
                 conn.commit()
@@ -310,7 +350,7 @@ class TelemetryAndConfigStore:
             "model_output": payload.get("model_output", ""),
             "expected_correction": payload.get("expected_correction"),
             "tags": payload.get("tags", []),
-            "status": "queued_for_harness_eval",
+            "status": str(payload.get("status") or "queued_for_harness_eval"),
             "created_at": utc_now_iso(),
         }
         with self._lock, self._conn() as conn:
@@ -361,14 +401,68 @@ class TelemetryAndConfigStore:
             for r in rows
         ]
 
+    def delete_feedback_sample(self, sample_id: str) -> bool:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("DELETE FROM feedback_samples WHERE sample_id = ?", (sample_id,))
+            return cur.rowcount > 0
+
+    def match_corrected_samples(
+        self,
+        course_id: str,
+        question: str,
+        *,
+        sample_type: str = "tutor_reply",
+        top_k: int = 2,
+        min_similarity: float = 0.28,
+    ) -> list[dict[str, Any]]:
+        """检索同一课程（或全站通用）下已人工核准修正的标准 QA 参考，用于方案 A 助教纠偏注入。"""
+        q = (question or "").strip()
+        if not q:
+            return []
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT sample_id, course_id, input_text, expected_correction, created_at
+                FROM feedback_samples
+                WHERE sample_type = ?
+                  AND (course_id = ? OR course_id IN ('', 'global'))
+                  AND expected_correction IS NOT NULL
+                  AND TRIM(expected_correction) != ''
+                  AND status IN ('corrected', 'synced_eval')
+                ORDER BY created_at DESC
+                """,
+                (sample_type, course_id),
+            ).fetchall()
+
+        scored: list[dict[str, Any]] = []
+        for r in rows:
+            score = _qa_similarity(q, r["input_text"])
+            if score >= min_similarity:
+                scored.append(
+                    {
+                        "sample_id": r["sample_id"],
+                        "course_id": r["course_id"],
+                        "input_text": r["input_text"],
+                        "expected_correction": str(r["expected_correction"]).strip(),
+                        "score": score,
+                        "created_at": r["created_at"],
+                    }
+                )
+        scored.sort(key=lambda x: (x["score"], x["created_at"]), reverse=True)
+        return scored[:top_k]
+
     def _build_masked_model_gateway(self) -> dict[str, Any]:
         return {
             "openai_base_url": settings.openai_base_url,
             "openai_model": settings.openai_model,
             "openai_embedding_model": settings.openai_embedding_model,
             "openai_asr_model": settings.openai_asr_model,
+            "openai_ocr_model": settings.openai_ocr_model,
             "has_openai_api_key": bool((settings.openai_api_key or "").strip()),
             "openai_api_key_masked": _mask_secret(settings.openai_api_key),
+            "dashscope_api_base": settings.dashscope_api_base,
+            "has_dashscope_api_key": bool((settings.dashscope_api_key or "").strip()),
+            "dashscope_api_key_masked": _mask_secret(settings.dashscope_api_key),
             "gemini_model": settings.gemini_model,
             "gemini_embedding_model": settings.gemini_embedding_model,
             "has_gemini_api_key": bool((settings.gemini_api_key or "").strip()),
@@ -378,112 +472,236 @@ class TelemetryAndConfigStore:
         }
 
     def restore_persisted_provider_settings(self) -> None:
-        with self._lock, self._conn() as conn:
-            cfg_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'runtime_config'").fetchone()
-            gw_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'provider_gateway_secrets'").fetchone()
-        if cfg_row:
-            cfg = json.loads(cfg_row["value_json"])
-            if cfg.get("active_provider") in ("local", "openai", "gemini"):
-                settings.ai_provider = cfg["active_provider"]
-        if gw_row:
-            gw = _decrypt_json(gw_row["value_json"])
-            for field in _GATEWAY_FIELDS:
-                if field in gw and gw[field] is not None:
-                    setattr(settings, field, str(gw[field]))
+        with self._lock:
+            with self._conn() as conn:
+                cfg_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'runtime_config'").fetchone()
+                gw_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'provider_gateway_secrets'").fetchone()
+            if cfg_row:
+                cfg = json.loads(cfg_row["value_json"])
+                if cfg.get("active_provider") in ("local", "openai", "gemini"):
+                    settings.ai_provider = cfg["active_provider"]
+            if gw_row:
+                gw = _decrypt_json(gw_row["value_json"])
+                for field in _GATEWAY_FIELDS:
+                    if field in gw and gw[field] is not None:
+                        val_str = str(gw[field])
+                        if field == "asr_provider" and val_str.strip().lower() == "gemini":
+                            val_str = "dashscope"
+                        setattr(settings, field, val_str)
+            self._invalidate_config_cache()
+
+    @staticmethod
+    def _compile_safety_cache(
+        cfg: dict[str, Any],
+    ) -> tuple[bool, bool, tuple[str, ...], tuple[tuple[str, re.Pattern[str]], ...]]:
+        sf = cfg.get("safety_filter") if isinstance(cfg.get("safety_filter"), dict) else {}
+        in_enabled = bool(sf.get("input_filter_enabled", True))
+        out_enabled = bool(sf.get("output_filter_enabled", True))
+        kws: list[str] = []
+        patterns: list[tuple[str, re.Pattern[str]]] = []
+        for raw_kw in sf.get("blocked_keywords") or []:
+            kw = str(raw_kw or "").strip()
+            if kw:
+                kws.append(kw)
+                patterns.append((kw, re.compile(re.escape(kw), flags=re.IGNORECASE)))
+        return in_enabled, out_enabled, tuple(kws), tuple(patterns)
+
+    def _get_cached_config_and_safety(
+        self,
+    ) -> tuple[dict[str, Any], tuple[bool, bool, tuple[str, ...], tuple[tuple[str, re.Pattern[str]], ...]]]:
+        db_key = str(self._db_path())
+        with self._lock:
+            if (
+                self._cached_raw_cfg is not None
+                and self._cached_safety is not None
+                and self._cached_cfg_path == db_key
+            ):
+                return self._cached_raw_cfg, self._cached_safety
+
+            with self._conn() as conn:
+                row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'runtime_config'").fetchone()
+            cfg = json.loads(row["value_json"]) if row else self._default_runtime_config()
+            cfg.setdefault("active_provider", settings.ai_provider)
+            cfg.setdefault("rate_limit_per_minute", {"student": 30, "teacher": 60, "admin": 120})
+            safety_compiled = self._compile_safety_cache(cfg)
+            self._cached_raw_cfg = cfg
+            self._cached_safety = safety_compiled
+            self._cached_cfg_path = db_key
+            return cfg, safety_compiled
 
     def get_runtime_config(self) -> dict[str, Any]:
-        with self._conn() as conn:
-            row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'runtime_config'").fetchone()
-        cfg = json.loads(row["value_json"]) if row else self._default_runtime_config()
-        cfg.setdefault("active_provider", settings.ai_provider)
-        cfg.setdefault("rate_limit_per_minute", {"student": 30, "teacher": 60, "admin": 120})
+        raw_cfg, _ = self._get_cached_config_and_safety()
+        cfg = copy.deepcopy(raw_cfg)
         cfg["model_gateway"] = self._build_masked_model_gateway()
         return cfg
+
+    def get_output_blocked_keywords(self) -> tuple[bool, tuple[str, ...]]:
+        _, (_in_en, out_en, kws, _patterns) = self._get_cached_config_and_safety()
+        return out_en, kws
 
     def patch_runtime_config(self, patch: dict[str, Any]) -> dict[str, Any]:
-        with self._lock, self._conn() as conn:
-            row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'runtime_config'").fetchone()
-            gw_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'provider_gateway_secrets'").fetchone()
-            cfg = json.loads(row["value_json"]) if row else self._default_runtime_config()
-            gw_persisted: dict[str, str] = _decrypt_json(gw_row["value_json"]) if gw_row else {}
+        with self._lock:
+            pending_settings: dict[str, Any] = {}
 
-            if "active_provider" in patch and patch["active_provider"] in ("local", "openai", "gemini"):
-                cfg["active_provider"] = patch["active_provider"]
-                settings.ai_provider = patch["active_provider"]
+            raw_gw = patch.get("model_gateway")
+            if isinstance(raw_gw, dict):
+                for raw_k in raw_gw.keys():
+                    if str(raw_k) in _FORBIDDEN_RUNTIME_FIELDS:
+                        raise AppError(
+                            "FORBIDDEN_CONFIG_FIELD",
+                            f"禁止通过运行时配置修改受保护的系统字段: {raw_k}",
+                            status_code=400,
+                        )
+            for raw_k in patch.keys():
+                if str(raw_k) in _FORBIDDEN_RUNTIME_FIELDS:
+                    raise AppError(
+                        "FORBIDDEN_CONFIG_FIELD",
+                        f"禁止通过运行时配置修改受保护的系统字段: {raw_k}",
+                        status_code=400,
+                    )
 
-            gw_in: dict[str, Any] = {}
-            if isinstance(patch.get("model_gateway"), dict):
-                gw_in.update(patch["model_gateway"])
-            for k in _GATEWAY_FIELDS:
-                if k in patch and patch[k] is not None:
-                    gw_in[k] = patch[k]
-
-            for k, raw_v in gw_in.items():
-                if raw_v is None:
-                    continue
-                v = str(raw_v).strip()
-                if k in ("openai_api_key", "gemini_api_key"):
-                    if v == "CLEAR":
-                        setattr(settings, k, "")
-                        gw_persisted[k] = ""
-                    elif v and "****" not in v:
-                        setattr(settings, k, v)
-                        gw_persisted[k] = v
-                else:
-                    setattr(settings, k, v)
-                    gw_persisted[k] = v
-
-            if gw_in:
-                conn.execute(
-                    "INSERT OR REPLACE INTO runtime_kv (key, value_json) VALUES ('provider_gateway_secrets', ?)",
-                    (_encrypt_json(gw_persisted),),
-                )
-
-            if "confidence_threshold" in patch and patch["confidence_threshold"] is not None:
-                cfg["confidence_threshold"] = float(patch["confidence_threshold"])
-            if "feature_flags" in patch and isinstance(patch["feature_flags"], dict):
-                cfg.setdefault("feature_flags", {}).update(patch["feature_flags"])
-            if "safety_filter" in patch and isinstance(patch["safety_filter"], dict):
-                cfg.setdefault("safety_filter", {}).update(patch["safety_filter"])
+            validated_rates: dict[str, int] | None = None
             if "rate_limit_per_minute" in patch and isinstance(patch["rate_limit_per_minute"], dict):
-                cfg.setdefault("rate_limit_per_minute", {}).update(
-                    {str(k): int(v) for k, v in patch["rate_limit_per_minute"].items()}
+                validated_rates = {}
+                for role_k, quota_v in patch["rate_limit_per_minute"].items():
+                    if isinstance(quota_v, bool):
+                        raise AppError("INVALID_RUNTIME_CONFIG", "rate_limit_per_minute 配额必须为正整数 (>= 1)", status_code=400)
+                    try:
+                        iv = int(quota_v)
+                    except (TypeError, ValueError) as exc:
+                        raise AppError("INVALID_RUNTIME_CONFIG", "rate_limit_per_minute 配额必须为正整数 (>= 1)", status_code=400) from exc
+                    if iv < 1:
+                        raise AppError("INVALID_RUNTIME_CONFIG", "rate_limit_per_minute 配额必须为正整数 (>= 1)", status_code=400)
+                    validated_rates[str(role_k)] = iv
+
+            validated_safety: dict[str, Any] | None = None
+            if "safety_filter" in patch and patch["safety_filter"] is not None:
+                raw_sf = patch["safety_filter"]
+                if not isinstance(raw_sf, dict):
+                    raise AppError("INVALID_RUNTIME_CONFIG", "safety_filter 必须为对象", status_code=400)
+                validated_safety = {}
+                if "enabled" in raw_sf:
+                    validated_safety["enabled"] = bool(raw_sf["enabled"])
+                if "blocked_keywords" in raw_sf:
+                    kws = raw_sf["blocked_keywords"]
+                    if not isinstance(kws, list) or not all(isinstance(item, str) for item in kws):
+                        raise AppError("INVALID_RUNTIME_CONFIG", "safety_filter.blocked_keywords 必须为字符串数组", status_code=400)
+                    validated_safety["blocked_keywords"] = [item.strip() for item in kws if item.strip()]
+
+            with self._conn() as conn:
+                row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'runtime_config'").fetchone()
+                gw_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'provider_gateway_secrets'").fetchone()
+                cfg = json.loads(row["value_json"]) if row else self._default_runtime_config()
+                gw_persisted: dict[str, str] = _decrypt_json(gw_row["value_json"]) if gw_row else {}
+
+                if "active_provider" in patch and patch["active_provider"] in ("local", "openai", "gemini"):
+                    cfg["active_provider"] = patch["active_provider"]
+                    pending_settings["ai_provider"] = patch["active_provider"]
+
+                gw_in: dict[str, Any] = {}
+                if isinstance(raw_gw, dict):
+                    for k, v in raw_gw.items():
+                        if k in _GATEWAY_FIELDS_SET and v is not None:
+                            gw_in[k] = v
+                for k in _GATEWAY_FIELDS:
+                    if k in patch and patch[k] is not None:
+                        gw_in[k] = patch[k]
+
+                for url_field, paired_secret in (
+                    ("openai_base_url", "openai_api_key"),
+                    ("dashscope_api_base", "dashscope_api_key"),
+                ):
+                    if url_field in gw_in and gw_in[url_field] is not None:
+                        new_url = str(gw_in[url_field]).strip()
+                        if new_url:
+                            validate_outbound_url(new_url, allow_trusted_internal=True, skip_dns=True)
+                        old_url = (gw_persisted.get(url_field) or getattr(settings, url_field, "") or "").strip().rstrip("/")
+                        if new_url.rstrip("/") != old_url:
+                            raw_paired = str(gw_in.get(paired_secret) or "").strip()
+                            if not raw_paired or "****" in raw_paired:
+                                pending_settings[paired_secret] = ""
+                                gw_persisted[paired_secret] = ""
+                                gw_modified_force = True
+                            else:
+                                gw_modified_force = False
+                        else:
+                            gw_modified_force = False
+                        if gw_modified_force:
+                            gw_in.setdefault(paired_secret, "CLEAR")
+
+                gw_modified = False
+                for k, raw_v in gw_in.items():
+                    if k not in _GATEWAY_FIELDS_SET or raw_v is None:
+                        continue
+                    v = str(raw_v).strip()
+                    if k in _SECRET_GATEWAY_FIELDS:
+                        if v == "CLEAR":
+                            pending_settings[k] = ""
+                            gw_persisted[k] = ""
+                            gw_modified = True
+                        elif v and "****" not in v:
+                            pending_settings[k] = v
+                            gw_persisted[k] = v
+                            gw_modified = True
+                    else:
+                        if k == "asr_provider" and v.lower() == "gemini":
+                            v = "dashscope"
+                        pending_settings[k] = v
+                        gw_persisted[k] = v
+                        gw_modified = True
+
+                if gw_modified:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO runtime_kv (key, value_json) VALUES ('provider_gateway_secrets', ?)",
+                        (_encrypt_json(gw_persisted),),
+                    )
+
+                if "confidence_threshold" in patch and patch["confidence_threshold"] is not None:
+                    cfg["confidence_threshold"] = float(patch["confidence_threshold"])
+                if "feature_flags" in patch and isinstance(patch["feature_flags"], dict):
+                    cfg.setdefault("feature_flags", {}).update(patch["feature_flags"])
+                if validated_safety is not None:
+                    cfg.setdefault("safety_filter", {}).update(validated_safety)
+                if validated_rates is not None:
+                    cfg.setdefault("rate_limit_per_minute", {}).update(validated_rates)
+                cfg["updated_at"] = utc_now_iso()
+                conn.execute(
+                    "INSERT OR REPLACE INTO runtime_kv (key, value_json) VALUES ('runtime_config', ?)",
+                    (json.dumps(cfg, ensure_ascii=False),),
                 )
-            cfg["updated_at"] = utc_now_iso()
-            conn.execute(
-                "INSERT OR REPLACE INTO runtime_kv (key, value_json) VALUES ('runtime_config', ?)",
-                (json.dumps(cfg, ensure_ascii=False),),
-            )
-        cfg["model_gateway"] = self._build_masked_model_gateway()
-        return cfg
+
+            # 仅在 SQLite 事务成功提交后再应用内存 settings 变更并刷新缓存
+            for attr_name, attr_val in pending_settings.items():
+                setattr(settings, attr_name, attr_val)
+            self._invalidate_config_cache()
+
+            result = copy.deepcopy(cfg)
+            result["model_gateway"] = self._build_masked_model_gateway()
+            return result
 
     def check_safety_violation(self, text: str, *, direction: str = "input") -> str | None:
         if not text:
             return None
-        sf = self.get_runtime_config().get("safety_filter", {})
-        enabled = sf.get("input_filter_enabled", True) if direction == "input" else sf.get("output_filter_enabled", True)
-        if not enabled:
+        _, (in_enabled, out_enabled, kws, _patterns) = self._get_cached_config_and_safety()
+        enabled = in_enabled if direction == "input" else out_enabled
+        if not enabled or not kws:
             return None
         lowered = text.lower()
-        for kw in sf.get("blocked_keywords", []):
-            if kw and str(kw).lower() in lowered:
-                return str(kw)
+        for kw in kws:
+            if kw.lower() in lowered:
+                return kw
         return None
 
     def sanitize_output_text(self, text: str) -> tuple[str, list[str]]:
         if not text:
             return text, []
-        sf = self.get_runtime_config().get("safety_filter", {})
-        if not sf.get("output_filter_enabled", True):
+        _, (_in_enabled, out_enabled, _kws, patterns) = self._get_cached_config_and_safety()
+        if not out_enabled or not patterns:
             return text, []
 
         sanitized = text
         matched: list[str] = []
-        for raw_kw in sf.get("blocked_keywords", []):
-            kw = str(raw_kw or "").strip()
-            if not kw:
-                continue
-            pattern = re.compile(re.escape(kw), flags=re.IGNORECASE)
+        for kw, pattern in patterns:
             if pattern.search(sanitized):
                 matched.append(kw)
                 sanitized = pattern.sub("***", sanitized)
@@ -495,25 +713,46 @@ class TelemetryAndConfigStore:
             return True
 
         role = (caller_role or "student").lower().strip() or "student"
-        limits = self.get_runtime_config().get("rate_limit_per_minute") or {}
+        raw_cfg, _ = self._get_cached_config_and_safety()
+        limits = raw_cfg.get("rate_limit_per_minute") or {}
         quota = int(limits.get(role, limits.get("student", 30)))
 
         db_key = str(self._db_path())
         now_mono = time.monotonic()
+        cutoff = now_mono - 60.0
 
         with self._lock:
             if self._rate_scope_path != db_key:
                 self._rate_windows.clear()
                 self._rate_scope_path = db_key
+                self._last_rate_sweep = now_mono
 
-            win = self._rate_windows.setdefault(f"{role}:{cid}", deque())
-            cutoff = now_mono - 60.0
-            while win and win[0] <= cutoff:
-                win.popleft()
+            if len(self._rate_windows) > 128 or (now_mono - self._last_rate_sweep) >= 60.0:
+                expired_keys: list[str] = []
+                for key, dq in self._rate_windows.items():
+                    while dq and dq[0] <= cutoff:
+                        dq.popleft()
+                    if not dq:
+                        expired_keys.append(key)
+                for key in expired_keys:
+                    self._rate_windows.pop(key, None)
+                self._last_rate_sweep = now_mono
 
-            if quota <= 0 or len(win) >= quota:
+            bucket_key = f"{role}:{cid}"
+            win = self._rate_windows.get(bucket_key)
+            if win is not None:
+                while win and win[0] <= cutoff:
+                    win.popleft()
+                if not win:
+                    self._rate_windows.pop(bucket_key, None)
+                    win = None
+
+            if quota <= 0 or (win is not None and len(win) >= quota):
                 raise AppError("RATE_LIMIT_EXCEEDED", "已超出当前角色每分钟 AI 调用配额", status_code=429)
 
+            if win is None:
+                win = deque()
+                self._rate_windows[bucket_key] = win
             win.append(now_mono)
             return True
 

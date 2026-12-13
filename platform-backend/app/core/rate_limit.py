@@ -17,11 +17,28 @@ class SlidingWindowLimiter:
             "admin": 120,
         }
         self._lock = threading.Lock()
+        self._check_ops: int = 0
+        self._max_window_sec: int = 60
+
+    def _evict_expired_locked(self, now: float) -> None:
+        stale_cutoff = now - max(self._max_window_sec, 60)
+        stale_keys = [
+            k for k, q in self._buckets.items()
+            if not q or q[-1] < stale_cutoff
+        ]
+        for k in stale_keys:
+            self._buckets.pop(k, None)
 
     def check(self, key: str, *, limit: int, window_sec: int = 60, message: str | None = None) -> None:
         now = time.monotonic()
         cutoff = now - window_sec
         with self._lock:
+            if window_sec > self._max_window_sec:
+                self._max_window_sec = window_sec
+            self._check_ops += 1
+            if self._check_ops >= 256 or len(self._buckets) > 1024:
+                self._check_ops = 0
+                self._evict_expired_locked(now)
             q = self._buckets[key]
             while q and q[0] < cutoff:
                 q.popleft()

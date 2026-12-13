@@ -2,15 +2,28 @@
 from collections.abc import AsyncIterator
 import json
 from typing import Any
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import InboxStatus
+from app.core.enums import CourseStatus, InboxStatus, UserRole
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import Course, CourseTutorConfig, QualitySample, TutorMessage, TutorThread, UnansweredQuestion, User
+from app.services.storage_service import refresh_signed_media_url
 from app.services.student.study import touch_user_study_streak
 
 BLOCKED_MESSAGE_PLACEHOLDER = "【系统提示】该条 AI 助教回复因内容质量或合规原因已被管理员屏蔽。"
+
+
+def _refresh_citation_urls(citations: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    refreshed: list[dict[str, Any]] = []
+    for item in citations or []:
+        if not isinstance(item, dict):
+            continue
+        copy_item = dict(item)
+        if isinstance(copy_item.get("file_url"), str) and copy_item["file_url"].startswith("/media/"):
+            copy_item["file_url"] = refresh_signed_media_url(copy_item["file_url"])
+        refreshed.append(copy_item)
+    return refreshed
 
 def list_user_tutor_threads(db: Session, *, user: User, course_id: str) -> list[dict[str, Any]]:
     threads = db.scalars(
@@ -39,7 +52,7 @@ def get_tutor_thread_detail(db: Session, *, user: User, thread_id: str) -> dict[
                 "id": m.id,
                 "role": m.role,
                 "content": BLOCKED_MESSAGE_PLACEHOLDER if m.is_blocked else m.content,
-                "citations": [] if m.is_blocked else m.citations_json,
+                "citations": [] if m.is_blocked else _refresh_citation_urls(m.citations_json),
                 "suggested_followups": [] if m.is_blocked else m.followups_json,
                 "video_context": m.video_context_json,
                 "confidence": m.confidence,
@@ -54,33 +67,57 @@ def get_tutor_thread_detail(db: Session, *, user: User, thread_id: str) -> dict[
     }
 
 
-async def ask_tutor_in_thread(
+def rename_tutor_thread(db: Session, *, user: User, thread_id: str, title: str) -> dict[str, Any]:
+    thread = db.get(TutorThread, thread_id)
+    if not thread or thread.user_id != user.id:
+        raise PlatformError("THREAD_NOT_FOUND", "对话记录不存在", status_code=404)
+    thread.title = title.strip()
+    thread.updated_at = utc_now_iso()
+    db.commit()
+    return {"id": thread.id, "title": thread.title, "updated_at": thread.updated_at}
+
+
+def delete_tutor_thread(db: Session, *, user: User, thread_id: str) -> dict[str, Any]:
+    thread = db.get(TutorThread, thread_id)
+    if not thread or thread.user_id != user.id:
+        raise PlatformError("THREAD_NOT_FOUND", "对话记录不存在", status_code=404)
+    db.execute(delete(TutorMessage).where(TutorMessage.thread_id == thread.id))
+    db.delete(thread)
+    db.commit()
+    return {"deleted": True, "id": thread_id}
+
+
+def _prepare_tutor_context_and_user_msg(
     db: Session,
     *,
     user: User,
     course_id: str | None,
     thread_id: str | None,
     question: str,
-    quick_action: str | None = None,
-    video_context: dict[str, Any] | None = None,
-    request_id: str | None = None,
-) -> dict[str, Any]:
+    video_context: dict[str, Any] | None,
+) -> tuple[TutorThread, str, list[dict[str, str]], dict[str, Any], TutorMessage, bool]:
+    created_new_thread = False
     if thread_id:
         thread = db.get(TutorThread, thread_id)
         if not thread or thread.user_id != user.id:
             raise PlatformError("THREAD_NOT_FOUND", "对话记录不存在", status_code=404)
         resolved_course_id = thread.course_id
-    else:
-        if not course_id or not db.get(Course, course_id):
+        course = db.get(Course, resolved_course_id)
+        if not course:
             raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
-        resolved_course_id = course_id
-        thread = TutorThread(
-            course_id=resolved_course_id,
-            user_id=user.id,
-            title=question.strip()[:40],
-        )
+        if user.role != UserRole.ADMIN and course.teacher_id != user.id and course.status != CourseStatus.PUBLISHED:
+            raise PlatformError("COURSE_NOT_PUBLISHED", "该课程尚未审核上架，暂不可使用 AI 助教", status_code=403)
+    else:
+        course = db.get(Course, course_id) if course_id else None
+        if not course:
+            raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
+        if user.role != UserRole.ADMIN and course.teacher_id != user.id and course.status != CourseStatus.PUBLISHED:
+            raise PlatformError("COURSE_NOT_PUBLISHED", "该课程尚未审核上架，暂不可使用 AI 助教", status_code=403)
+        resolved_course_id = course.id
+        thread = TutorThread(course_id=resolved_course_id, user_id=user.id, title=question.strip()[:40])
         db.add(thread)
         db.flush()
+        created_new_thread = True
 
     history_rows = db.scalars(
         select(TutorMessage)
@@ -107,28 +144,27 @@ async def ask_tutor_in_thread(
     )
     db.add(user_msg)
     db.flush()
+    return thread, resolved_course_id, history_payload, policy, user_msg, created_new_thread
 
-    ai_reply = await ai_client.generate_tutor_reply(
-        {
-            "course_id": resolved_course_id,
-            "question": question.strip(),
-            "quick_action": quick_action,
-            "video_context": video_context,
-            "conversation_history": history_payload,
-            "tutor_policy": policy,
-        },
-        request_id=request_id,
-        caller_role=user.role,
-        caller_id=user.id,
-    )
 
+def _persist_assistant_reply(
+    db: Session,
+    *,
+    thread: TutorThread,
+    resolved_course_id: str,
+    user: User,
+    question: str,
+    video_context: dict[str, Any] | None,
+    ai_reply: dict[str, Any],
+    fallback_answer: str = "",
+) -> tuple[TutorMessage, str | None]:
     assistant_msg = TutorMessage(
         thread_id=thread.id,
         course_id=resolved_course_id,
         user_id=user.id,
         role="assistant",
-        content=ai_reply.get("answer", ""),
-        citations_json=ai_reply.get("citations", []),
+        content=ai_reply.get("answer") or fallback_answer,
+        citations_json=_refresh_citation_urls(ai_reply.get("citations", [])),
         followups_json=ai_reply.get("suggested_followups", []),
         video_context_json=video_context,
         confidence=float(ai_reply.get("confidence", 0.0)),
@@ -154,6 +190,52 @@ async def ask_tutor_in_thread(
         inbox_item_id = inbox.id
 
     db.commit()
+    return assistant_msg, inbox_item_id
+
+
+async def ask_tutor_in_thread(
+    db: Session,
+    *,
+    user: User,
+    course_id: str | None,
+    thread_id: str | None,
+    question: str,
+    quick_action: str | None = None,
+    video_context: dict[str, Any] | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    thread, resolved_course_id, history_payload, policy, user_msg, _ = _prepare_tutor_context_and_user_msg(
+        db,
+        user=user,
+        course_id=course_id,
+        thread_id=thread_id,
+        question=question,
+        video_context=video_context,
+    )
+
+    ai_reply = await ai_client.generate_tutor_reply(
+        {
+            "course_id": resolved_course_id,
+            "question": question.strip(),
+            "quick_action": quick_action,
+            "video_context": video_context,
+            "conversation_history": history_payload,
+            "tutor_policy": policy,
+        },
+        request_id=request_id,
+        caller_role=user.role,
+        caller_id=user.id,
+    )
+
+    assistant_msg, inbox_item_id = _persist_assistant_reply(
+        db,
+        thread=thread,
+        resolved_course_id=resolved_course_id,
+        user=user,
+        question=question,
+        video_context=video_context,
+        ai_reply=ai_reply,
+    )
     return {
         "thread_id": thread.id,
         "thread_title": thread.title,
@@ -172,81 +254,73 @@ async def ask_tutor_in_thread(
     }
 
 
-async def stream_tutor_in_thread(
+def prepare_tutor_stream(
     db: Session,
     *,
     user: User,
     course_id: str | None,
     thread_id: str | None,
     question: str,
+    video_context: dict[str, Any] | None = None,
+) -> tuple[TutorThread, str, list[dict[str, str]], dict[str, Any], TutorMessage, bool]:
+    """在创建 StreamingResponse 前完成权限校验、课程/会话存在性校验并提交用户提问，确保非法请求返回标准 4xx JSON。"""
+    prepared = _prepare_tutor_context_and_user_msg(
+        db,
+        user=user,
+        course_id=course_id,
+        thread_id=thread_id,
+        question=question,
+        video_context=video_context,
+    )
+    db.commit()
+    return prepared
+
+
+async def iterate_tutor_stream(
+    db: Session,
+    *,
+    user: User,
+    prepared: tuple[TutorThread, str, list[dict[str, str]], dict[str, Any], TutorMessage, bool],
+    question: str,
     quick_action: str | None = None,
     video_context: dict[str, Any] | None = None,
     request_id: str | None = None,
 ) -> AsyncIterator[str]:
-    """SSE 流式问答：实时转发 AI 服务 delta 增量，结束后持久化完整回复与引用元数据。"""
-    if thread_id:
-        thread = db.get(TutorThread, thread_id)
-        if not thread or thread.user_id != user.id:
-            raise PlatformError("THREAD_NOT_FOUND", "对话记录不存在", status_code=404)
-        resolved_course_id = thread.course_id
-    else:
-        if not course_id or not db.get(Course, course_id):
-            raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
-        resolved_course_id = course_id
-        thread = TutorThread(course_id=resolved_course_id, user_id=user.id, title=question.strip()[:40])
-        db.add(thread)
-        db.flush()
-
-    history_rows = db.scalars(
-        select(TutorMessage)
-        .where(TutorMessage.thread_id == thread.id, TutorMessage.is_blocked.is_(False))
-        .order_by(TutorMessage.created_at.asc())
-    ).all()
-    history_payload = [{"role": m.role, "content": m.content} for m in history_rows[-6:]]
-
-    cfg = db.get(CourseTutorConfig, resolved_course_id)
-    policy = {
-        "strict_course_only": cfg.strict_course_only if cfg else True,
-        "allow_out_of_syllabus": cfg.allow_out_of_syllabus if cfg else False,
-        "tone": cfg.tone if cfg else "encouraging_academic",
-        "forbidden_topics": cfg.forbidden_topics_json if cfg else [],
-    }
-
-    user_msg = TutorMessage(
-        thread_id=thread.id,
-        course_id=resolved_course_id,
-        user_id=user.id,
-        role="user",
-        content=question.strip(),
-        video_context_json=video_context,
-    )
-    db.add(user_msg)
-    db.commit()
+    """SSE 流式问答生成器：转发 AI 服务 delta 增量，结束后持久化完整回复与引用元数据。"""
+    thread, resolved_course_id, history_payload, policy, user_msg, created_new_thread = prepared
 
     yield f"event: meta\ndata: {json.dumps({'thread_id': thread.id, 'thread_title': thread.title, 'user_message_id': user_msg.id}, ensure_ascii=False)}\n\n"
 
     final_reply: dict[str, Any] | None = None
     acc_text: list[str] = []
-    async for ev in ai_client.stream_tutor_reply(
-        {
-            "course_id": resolved_course_id,
-            "question": question.strip(),
-            "quick_action": quick_action,
-            "video_context": video_context,
-            "conversation_history": history_payload,
-            "tutor_policy": policy,
-        },
-        request_id=request_id,
-        caller_role=user.role,
-        caller_id=user.id,
-    ):
-        if ev.get("event") == "delta":
-            delta = str(ev.get("delta") or "")
-            if delta:
-                acc_text.append(delta)
-                yield f"event: delta\ndata: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
-        elif ev.get("event") == "done":
-            final_reply = ev.get("data") or {}
+    try:
+        async for ev in ai_client.stream_tutor_reply(
+            {
+                "course_id": resolved_course_id,
+                "question": question.strip(),
+                "quick_action": quick_action,
+                "video_context": video_context,
+                "conversation_history": history_payload,
+                "tutor_policy": policy,
+            },
+            request_id=request_id,
+            caller_role=user.role,
+            caller_id=user.id,
+        ):
+            if ev.get("event") == "delta":
+                delta = str(ev.get("delta") or "")
+                if delta:
+                    acc_text.append(delta)
+                    yield f"event: delta\ndata: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
+            elif ev.get("event") == "done":
+                final_reply = ev.get("data") or {}
+    except PlatformError as exc:
+        db.delete(user_msg)
+        if created_new_thread:
+            db.delete(thread)
+        db.commit()
+        yield f"event: error\ndata: {json.dumps({'code': exc.code, 'message': exc.message}, ensure_ascii=False)}\n\n"
+        return
 
     ai_reply = final_reply or {
         "answer": "".join(acc_text),
@@ -256,39 +330,16 @@ async def stream_tutor_in_thread(
         "suggested_followups": [],
         "degraded": True,
     }
-
-    assistant_msg = TutorMessage(
-        thread_id=thread.id,
-        course_id=resolved_course_id,
-        user_id=user.id,
-        role="assistant",
-        content=ai_reply.get("answer") or "".join(acc_text),
-        citations_json=ai_reply.get("citations", []),
-        followups_json=ai_reply.get("suggested_followups", []),
-        video_context_json=video_context,
-        confidence=float(ai_reply.get("confidence", 0.0)),
-        needs_teacher_review=bool(ai_reply.get("needs_teacher_review", False)),
+    assistant_msg, inbox_item_id = _persist_assistant_reply(
+        db,
+        thread=thread,
+        resolved_course_id=resolved_course_id,
+        user=user,
+        question=question,
+        video_context=video_context,
+        ai_reply=ai_reply,
+        fallback_answer="".join(acc_text),
     )
-    db.add(assistant_msg)
-    thread.updated_at = utc_now_iso()
-    touch_user_study_streak(db, user)
-    db.flush()
-
-    inbox_item_id = None
-    if assistant_msg.needs_teacher_review:
-        inbox = UnansweredQuestion(
-            course_id=resolved_course_id,
-            student_id=user.id,
-            message_id=assistant_msg.id,
-            question=question.strip(),
-            video_context_json=video_context,
-            status=InboxStatus.PENDING,
-        )
-        db.add(inbox)
-        db.flush()
-        inbox_item_id = inbox.id
-
-    db.commit()
     done_payload = {
         "thread_id": thread.id,
         "thread_title": thread.title,
@@ -310,6 +361,37 @@ async def stream_tutor_in_thread(
         },
     }
     yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
+
+
+async def stream_tutor_in_thread(
+    db: Session,
+    *,
+    user: User,
+    course_id: str | None,
+    thread_id: str | None,
+    question: str,
+    quick_action: str | None = None,
+    video_context: dict[str, Any] | None = None,
+    request_id: str | None = None,
+) -> AsyncIterator[str]:
+    prepared = prepare_tutor_stream(
+        db,
+        user=user,
+        course_id=course_id,
+        thread_id=thread_id,
+        question=question,
+        video_context=video_context,
+    )
+    async for chunk in iterate_tutor_stream(
+        db,
+        user=user,
+        prepared=prepared,
+        question=question,
+        quick_action=quick_action,
+        video_context=video_context,
+        request_id=request_id,
+    ):
+        yield chunk
 
 
 async def record_message_feedback(
@@ -353,7 +435,7 @@ async def record_message_feedback(
             )
             db.add(sample)
             db.flush()
-            sync_res = await ai_client.ops_submit_feedback_sample(
+            await ai_client.ops_submit_feedback_sample(
                 {
                     "sample_id": sample.id,
                     "course_id": msg.course_id,
@@ -361,11 +443,11 @@ async def record_message_feedback(
                     "source_reason": sample.source_reason,
                     "input_text": q_text,
                     "model_output": msg.content,
+                    "status": "pending",
                     "tags": [reason] if reason else [],
                 },
                 request_id=request_id,
             )
-            sample.synced_to_ai_eval = not sync_res.get("degraded", False)
 
     db.commit()
     return {

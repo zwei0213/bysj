@@ -9,6 +9,7 @@ $FrontendDir = Join-Path $Root "platform-frontend"
 
 Write-Host "[0/3] 校验并初始化商业生产级安全配置 (.env) ..." -ForegroundColor Yellow
 & $PythonExe $InitScript --local
+if ($LASTEXITCODE -ne 0) { throw "商业生产级安全配置 (.env) 初始化失败 (exit code: $LASTEXITCODE)" }
 
 Write-Host "[1/3] 启动 AI 助教与推理服务 (ai-tutor-service -> http://127.0.0.1:8001) ..." -ForegroundColor Cyan
 Start-Process powershell -WorkingDirectory $AiDir -ArgumentList "-NoExit", "-Command", "..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001"

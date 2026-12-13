@@ -1,9 +1,12 @@
 from collections import Counter
 from contextlib import asynccontextmanager
+import logging
+import secrets
 import threading
 import time
+from typing import Any
 import uuid
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from sqlalchemy import func, select, text
@@ -17,19 +20,27 @@ from app.api.v1.teacher import router as teacher_router
 from app.clients.ai_service_client import ai_client
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine, get_db
+from app.core.enums import UserRole
 from app.core.errors import PlatformError, ok_response, register_platform_exception_handlers
 from app.core.migrations import run_incremental_migrations
+from app.core.rate_limit import update_role_ai_rate_limits
+from app.core.security import decode_jwt_token
 from app.models.entities import Course, QuizSession, TutorMessage, User
 from app.services.bootstrap_service import ensure_production_bootstrap
-from app.services.storage_service import ensure_storage_dirs
+from app.services.storage_service import cleanup_stale_chunk_dirs, ensure_storage_dirs
 
+logger = logging.getLogger(__name__)
 _METRICS_LOCK = threading.Lock()
 _HTTP_REQUEST_TOTAL: Counter[tuple[str, str]] = Counter()
 _HTTP_DURATION_SECONDS_SUM: float = 0.0
+_METRICS_DB_CACHE_TTL_SEC = 5.0
+_METRICS_DB_CACHE_TS: float = 0.0
+_METRICS_DB_CACHE_COUNTS: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
 def init_database() -> None:
     ensure_storage_dirs()
+    cleanup_stale_chunk_dirs()
     Base.metadata.create_all(bind=engine)
     run_incremental_migrations(engine)
 
@@ -46,6 +57,9 @@ async def sync_backend_ai_model_config() -> None:
         "openai_model",
         "openai_embedding_model",
         "openai_asr_model",
+        "openai_ocr_model",
+        "dashscope_api_base",
+        "dashscope_api_key",
         "gemini_api_key",
         "gemini_model",
         "gemini_embedding_model",
@@ -63,8 +77,15 @@ async def sync_backend_ai_model_config() -> None:
     if gw_patch:
         patch_payload["model_gateway"] = gw_patch
 
-    if patch_payload:
-        await ai_client.ops_patch_runtime_config(patch_payload, request_id="bootstrap_ai_cfg_sync")
+    try:
+        if patch_payload:
+            synced = await ai_client.ops_patch_runtime_config(patch_payload, request_id="bootstrap_ai_cfg_sync")
+        else:
+            synced = await ai_client.ops_get_runtime_config(request_id="bootstrap_ai_cfg_pull")
+        if isinstance(synced, dict) and isinstance(synced.get("rate_limit_per_minute"), dict):
+            update_role_ai_rate_limits(synced["rate_limit_per_minute"])
+    except Exception as exc:
+        logger.warning("Initial AI runtime config sync skipped/degraded during startup: %s", exc)
 
 
 @asynccontextmanager
@@ -72,7 +93,10 @@ async def lifespan(_: FastAPI):
     settings.validate_production_security()
     init_database()
     await sync_backend_ai_model_config()
-    yield
+    try:
+        yield
+    finally:
+        await ai_client.aclose()
 
 
 def create_app() -> FastAPI:
@@ -83,14 +107,16 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.parsed_cors_origins(),
-        allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["*"],
-        expose_headers=["X-Request-ID", "Content-Range", "Accept-Ranges", "Location"],
-    )
+    cors_kwargs: dict[str, Any] = {
+        "allow_origins": settings.parsed_cors_origins(),
+        "allow_credentials": True,
+        "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        "allow_headers": ["*"],
+        "expose_headers": ["X-Request-ID", "Content-Range", "Accept-Ranges", "Location"],
+    }
+    if settings.app_env != "production":
+        cors_kwargs["allow_origin_regex"] = r"^https://[a-z0-9-]+\.trycloudflare\.com$"
+    app.add_middleware(CORSMiddleware, **cors_kwargs)
 
     @app.middleware("http")
     async def attach_request_id(request: Request, call_next):
@@ -131,11 +157,37 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/metrics", tags=["Probe"])
-    async def prometheus_metrics(db: Session = Depends(get_db)):
-        user_total = int(db.scalar(select(func.count()).select_from(User)) or 0)
-        course_total = int(db.scalar(select(func.count()).select_from(Course)) or 0)
-        quiz_total = int(db.scalar(select(func.count()).select_from(QuizSession)) or 0)
-        qa_total = int(db.scalar(select(func.count()).select_from(TutorMessage).where(TutorMessage.role == "user")) or 0)
+    async def prometheus_metrics(
+        db: Session = Depends(get_db),
+        ops_key: str | None = Header(default=None, alias="X-Ops-Key"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ):
+        global _METRICS_DB_CACHE_TS, _METRICS_DB_CACHE_COUNTS
+        if settings.metrics_require_auth:
+            authed = bool(ops_key and secrets.compare_digest(ops_key, settings.ai_ops_key))
+            if not authed and authorization and authorization.lower().startswith("bearer "):
+                claims = decode_jwt_token(authorization.split(" ", 1)[1].strip(), expected_use="access")
+                u = db.get(User, claims["sub"])
+                if u and u.is_active and u.role == UserRole.ADMIN:
+                    authed = True
+            if not authed:
+                raise PlatformError("UNAUTHORIZED_METRICS", "访问监控指标需要 X-Ops-Key 或管理员令牌", status_code=401)
+
+        now_mono = time.monotonic()
+        with _METRICS_LOCK:
+            cache_valid = (now_mono - _METRICS_DB_CACHE_TS) < _METRICS_DB_CACHE_TTL_SEC and _METRICS_DB_CACHE_TS > 0.0
+            cached_counts = _METRICS_DB_CACHE_COUNTS
+
+        if cache_valid:
+            user_total, course_total, quiz_total, qa_total = cached_counts
+        else:
+            user_total = int(db.scalar(select(func.count()).select_from(User)) or 0)
+            course_total = int(db.scalar(select(func.count()).select_from(Course)) or 0)
+            quiz_total = int(db.scalar(select(func.count()).select_from(QuizSession)) or 0)
+            qa_total = int(db.scalar(select(func.count()).select_from(TutorMessage).where(TutorMessage.role == "user")) or 0)
+            with _METRICS_LOCK:
+                _METRICS_DB_CACHE_COUNTS = (user_total, course_total, quiz_total, qa_total)
+                _METRICS_DB_CACHE_TS = now_mono
 
         lines = [
             "# HELP slp_http_requests_total Total HTTP requests handled by platform-backend.",

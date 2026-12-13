@@ -27,6 +27,8 @@ tags:
     description: 基于课程知识点与学习行为的无状态轻量推荐 (/v1/recommendations)
   - name: Analytics
     description: 学生提问热点聚类与教学盲区发现 (/v1/analytics)
+  - name: OCR
+    description: PDF 扫描页云端视觉 OCR 文字与公式抽取 (/v1/ocr)
   - name: Operations
     description: 独立鉴权的 AI 生产监控、索引健康、用量统计与质量治理接口 (/v1/ops)
 
@@ -294,6 +296,11 @@ components:
         scope:
           type: object
           properties:
+            video_id: { type: [string, "null"] }
+            video_ids: { type: array, items: { type: string } }
+            video_title: { type: [string, "null"] }
+            reference_context: { type: [string, "null"] }
+            chapters: { type: array, items: { type: object } }
             chapter_ids: { type: array, items: { type: string } }
             knowledge_points: { type: array, items: { type: string } }
             question_types:
@@ -345,6 +352,7 @@ components:
           type: string
           enum: [easy, medium, hard]
         knowledge_point: { type: string }
+        video_id: { type: [string, "null"] }
         chapter_id: { type: [string, "null"] }
     AssessmentGenerationResponse:
       type: object
@@ -447,6 +455,33 @@ components:
         clusters:
           type: array
           items: { $ref: "#/components/schemas/QuestionClusterItem" }
+    OcrExtractionRequest:
+      type: object
+      required: [images]
+      properties:
+        course_id: { type: string, minLength: 1, default: global }
+        images:
+          type: array
+          minItems: 1
+          maxItems: 30
+          description: 待识别页面图片列表（仅允许 data:image/<fmt>;base64,... 数据 URI 或受校验公网 HTTP(S) 图片地址）
+          items: { type: string }
+    OcrPageResult:
+      type: object
+      required: [index, text, ok]
+      properties:
+        index: { type: integer, minimum: 0 }
+        text: { type: string }
+        ok: { type: boolean }
+    OcrExtractionResponse:
+      type: object
+      required: [pages, model, degraded]
+      properties:
+        pages:
+          type: array
+          items: { $ref: "#/components/schemas/OcrPageResult" }
+        model: { type: string }
+        degraded: { type: boolean }
     KnowledgeBaseStatus:
       type: object
       required: [course_id, status, document_count, chunk_count, updated_at]
@@ -470,9 +505,11 @@ components:
         estimated_cost_usd: { type: number }
     UsageMetricsResponse:
       type: object
-      required: [total_calls, total_tokens, estimated_total_cost_usd, avg_latency_ms, degraded_calls, by_capability]
+      required: [total_calls, prompt_tokens, completion_tokens, total_tokens, estimated_total_cost_usd, avg_latency_ms, degraded_calls, by_capability]
       properties:
         total_calls: { type: integer }
+        prompt_tokens: { type: integer }
+        completion_tokens: { type: integer }
         total_tokens: { type: integer }
         estimated_total_cost_usd: { type: number }
         avg_latency_ms: { type: number }
@@ -491,6 +528,7 @@ components:
         input_text: { type: string, minLength: 1 }
         model_output: { type: string, default: "" }
         expected_correction: { type: [string, "null"] }
+        status: { type: string, default: queued_for_harness_eval }
         tags:
           type: array
           items: { type: string }
@@ -532,6 +570,9 @@ components:
         rate_limit_per_minute:
           type: object
           additionalProperties: { type: integer }
+        model_gateway:
+          type: object
+          additionalProperties: true
         updated_at: { type: string, format: date-time }
     RuntimeConfigPatchRequest:
       type: object
@@ -550,7 +591,23 @@ components:
           type: [object, "null"]
         rate_limit_per_minute:
           type: [object, "null"]
-          additionalProperties: { type: integer }
+          additionalProperties: { type: integer, minimum: 1 }
+        model_gateway:
+          type: [object, "null"]
+          additionalProperties: true
+        openai_base_url: { type: [string, "null"] }
+        openai_api_key: { type: [string, "null"] }
+        openai_model: { type: [string, "null"] }
+        openai_embedding_model: { type: [string, "null"] }
+        openai_asr_model: { type: [string, "null"] }
+        openai_ocr_model: { type: [string, "null"] }
+        dashscope_api_base: { type: [string, "null"] }
+        dashscope_api_key: { type: [string, "null"] }
+        gemini_api_key: { type: [string, "null"] }
+        gemini_model: { type: [string, "null"] }
+        gemini_embedding_model: { type: [string, "null"] }
+        asr_provider: { type: [string, "null"] }
+        whisper_model_size: { type: [string, "null"] }
 
 paths:
   /healthz:
@@ -752,6 +809,31 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  /v1/tutor/replies/stream:
+    post:
+      tags: [Tutor]
+      summary: 流式生成课程 RAG 助教回答（text/event-stream SSE 逐词推送 delta 与结构化 done 事件）
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
+        - $ref: "#/components/parameters/CallerRoleHeader"
+        - $ref: "#/components/parameters/CallerIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TutorReplyRequest"
+      responses:
+        "200":
+          description: SSE 事件流（delta 文本分片 + done 结构化结果或 error 事件）
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "429":
+          description: 超出当前角色每分钟 AI 调用配额
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   /v1/assessments/generations:
     post:
       tags: [Assessments]
@@ -825,6 +907,40 @@ paths:
                 properties:
                   data: { $ref: "#/components/schemas/QuestionClusterResponse" }
                   meta: { $ref: "#/components/schemas/ResponseMeta" }
+  /v1/ocr/extractions:
+    post:
+      tags: [OCR]
+      summary: 调用云端视觉 OCR 模型抽取扫描版 PDF/图片中的 Markdown 文本与数学公式
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
+        - $ref: "#/components/parameters/CallerRoleHeader"
+        - $ref: "#/components/parameters/CallerIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OcrExtractionRequest"
+      responses:
+        "200":
+          description: 返回逐页 OCR 抽取结果、使用模型及降级标记
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/OcrExtractionResponse" }
+                  meta: { $ref: "#/components/schemas/ResponseMeta" }
+        "400":
+          description: 图片 URI 非法、超过大小上限或违反出站安全校验
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "429":
+          description: 超出当前角色每分钟 AI 调用配额
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   /v1/ops/health:
     get:
       tags: [Operations]
@@ -1083,6 +1199,30 @@ paths:
                 type: object
                 properties:
                   data: { $ref: "#/components/schemas/FeedbackSampleResource" }
+                  meta: { $ref: "#/components/schemas/ResponseMeta" }
+  /v1/ops/feedback-samples/{sample_id}:
+    delete:
+      tags: [Operations]
+      security: [{ OpsKeyAuth: [] }]
+      summary: 从评测候选样本池删除指定样本
+      parameters:
+        - name: sample_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 样本删除结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      deleted: { type: boolean }
+                      sample_id: { type: string }
                   meta: { $ref: "#/components/schemas/ResponseMeta" }
   /v1/ops/runtime-config:
     get:

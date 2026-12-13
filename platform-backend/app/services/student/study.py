@@ -3,10 +3,12 @@
 from datetime import date, datetime, timezone
 from typing import Any
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from app.core.enums import OutlineStatus, UserRole
+from app.core.enums import CourseStatus, OutlineStatus, UserRole
 from app.core.errors import PlatformError
-from app.models.entities import Enrollment, LearningEvent, OutlineVersion, TutorMessage, User, VideoNote, VideoResource
+from app.models.entities import Course, Enrollment, LearningEvent, OutlineVersion, TutorMessage, TutorThread, User, VideoNote, VideoResource
+from app.services.storage_service import refresh_signed_media_url
 
 def parse_flexible_datetime(raw: str | None) -> datetime | None:
     if not raw or not str(raw).strip():
@@ -57,23 +59,30 @@ def get_student_video_playback(db: Session, *, video_id: str, user: User) -> dic
     video = db.get(VideoResource, video_id)
     if not video:
         raise PlatformError("VIDEO_NOT_FOUND", "视频不存在", status_code=404)
-    if video.is_hidden and user.role == UserRole.STUDENT:
-        raise PlatformError("VIDEO_TAKEN_DOWN", "该视频资源已下架，暂不可观看", status_code=403)
+    course = db.get(Course, video.course_id)
+    if not course:
+        raise PlatformError("COURSE_NOT_FOUND", "视频所属课程不存在", status_code=404)
 
-    # 核心设计原则：AI 生成内容未经教师审核发布，对学生不可见
-    if user.role == UserRole.STUDENT and video.outline_status != OutlineStatus.PUBLISHED:
-        raise PlatformError(
-            "OUTLINE_NOT_PUBLISHED",
-            "该视频章节提纲尚在教师校准审核中，发布后即可观看章节导航",
-            status_code=403,
-        )
+    is_owner_or_admin = user.role == UserRole.ADMIN or course.teacher_id == user.id
+    if not is_owner_or_admin:
+        if course.status != CourseStatus.PUBLISHED:
+            raise PlatformError("COURSE_NOT_PUBLISHED", "该课程尚未审核上架，暂不可观看", status_code=403)
+        if video.is_hidden:
+            raise PlatformError("VIDEO_TAKEN_DOWN", "该视频资源已下架，暂不可观看", status_code=403)
+        # 核心设计原则：AI 生成内容未经教师审核发布，对非课程负责人/管理员不可见
+        if video.outline_status != OutlineStatus.PUBLISHED:
+            raise PlatformError(
+                "OUTLINE_NOT_PUBLISHED",
+                "该视频章节提纲尚在教师校准审核中，发布后即可观看章节导航",
+                status_code=403,
+            )
 
     chapters: list[dict[str, Any]] = []
     if video.published_version_id:
         pub_ver = db.get(OutlineVersion, video.published_version_id)
         if pub_ver:
             chapters = pub_ver.chapters_json
-    elif user.role in (UserRole.TEACHER, UserRole.ADMIN):
+    elif is_owner_or_admin:
         latest = db.scalars(
             select(OutlineVersion)
             .where(OutlineVersion.video_id == video.id)
@@ -86,7 +95,7 @@ def get_student_video_playback(db: Session, *, video_id: str, user: User) -> dic
         "video_id": video.id,
         "course_id": video.course_id,
         "title": video.title,
-        "media_url": video.media_url,
+        "media_url": refresh_signed_media_url(video.media_url),
         "duration_sec": video.duration_sec,
         "outline_status": video.outline_status,
         "chapters": chapters,
@@ -105,6 +114,11 @@ def record_watch_event(
     watched_seconds: int,
     completed: bool,
 ) -> str:
+    if not db.get(Course, course_id):
+        raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
+    if video_id and not db.get(VideoResource, video_id):
+        raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在", status_code=404)
+
     ev = LearningEvent(
         user_id=user.id,
         course_id=course_id,
@@ -114,14 +128,18 @@ def record_watch_event(
         watched_seconds=watched_seconds,
         completed=completed,
     )
-    db.add(ev)
-    enr = db.scalar(
-        select(Enrollment).where(Enrollment.course_id == course_id, Enrollment.student_id == user.id)
-    )
-    if enr and event_type != "skip_segment":
-        enr.progress_pct = min(100.0, round(enr.progress_pct + (12.0 if completed else 2.5), 1))
-    touch_user_study_streak(db, user)
-    db.commit()
+    try:
+        db.add(ev)
+        enr = db.scalar(
+            select(Enrollment).where(Enrollment.course_id == course_id, Enrollment.student_id == user.id)
+        )
+        if enr and event_type != "skip_segment":
+            enr.progress_pct = min(100.0, round(enr.progress_pct + (12.0 if completed else 2.5), 1))
+        touch_user_study_streak(db, user)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("INVALID_REFERENCE", "学习记录关联的课程或视频无效", status_code=400) from exc
     return ev.id
 
 
@@ -165,6 +183,12 @@ def create_user_note(
     content: str,
     is_bookmark: bool,
 ) -> dict[str, Any]:
+    if not db.get(Course, course_id):
+        raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
+    vid = db.get(VideoResource, video_id)
+    if not vid or vid.course_id != course_id:
+        raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在或不属于该课程", status_code=404)
+
     note = VideoNote(
         user_id=user.id,
         course_id=course_id,
@@ -173,8 +197,12 @@ def create_user_note(
         content=content,
         is_bookmark=is_bookmark,
     )
-    db.add(note)
-    db.commit()
+    try:
+        db.add(note)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("INVALID_REFERENCE", "笔记关联的课程或视频无效", status_code=400) from exc
     return {
         "id": note.id,
         "course_id": note.course_id,
@@ -237,16 +265,42 @@ def query_bookmarked_messages(
     )
     if course_id:
         stmt = stmt.where(TutorMessage.course_id == course_id)
-    rows = db.scalars(stmt.order_by(TutorMessage.created_at.desc())).all()
-    return [
-        {
-            "id": m.id,
-            "message_id": m.id,
-            "course_id": m.course_id,
-            "thread_id": m.thread_id,
-            "content": m.content,
-            "citations": m.citations_json,
-            "created_at": m.created_at,
-        }
-        for m in rows
-    ]
+    rows = list(db.scalars(stmt.order_by(TutorMessage.created_at.desc())).all())
+    if not rows:
+        return []
+
+    thread_ids = list({m.thread_id for m in rows})
+    thread_map = (
+        {t.id: t.title for t in db.scalars(select(TutorThread).where(TutorThread.id.in_(thread_ids))).all()}
+        if thread_ids
+        else {}
+    )
+    user_msgs_by_thread: dict[str, list[TutorMessage]] = {}
+    for um in db.scalars(
+        select(TutorMessage)
+        .where(TutorMessage.thread_id.in_(thread_ids), TutorMessage.role == "user")
+        .order_by(TutorMessage.created_at.asc())
+    ).all():
+        user_msgs_by_thread.setdefault(um.thread_id, []).append(um)
+
+    results: list[dict[str, Any]] = []
+    for m in rows:
+        question_text = ""
+        for um in reversed(user_msgs_by_thread.get(m.thread_id, [])):
+            if um.created_at <= m.created_at:
+                question_text = um.content
+                break
+        results.append(
+            {
+                "id": m.id,
+                "message_id": m.id,
+                "course_id": m.course_id,
+                "thread_id": m.thread_id,
+                "thread_title": thread_map.get(m.thread_id, ""),
+                "question": question_text,
+                "content": m.content,
+                "citations": m.citations_json,
+                "created_at": m.created_at,
+            }
+        )
+    return results

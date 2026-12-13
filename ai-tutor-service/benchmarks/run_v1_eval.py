@@ -103,6 +103,7 @@ def run_evaluation(dataset_path: Path) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="slp_v1_eval_", ignore_cleanup_errors=True) as tmp_dir:
         settings.app_env = "development"
         settings.ai_provider = "local"
+        settings.allow_local_fallback = True
         settings.data_dir = tmp_dir
         telemetry_store.patch_runtime_config({"active_provider": "local", "confidence_threshold": 0.28})
 

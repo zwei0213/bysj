@@ -12,7 +12,7 @@ const routes = [
     redirect: () => {
       const auth = useAuthStore()
       if (!auth.isAuthenticated) return '/login'
-      if (auth.role === 'teacher') return '/teacher'
+      if (auth.role === 'teacher' && auth.isTeacherApproved) return '/teacher'
       if (auth.role === 'admin') return '/admin'
       return '/student'
     },
@@ -21,6 +21,12 @@ const routes = [
     path: '/student',
     name: 'student-hub',
     component: () => import('../views/student/StudentHubView.vue'),
+    meta: { requiresAuth: true },
+  },
+  {
+    path: '/student/catalog',
+    name: 'student-catalog',
+    component: () => import('../views/student/StudentCatalogView.vue'),
     meta: { requiresAuth: true },
   },
   {
@@ -47,6 +53,10 @@ const routes = [
     component: () => import('../views/admin/AdminConsoleView.vue'),
     meta: { requiresAuth: true, roles: ['admin'] },
   },
+  {
+    path: '/:pathMatch(.*)*',
+    redirect: '/',
+  },
 ]
 
 const router = createRouter({
@@ -61,6 +71,9 @@ router.beforeEach((to) => {
   }
   if (to.meta.roles && !to.meta.roles.includes(auth.role)) {
     return '/'
+  }
+  if (to.path === '/teacher' && auth.role === 'teacher' && !auth.isTeacherApproved) {
+    return '/student'
   }
   return true
 })

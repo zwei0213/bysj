@@ -5,15 +5,17 @@ import re
 import time
 from typing import Any
 from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import CourseStatus, DocumentIndexStatus
+from app.core.enums import CourseStatus, DocumentIndexStatus, zh_course_status
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import Course, CourseCategory, CourseDocument, OutlineVersion, User, VideoResource
 from app.services.audit_helper import record_audit
 from app.services.catalog_service import create_user_notification
-from app.services.storage_service import unlink_media_rel_url
+from app.services.storage_service import refresh_signed_media_url, safe_unlink_media_if_unreferenced
 from app.services.student_service import parse_flexible_datetime
+from app.services.teacher.media_and_outlines import cleanup_video_transcript_vectors
 
 def query_all_courses_for_governance(db: Session) -> list[dict[str, Any]]:
     courses = list(db.scalars(select(Course).order_by(Course.created_at.desc())).all())
@@ -78,11 +80,12 @@ def apply_course_governance(
 
     if status is not None and status != prev_status:
         reason_tail = f"（说明：{course.reject_reason}）" if course.reject_reason else ""
+        status_zh = zh_course_status(course.status)
         create_user_notification(
             db,
             user_id=course.teacher_id,
             title=f"课程审核与状态变更：《{course.title}》",
-            content=f"您的课程《{course.title}》状态已更新为：{course.status}{reason_tail}",
+            content=f"您的课程《{course.title}》状态已更新为：{status_zh}{reason_tail}",
             notif_type="course_governance",
         )
 
@@ -92,7 +95,7 @@ def apply_course_governance(
         action="GOVERN_COURSE",
         target_type="course",
         target_id=course.id,
-        detail=f"课程《{course.title}》状态={course.status}, 精品={course.is_featured}, 配额={course.storage_quota_mb}MB",
+        detail=f"课程《{course.title}》状态={zh_course_status(course.status)}, 精品={'是' if course.is_featured else '否'}",
     )
     db.commit()
     return {
@@ -141,10 +144,14 @@ def create_category(
     if db.scalar(select(CourseCategory).where(or_(CourseCategory.name == clean_name, CourseCategory.slug == clean_slug))):
         raise PlatformError("CATEGORY_CONFLICT", "分类名称或标识 slug 已存在", status_code=409)
     cat = CourseCategory(name=clean_name, slug=clean_slug, sort_order=sort_order, is_visible=is_visible)
-    db.add(cat)
-    db.flush()
-    record_audit(db, actor=admin, action="CREATE_CATEGORY", target_type="course_category", target_id=cat.id, detail=cat.name)
-    db.commit()
+    try:
+        db.add(cat)
+        db.flush()
+        record_audit(db, actor=admin, action="CREATE_CATEGORY", target_type="course_category", target_id=cat.id, detail=cat.name)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("CATEGORY_CONFLICT", "分类名称或标识 slug 已存在", status_code=409) from exc
     return {
         "id": cat.id,
         "name": cat.name,
@@ -167,16 +174,28 @@ def update_category(
     cat = db.get(CourseCategory, cat_id)
     if not cat:
         raise PlatformError("CATEGORY_NOT_FOUND", "课程分类不存在", status_code=404)
-    if name is not None and name.strip():
-        cat.name = name.strip()
-    if slug is not None and slug.strip():
-        cat.slug = _slugify(slug)
+    new_name = name.strip() if (name is not None and name.strip()) else cat.name
+    new_slug = _slugify(slug) if (slug is not None and slug.strip()) else cat.slug
+    conflict = db.scalar(
+        select(CourseCategory).where(
+            CourseCategory.id != cat.id,
+            or_(CourseCategory.name == new_name, CourseCategory.slug == new_slug),
+        )
+    )
+    if conflict:
+        raise PlatformError("CATEGORY_CONFLICT", "分类名称或标识 slug 已被其他分类占用", status_code=409)
+    cat.name = new_name
+    cat.slug = new_slug
     if sort_order is not None:
         cat.sort_order = sort_order
     if is_visible is not None:
         cat.is_visible = is_visible
-    record_audit(db, actor=admin, action="UPDATE_CATEGORY", target_type="course_category", target_id=cat.id, detail=cat.name)
-    db.commit()
+    try:
+        record_audit(db, actor=admin, action="UPDATE_CATEGORY", target_type="course_category", target_id=cat.id, detail=cat.name)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("CATEGORY_CONFLICT", "分类名称或标识 slug 已存在", status_code=409) from exc
     return {
         "id": cat.id,
         "name": cat.name,
@@ -197,6 +216,10 @@ def delete_category(db: Session, *, admin: User, cat_id: str) -> dict[str, Any]:
     return {"deleted": True, "id": cat_id}
 
 
+def _fresh_media_url(raw_url: str | None) -> str:
+    return refresh_signed_media_url(raw_url, scope="priv")
+
+
 def query_course_resources_for_admin(db: Session, *, course_id: str) -> dict[str, Any]:
     course = db.get(Course, course_id)
     if not course:
@@ -207,6 +230,29 @@ def query_course_resources_for_admin(db: Session, *, course_id: str) -> dict[str
     docs = db.scalars(
         select(CourseDocument).where(CourseDocument.course_id == course_id).order_by(CourseDocument.created_at.desc())
     ).all()
+
+    video_ids = [v.id for v in videos]
+    chapters_by_video: dict[str, list[dict[str, Any]]] = {vid: [] for vid in video_ids}
+    if video_ids:
+        versions = list(
+            db.scalars(
+                select(OutlineVersion)
+                .where(OutlineVersion.video_id.in_(video_ids))
+                .order_by(OutlineVersion.version_no.desc())
+            ).all()
+        )
+        ver_by_id = {ver.id: ver for ver in versions}
+        latest_by_vid: dict[str, OutlineVersion] = {}
+        for ver in versions:
+            if ver.video_id not in latest_by_vid:
+                latest_by_vid[ver.video_id] = ver
+        for v in videos:
+            chosen = ver_by_id.get(v.published_version_id) if v.published_version_id else None
+            if not chosen:
+                chosen = latest_by_vid.get(v.id)
+            if chosen:
+                chapters_by_video[v.id] = chosen.chapters_json or []
+
     return {
         "course_id": course.id,
         "title": course.title,
@@ -214,11 +260,12 @@ def query_course_resources_for_admin(db: Session, *, course_id: str) -> dict[str
             {
                 "id": v.id,
                 "title": v.title,
-                "media_url": v.media_url,
+                "media_url": _fresh_media_url(v.media_url),
                 "duration_sec": v.duration_sec,
                 "file_size_mb": v.file_size_mb,
                 "outline_status": v.outline_status,
                 "is_hidden": bool(v.is_hidden),
+                "chapters": chapters_by_video.get(v.id, []),
                 "created_at": v.created_at,
             }
             for v in videos
@@ -228,7 +275,8 @@ def query_course_resources_for_admin(db: Session, *, course_id: str) -> dict[str
                 "id": d.id,
                 "title": d.title,
                 "file_format": d.file_format,
-                "file_url": d.file_url,
+                "file_url": _fresh_media_url(d.file_url),
+                "content_text": d.content_text or "",
                 "index_status": d.index_status,
                 "file_size_mb": d.file_size_mb,
                 "created_at": d.created_at,
@@ -253,9 +301,11 @@ async def takedown_course_document(
     if course and doc.index_status != DocumentIndexStatus.REMOVED:
         course.storage_used_mb = round(max(0.0, (course.storage_used_mb or 0.0) - (doc.file_size_mb or 0.0)), 2)
 
+    file_url_bak = doc.file_url
+    doc_course_id = doc.course_id
+    doc_id_bak = doc.id
     doc.index_status = DocumentIndexStatus.REMOVED
-    unlink_media_rel_url(doc.file_url)
-    await ai_client.delete_document(course_id=doc.course_id, document_id=doc.id, request_id=request_id)
+    doc.file_url = ""
 
     if course:
         create_user_notification(
@@ -266,15 +316,20 @@ async def takedown_course_document(
             notif_type="compliance_takedown",
         )
 
+    del_res = await ai_client.delete_document(course_id=doc_course_id, document_id=doc_id_bak, request_id=request_id)
+    vec_degraded = bool(isinstance(del_res, dict) and del_res.get("degraded"))
+    doc._ai_vector_cleanup_degraded = vec_degraded  # type: ignore[attr-defined]
+    vec_note = "（警告：AI 向量清理降级，请稍后重建课程索引）" if vec_degraded else "并同步移除向量切片"
     record_audit(
         db,
         actor=admin,
         action="TAKEDOWN_DOCUMENT",
         target_type="course_document",
         target_id=doc.id,
-        detail=f"敏感/合规处置下架资料《{doc.title}》并同步移除向量切片：{reason}",
+        detail=f"敏感/合规处置下架资料《{doc.title}》{vec_note}：{reason}",
     )
     db.commit()
+    safe_unlink_media_if_unreferenced(db, file_url_bak)
     return doc
 
 
@@ -295,21 +350,7 @@ async def takedown_course_video(
 
     video.is_hidden = True
 
-    # 收集该视频在所有提纲版本中可能同步进 AI 向量库的 transcript_{video_id}_{order_index} 文档 ID
-    chapter_indices: set[int] = set()
-    versions = db.scalars(select(OutlineVersion).where(OutlineVersion.video_id == video.id)).all()
-    for ver in versions:
-        for idx, ch in enumerate(ver.chapters_json or [], start=1):
-            chapter_indices.add(int(ch.get("order_index") or idx))
-    if not chapter_indices:
-        chapter_indices = set(range(1, 9))
-
-    for ch_idx in sorted(chapter_indices):
-        await ai_client.delete_document(
-            course_id=video.course_id,
-            document_id=f"transcript_{video.id}_{ch_idx}",
-            request_id=request_id,
-        )
+    vec_degraded = await cleanup_video_transcript_vectors(db, video=video, request_id=request_id)
 
     if course:
         create_user_notification(
@@ -320,16 +361,22 @@ async def takedown_course_video(
             notif_type="compliance_takedown",
         )
 
+    vec_note = "（警告：AI 向量清理降级，请稍后重建课程索引）" if vec_degraded else "并清理 AI 转写稿索引"
     record_audit(
         db,
         actor=admin,
         action="TAKEDOWN_VIDEO",
         target_type="video_resource",
         target_id=video.id,
-        detail=f"单视频合规下架《{video.title}》并清理 AI 转写稿索引：{reason}",
+        detail=f"单视频合规下架《{video.title}》{vec_note}：{reason}",
     )
     db.commit()
-    return {"id": video.id, "course_id": video.course_id, "is_hidden": True}
+    return {
+        "id": video.id,
+        "course_id": video.course_id,
+        "is_hidden": True,
+        "ai_vector_cleanup_degraded": vec_degraded,
+    }
 
 
 def cleanup_expired_courses(db: Session, *, admin: User) -> dict[str, Any]:

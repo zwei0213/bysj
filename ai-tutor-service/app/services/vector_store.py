@@ -6,10 +6,11 @@
 3. 支持带滑动重叠 (`overlap`) 的段落感知分块，避免跨句语义截断；
 4. SQLite 仅保存课程索引状态机与原始文档备份（用于全量重建），全部通过 `closing()` 安全释放连接，杜绝 FD 泄漏。
 """
+import asyncio
 import atexit
 from collections import Counter
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import logging
@@ -23,12 +24,22 @@ from typing import Any
 import uuid
 from qdrant_client import QdrantClient, models
 from app.core.config import settings
+from app.core.enums import IndexStatus
 from app.core.schemas import utc_now_iso
-from app.providers.embedding_provider import embedding_client
+from app.core.text_utils import tokenize_mixed
+from app.providers.embedding_provider import LOCAL_EMBEDDING_DIM, embedding_client
 
 logger = logging.getLogger(__name__)
 
-_CJK_STOP_CHARS = set("的了在是我有和就不人都一上也很到说要去你会着没看好这那吗呢吧啊请问么什如何怎样为能可中与及或把被让给对从向")
+
+async def _run_in_thread(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """在存在运行中事件循环时使用 asyncio.to_thread 卸载阻塞 IO，离线同步协程驱动器中直接执行。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fn(*args, **kwargs)
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
 _SPARSE_VOCAB_MOD = 2_000_003
 
 # 进程级 QdrantClient 复用池（避免同一本地存储目录被重复加文件锁冲突）
@@ -49,18 +60,9 @@ def _close_all_qdrant_clients() -> None:
 atexit.register(_close_all_qdrant_clients)
 
 
-def _tokenize_mixed(text: str) -> list[str]:
-    lowered = text.lower()
-    ascii_words = re.findall(r"[a-z0-9_+#.-]{2,}", lowered)
-    cjk_chars = re.findall(r"[\u4e00-\u9fff]", lowered)
-    cjk_bigrams = [cjk_chars[i] + cjk_chars[i + 1] for i in range(len(cjk_chars) - 1)]
-    meaningful_unigrams = [ch for ch in cjk_chars if ch not in _CJK_STOP_CHARS]
-    return ascii_words + cjk_bigrams + meaningful_unigrams
-
-
 def _build_sparse_vector(text: str) -> models.SparseVector:
     """将中英文混合词元转换为 L2 归一化 Qdrant SparseVector（点积即词法余弦相似度 ∈ [0, 1]）。"""
-    counts = Counter(_tokenize_mixed(text))
+    counts = Counter(tokenize_mixed(text))
     if not counts:
         return models.SparseVector(indices=[], values=[])
 
@@ -149,12 +151,17 @@ class CourseKnowledgeStore:
     def _collection_name(self, dim: int) -> str:
         return f"{settings.qdrant_collection_prefix}_{dim}d"
 
+    def _qdrant_op_lock(self, cache_key: str):
+        return _QDRANT_LOCK if cache_key.startswith("local:") else nullcontext()
+
     def _ensure_collection(self, client: QdrantClient, cache_key: str, dim: int) -> str:
         name = self._collection_name(dim)
         col_key = (cache_key, name)
         if col_key in self._ensured_collections:
             return name
         with _QDRANT_LOCK:
+            if col_key in self._ensured_collections:
+                return name
             if not client.collection_exists(name):
                 client.create_collection(
                     collection_name=name,
@@ -176,33 +183,42 @@ class CourseKnowledgeStore:
         with closing(conn):
             if self._initialized_db_path != str(db_file):
                 with self._lock:
-                    conn.execute("PRAGMA journal_mode=WAL;")
-                    conn.execute("PRAGMA synchronous=NORMAL;")
-                    conn.executescript(
-                        """
-                        CREATE TABLE IF NOT EXISTS kb_courses (
-                            course_id TEXT PRIMARY KEY,
-                            status TEXT NOT NULL DEFAULT 'unindexed',
-                            active_dim INTEGER NOT NULL DEFAULT 64,
-                            chunk_count INTEGER NOT NULL DEFAULT 0,
-                            last_built_at TEXT,
-                            updated_at TEXT NOT NULL
-                        );
-                        CREATE TABLE IF NOT EXISTS kb_documents (
-                            course_id TEXT NOT NULL,
-                            document_id TEXT NOT NULL,
-                            title TEXT NOT NULL,
-                            source_type TEXT NOT NULL,
-                            content TEXT NOT NULL,
-                            metadata_json TEXT NOT NULL,
-                            chunk_count INTEGER NOT NULL DEFAULT 0,
-                            updated_at TEXT NOT NULL,
-                            PRIMARY KEY (course_id, document_id)
-                        );
-                        """
-                    )
-                    conn.commit()
-                    self._initialized_db_path = str(db_file)
+                    if self._initialized_db_path != str(db_file):
+                        conn.execute("PRAGMA journal_mode=WAL;")
+                        conn.execute("PRAGMA synchronous=NORMAL;")
+                        conn.executescript(
+                            """
+                            CREATE TABLE IF NOT EXISTS kb_courses (
+                                course_id TEXT PRIMARY KEY,
+                                status TEXT NOT NULL DEFAULT 'unindexed',
+                                active_dim INTEGER NOT NULL DEFAULT 64,
+                                chunk_count INTEGER NOT NULL DEFAULT 0,
+                                last_built_at TEXT,
+                                updated_at TEXT NOT NULL
+                            );
+                            CREATE TABLE IF NOT EXISTS kb_documents (
+                                course_id TEXT NOT NULL,
+                                document_id TEXT NOT NULL,
+                                title TEXT NOT NULL,
+                                source_type TEXT NOT NULL,
+                                content TEXT NOT NULL,
+                                metadata_json TEXT NOT NULL,
+                                chunk_count INTEGER NOT NULL DEFAULT 0,
+                                updated_at TEXT NOT NULL,
+                                PRIMARY KEY (course_id, document_id)
+                            );
+                            """
+                        )
+                        course_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kb_courses)")}
+                        if "active_dim" not in course_cols:
+                            conn.execute("ALTER TABLE kb_courses ADD COLUMN active_dim INTEGER NOT NULL DEFAULT 64")
+                        if "chunk_count" not in course_cols:
+                            conn.execute("ALTER TABLE kb_courses ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0")
+                        doc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kb_documents)")}
+                        if "chunk_count" not in doc_cols:
+                            conn.execute("ALTER TABLE kb_documents ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0")
+                        conn.commit()
+                        self._initialized_db_path = str(db_file)
             try:
                 yield conn
                 conn.commit()
@@ -211,13 +227,14 @@ class CourseKnowledgeStore:
                 raise
 
     def _delete_qdrant_points(self, *, course_id: str, document_id: str | None = None) -> None:
-        client, _ = self._get_qdrant()
+        client, cache_key = self._get_qdrant()
         must_conds = [models.FieldCondition(key="course_id", match=models.MatchValue(value=course_id))]
         if document_id is not None:
             must_conds.append(models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id)))
         flt = models.Filter(must=must_conds)
-        for col in self._list_existing_collections(client):
-            client.delete(collection_name=col, points_selector=models.FilterSelector(filter=flt), wait=True)
+        with self._qdrant_op_lock(cache_key):
+            for col in self._list_existing_collections(client):
+                client.delete(collection_name=col, points_selector=models.FilterSelector(filter=flt), wait=True)
 
     def _upsert_qdrant_chunks(
         self,
@@ -229,11 +246,18 @@ class CourseKnowledgeStore:
         content: str,
         metadata: dict[str, Any],
         prebuilt_vectors: list[list[float]] | None = None,
-    ) -> tuple[int, int]:
-        self._delete_qdrant_points(course_id=course_id, document_id=document_id)
+        skip_delete: bool = False,
+        embedding_degraded: bool = False,
+    ) -> tuple[int, int, bool]:
+        if not skip_delete:
+            self._delete_qdrant_points(course_id=course_id, document_id=document_id)
         raw_chunks = _split_chunks(content)
-        dense_vectors = prebuilt_vectors or embedding_client.embed_texts_sync([f"{title}\n{p}" for p in raw_chunks])
-        dim = len(dense_vectors[0]) if dense_vectors and dense_vectors[0] else 64
+        if prebuilt_vectors is not None:
+            dense_vectors = prebuilt_vectors
+            degraded = embedding_degraded
+        else:
+            dense_vectors, degraded = embedding_client.embed_texts_with_status_sync([f"{title}\n{p}" for p in raw_chunks])
+        dim = len(dense_vectors[0]) if dense_vectors and dense_vectors[0] else LOCAL_EMBEDDING_DIM
 
         client, cache_key = self._get_qdrant()
         collection = self._ensure_collection(client, cache_key, dim)
@@ -259,8 +283,9 @@ class CourseKnowledgeStore:
                 )
             )
         if points:
-            client.upsert(collection_name=collection, points=points, wait=True)
-        return len(points), dim
+            with self._qdrant_op_lock(cache_key):
+                client.upsert(collection_name=collection, points=points, wait=True)
+        return len(points), dim, degraded
 
     def _set_course_status(
         self,
@@ -306,11 +331,12 @@ class CourseKnowledgeStore:
         content: str,
         metadata: dict[str, Any] | None = None,
         prebuilt_vectors: list[list[float]] | None = None,
+        embedding_degraded: bool = False,
     ) -> dict[str, Any]:
         meta = metadata or {}
         now = utc_now_iso()
         with self._lock:
-            doc_chunk_count, dim = self._upsert_qdrant_chunks(
+            doc_chunk_count, dim, degraded = self._upsert_qdrant_chunks(
                 course_id=course_id,
                 document_id=document_id,
                 title=title,
@@ -318,8 +344,17 @@ class CourseKnowledgeStore:
                 content=content,
                 metadata=meta,
                 prebuilt_vectors=prebuilt_vectors,
+                embedding_degraded=embedding_degraded,
             )
             with self._conn() as conn:
+                existing_row = conn.execute(
+                    "SELECT active_dim FROM kb_courses WHERE course_id = ?",
+                    (course_id,),
+                ).fetchone()
+                existing_dim = int(existing_row["active_dim"]) if existing_row and existing_row["active_dim"] else 0
+                # 若单次入库因远端嵌入失败降级为 64d，且课程已有更高维稠密索引，保留原 active_dim（该文档仍通过稀疏词法检索命中）
+                effective_dim: int | None = existing_dim if (degraded and existing_dim > LOCAL_EMBEDDING_DIM) else dim
+
                 conn.execute(
                     """
                     INSERT INTO kb_documents (course_id, document_id, title, source_type, content, metadata_json, chunk_count, updated_at)
@@ -334,7 +369,7 @@ class CourseKnowledgeStore:
                     """,
                     (course_id, document_id, title, source_type, content, json.dumps(meta, ensure_ascii=False), doc_chunk_count, now),
                 )
-                status, total_chunks, last_built_at = self._refresh_course_meta(conn, course_id, active_dim=dim)
+                status, total_chunks, last_built_at = self._refresh_course_meta(conn, course_id, active_dim=effective_dim)
 
         return {
             "course_id": course_id,
@@ -356,8 +391,9 @@ class CourseKnowledgeStore:
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         raw_chunks = _split_chunks(content)
-        vectors = await embedding_client.embed_texts_async([f"{title}\n{p}" for p in raw_chunks])
-        return self.upsert_document(
+        vectors, degraded = await embedding_client.embed_texts_with_status_async([f"{title}\n{p}" for p in raw_chunks])
+        return await _run_in_thread(
+            self.upsert_document,
             course_id,
             document_id,
             title=title,
@@ -365,6 +401,7 @@ class CourseKnowledgeStore:
             content=content,
             metadata=metadata,
             prebuilt_vectors=vectors,
+            embedding_degraded=degraded,
         )
 
     def delete_document(self, course_id: str, document_id: str) -> dict[str, Any]:
@@ -384,31 +421,43 @@ class CourseKnowledgeStore:
             "total_chunk_count": total_chunks,
         }
 
+    async def delete_document_async(self, course_id: str, document_id: str) -> dict[str, Any]:
+        return await _run_in_thread(self.delete_document, course_id, document_id)
+
     def _apply_rebuild(
         self,
         course_id: str,
         docs: list[dict[str, Any]],
-        doc_vectors: dict[str, list[list[float]]] | None = None,
+        doc_vectors: dict[str, tuple[list[list[float]], bool]] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self._delete_qdrant_points(course_id=course_id)
-            active_dim = 64
+            best_non_degraded_dim = 0
+            fallback_dim = LOCAL_EMBEDDING_DIM
             with self._conn() as conn:
                 for doc in docs:
-                    cnt, dim = self._upsert_qdrant_chunks(
+                    vec_entry = (doc_vectors or {}).get(doc["document_id"])
+                    prebuilt = vec_entry[0] if vec_entry is not None else None
+                    is_deg = vec_entry[1] if vec_entry is not None else False
+                    cnt, dim, degraded = self._upsert_qdrant_chunks(
                         course_id=course_id,
                         document_id=doc["document_id"],
                         title=doc["title"],
                         source_type=doc["source_type"],
                         content=doc["content"],
                         metadata=json.loads(doc["metadata_json"] or "{}"),
-                        prebuilt_vectors=(doc_vectors or {}).get(doc["document_id"]),
+                        prebuilt_vectors=prebuilt,
+                        skip_delete=True,
+                        embedding_degraded=is_deg,
                     )
-                    active_dim = dim
+                    if not degraded and dim > best_non_degraded_dim:
+                        best_non_degraded_dim = dim
+                    fallback_dim = dim
                     conn.execute(
                         "UPDATE kb_documents SET chunk_count = ? WHERE course_id = ? AND document_id = ?",
                         (cnt, course_id, doc["document_id"]),
                     )
+                active_dim = best_non_degraded_dim or fallback_dim
                 self._refresh_course_meta(conn, course_id, active_dim=active_dim)
                 if not docs:
                     self._set_course_status(conn, course_id, "ready", active_dim=active_dim, chunk_count=0, last_built_at=utc_now_iso())
@@ -425,29 +474,21 @@ class CourseKnowledgeStore:
                 ).fetchall()
             ]
 
-    def rebuild_course_index(self, course_id: str) -> dict[str, Any]:
-        """全量重建指定课程索引，严格维护 `indexing -> ready / failed` 状态流转。"""
-        docs = self._begin_rebuild(course_id)
-        try:
-            return self._apply_rebuild(course_id, docs)
-        except Exception:
-            with self._lock, self._conn() as conn:
-                self._set_course_status(conn, course_id, "failed")
-            raise
+    def _mark_rebuild_failed(self, course_id: str) -> None:
+        with self._lock, self._conn() as conn:
+            self._set_course_status(conn, course_id, IndexStatus.FAILED)
 
     async def rebuild_course_index_async(self, course_id: str) -> dict[str, Any]:
-        docs = self._begin_rebuild(course_id)
+        docs = await _run_in_thread(self._begin_rebuild, course_id)
         try:
-            doc_vectors = {
-                doc["document_id"]: await embedding_client.embed_texts_async(
+            doc_vectors: dict[str, tuple[list[list[float]], bool]] = {}
+            for doc in docs:
+                doc_vectors[doc["document_id"]] = await embedding_client.embed_texts_with_status_async(
                     [f"{doc['title']}\n{p}" for p in _split_chunks(doc["content"])]
                 )
-                for doc in docs
-            }
-            return self._apply_rebuild(course_id, docs, doc_vectors=doc_vectors)
+            return await _run_in_thread(self._apply_rebuild, course_id, docs, doc_vectors=doc_vectors)
         except Exception:
-            with self._lock, self._conn() as conn:
-                self._set_course_status(conn, course_id, "failed")
+            await _run_in_thread(self._mark_rebuild_failed, course_id)
             raise
 
     def search(
@@ -470,10 +511,8 @@ class CourseKnowledgeStore:
             return []
 
         active_dim = int(c_row["active_dim"] or 64)
-        client, _ = self._get_qdrant()
-        collection = self._collection_name(active_dim)
-        if not client.collection_exists(collection):
-            return []
+        client, cache_key = self._get_qdrant()
+        active_collection = self._collection_name(active_dim)
 
         query_dense = query_dense_override
         if query_dense is None:
@@ -487,35 +526,46 @@ class CourseKnowledgeStore:
         )
         recall_limit = max(12, top_k * 4)
 
-        # 原生 Qdrant 双路召回（Dense 语义 + Sparse 词法），彻底避免全表拉取进 Python 内存
+        # 原生 Qdrant 双路召回（Dense 语义 + Sparse 词法），兼顾跨维度历史切片稀疏兜底召回
         candidates: dict[str, dict[str, Any]] = {}
-        sparse_hits = client.query_points(
-            collection_name=collection,
-            query=sparse_q,
-            using="sparse",
-            query_filter=course_filter,
-            limit=recall_limit,
-            with_payload=True,
-        ).points
-        for pt in sparse_hits:
-            pl = pt.payload or {}
-            cid = str(pl.get("chunk_id") or pt.id)
-            candidates[cid] = {"payload": pl, "lexical": max(0.0, float(pt.score)), "dense": 0.0}
+        with self._lock, self._qdrant_op_lock(cache_key):
+            existing_cols = self._list_existing_collections(client)
+            search_collections = (
+                [active_collection] + [c for c in existing_cols if c != active_collection]
+                if active_collection in existing_cols
+                else existing_cols
+            )
+            if not search_collections:
+                return []
 
-        if query_dense:
-            dense_hits = client.query_points(
-                collection_name=collection,
-                query=query_dense,
-                using="dense",
-                query_filter=course_filter,
-                limit=recall_limit,
-                with_payload=True,
-            ).points
-            for pt in dense_hits:
-                pl = pt.payload or {}
-                cid = str(pl.get("chunk_id") or pt.id)
-                entry = candidates.setdefault(cid, {"payload": pl, "lexical": 0.0, "dense": 0.0})
-                entry["dense"] = max(0.0, float(pt.score))
+            for col_name in search_collections:
+                sparse_hits = client.query_points(
+                    collection_name=col_name,
+                    query=sparse_q,
+                    using="sparse",
+                    query_filter=course_filter,
+                    limit=recall_limit,
+                    with_payload=True,
+                ).points
+                for pt in sparse_hits:
+                    pl = pt.payload or {}
+                    cid = str(pl.get("chunk_id") or pt.id)
+                    candidates[cid] = {"payload": pl, "lexical": max(0.0, float(pt.score)), "dense": 0.0}
+
+                if col_name == active_collection and query_dense:
+                    dense_hits = client.query_points(
+                        collection_name=col_name,
+                        query=query_dense,
+                        using="dense",
+                        query_filter=course_filter,
+                        limit=recall_limit,
+                        with_payload=True,
+                    ).points
+                    for pt in dense_hits:
+                        pl = pt.payload or {}
+                        cid = str(pl.get("chunk_id") or pt.id)
+                        entry = candidates.setdefault(cid, {"payload": pl, "lexical": 0.0, "dense": 0.0})
+                        entry["dense"] = max(0.0, float(pt.score))
 
         scored: list[tuple[float, dict[str, Any]]] = []
         for entry in candidates.values():
@@ -571,7 +621,8 @@ class CourseKnowledgeStore:
     ) -> list[dict[str, Any]]:
         embs = await embedding_client.embed_texts_async([query])
         q_vec = embs[0] if embs else None
-        return self.search(
+        return await _run_in_thread(
+            self.search,
             course_id,
             query,
             top_k=top_k,
@@ -581,33 +632,42 @@ class CourseKnowledgeStore:
         )
 
     def list_course_chunks(self, course_id: str) -> list[dict[str, Any]]:
-        client, _ = self._get_qdrant()
+        client, cache_key = self._get_qdrant()
         course_filter = models.Filter(
             must=[models.FieldCondition(key="course_id", match=models.MatchValue(value=course_id))]
         )
         chunks: list[dict[str, Any]] = []
-        for col in self._list_existing_collections(client):
-            points, _ = client.scroll(
-                collection_name=col,
-                scroll_filter=course_filter,
-                limit=500,
-                with_payload=True,
-                with_vectors=False,
-            )
-            for pt in points:
-                pl = pt.payload or {}
-                chunks.append(
-                    {
-                        "chunk_id": pl.get("chunk_id", ""),
-                        "document_id": pl.get("document_id", ""),
-                        "source_id": pl.get("document_id", ""),
-                        "title": pl.get("title", ""),
-                        "source_type": pl.get("source_type", ""),
-                        "snippet": pl.get("snippet", ""),
-                        "metadata": pl.get("metadata") or {},
-                    }
-                )
+        with self._lock, self._qdrant_op_lock(cache_key):
+            for col in self._list_existing_collections(client):
+                next_offset = None
+                while True:
+                    points, next_offset = client.scroll(
+                        collection_name=col,
+                        scroll_filter=course_filter,
+                        limit=500,
+                        offset=next_offset,
+                        with_payload=True,
+                        with_vectors=False,
+                    )
+                    for pt in points:
+                        pl = pt.payload or {}
+                        chunks.append(
+                            {
+                                "chunk_id": pl.get("chunk_id", ""),
+                                "document_id": pl.get("document_id", ""),
+                                "source_id": pl.get("document_id", ""),
+                                "title": pl.get("title", ""),
+                                "source_type": pl.get("source_type", ""),
+                                "snippet": pl.get("snippet", ""),
+                                "metadata": pl.get("metadata") or {},
+                            }
+                        )
+                    if next_offset is None:
+                        break
         return chunks
+
+    async def list_course_chunks_async(self, course_id: str) -> list[dict[str, Any]]:
+        return await _run_in_thread(self.list_course_chunks, course_id)
 
     def get_course_status(self, course_id: str) -> dict[str, Any]:
         with self._conn() as conn:
@@ -630,8 +690,32 @@ class CourseKnowledgeStore:
 
     def list_all_statuses(self) -> list[dict[str, Any]]:
         with self._conn() as conn:
-            cids = [r[0] for r in conn.execute("SELECT course_id FROM kb_courses ORDER BY course_id").fetchall()]
-        return [self.get_course_status(cid) for cid in cids]
+            rows = conn.execute(
+                """
+                SELECT
+                    c.course_id,
+                    c.status,
+                    c.chunk_count,
+                    c.last_built_at,
+                    c.updated_at,
+                    COUNT(d.document_id) AS document_count
+                FROM kb_courses c
+                LEFT JOIN kb_documents d ON d.course_id = c.course_id
+                GROUP BY c.course_id
+                ORDER BY c.course_id
+                """
+            ).fetchall()
+        return [
+            {
+                "course_id": r["course_id"],
+                "status": r["status"] or ("ready" if int(r["chunk_count"] or 0) > 0 else "unindexed"),
+                "document_count": int(r["document_count"] or 0),
+                "chunk_count": int(r["chunk_count"] or 0),
+                "last_built_at": r["last_built_at"],
+                "updated_at": r["updated_at"] or utc_now_iso(),
+            }
+            for r in rows
+        ]
 
 
 knowledge_store = CourseKnowledgeStore()

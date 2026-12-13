@@ -9,7 +9,7 @@ import hmac
 import secrets
 import time
 from typing import Any, Callable
-from fastapi import Depends, Header
+from fastapi import Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from pwdlib import PasswordHash
@@ -23,8 +23,8 @@ _password_hasher = PasswordHash.recommended()
 
 
 def validate_password_strength(password: str) -> None:
-    if len(password) < 8:
-        raise PlatformError("WEAK_PASSWORD", "密码长度不能少于 8 位", status_code=400)
+    if not password or password.strip() != password or len(password) < 8:
+        raise PlatformError("WEAK_PASSWORD", "密码长度不能少于 8 位，且首尾不能包含空白字符", status_code=400)
 
 
 def hash_password(password: str) -> str:
@@ -92,24 +92,52 @@ def decode_jwt_token(token: str, *, expected_use: str = "access") -> dict[str, A
         raise PlatformError("UNAUTHORIZED", f"无效或已过期的认证令牌: {exc}", status_code=401) from exc
 
 
-def sign_media_path(category: str, filename: str) -> str:
-    """为受保护媒体路径生成防遍历枚举的 HMAC-SHA256 能力签名。"""
-    msg = f"media:{category}/{filename}".encode("utf-8")
+def sign_media_path(category: str, filename: str, *, exp: int | None = None, scope: str = "") -> str:
+    """为受保护媒体路径生成防遍历枚举的 HMAC-SHA256 能力签名（支持可选过期时间戳 exp 与作用域 scope）。"""
+    parts = [f"media:{category}/{filename}"]
+    if exp is not None:
+        parts.append(str(int(exp)))
+    if scope:
+        parts.append(str(scope))
+    msg = ":".join(parts).encode("utf-8")
     return hmac.new(settings.jwt_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
 
 
-def verify_media_signature(category: str, filename: str, signature: str | None) -> bool:
+def verify_media_signature(
+    category: str,
+    filename: str,
+    signature: str | None,
+    *,
+    exp: int | None = None,
+    scope: str = "",
+) -> bool:
     if not signature:
         return False
-    expected = sign_media_path(category, filename)
+    if scope and scope != "priv":
+        return False
+    if exp is not None:
+        try:
+            exp_int = int(exp)
+        except (TypeError, ValueError):
+            return False
+        if exp_int < int(time.time()):
+            return False
+        expected = sign_media_path(category, filename, exp=exp_int, scope=scope)
+        return secrets.compare_digest(signature, expected)
+    expected = sign_media_path(category, filename, scope=scope)
     return secrets.compare_digest(signature, expected)
 
 
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ):
     from app.models.entities import User
+
+    cached = getattr(request.state, "current_user", None)
+    if cached is not None:
+        return cached
 
     if not credentials or credentials.scheme.lower() != "bearer":
         raise PlatformError("UNAUTHORIZED", "请先登录并携带 Bearer 访问令牌", status_code=401)
@@ -117,6 +145,7 @@ def get_current_user(
     user = db.get(User, claims["sub"])
     if not user or not user.is_active:
         raise PlatformError("ACCOUNT_DISABLED", "账号不存在或已被管理员停用", status_code=403)
+    request.state.current_user = user
     return user
 
 
@@ -136,6 +165,24 @@ def require_roles(*allowed_roles: str) -> Callable:
                 else "您的教师资格正在等待平台管理员审核开通"
             )
             raise PlatformError("TEACHER_PENDING_APPROVAL", msg, status_code=403)
+        return user
+
+    return dependency
+
+
+def require_permission(perm_key: str) -> Callable:
+    """结合管理端可配置的角色权限矩阵 (`role_permissions`) 校验细粒度功能权限。"""
+    def dependency(user=Depends(get_current_user), db: Session = Depends(get_db)):
+        from app.models.entities import RolePermissionConfig
+
+        cfg = db.get(RolePermissionConfig, str(user.role))
+        if cfg and isinstance(cfg.permissions_json, dict) and perm_key in cfg.permissions_json:
+            if not bool(cfg.permissions_json.get(perm_key)):
+                raise PlatformError(
+                    "FORBIDDEN_PERMISSION",
+                    f"管理员已在权限矩阵中禁用当前角色 ({user.role}) 的权限: {perm_key}",
+                    status_code=403,
+                )
         return user
 
     return dependency

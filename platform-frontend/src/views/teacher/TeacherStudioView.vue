@@ -1,5 +1,6 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { teacherApi } from '../../api/modules/teacher'
 import { formatStatus } from '../../utils/labels'
 import OutlineCalibrationPanel from './panels/OutlineCalibrationPanel.vue'
@@ -7,18 +8,50 @@ import CourseResourcesPanel from './panels/CourseResourcesPanel.vue'
 import QuestionBankPanel from './panels/QuestionBankPanel.vue'
 import TeacherOpsAnalyticsPanel from './panels/TeacherOpsAnalyticsPanel.vue'
 
-const activeTab = ref('outline') // outline | resources | questions | operations
+const route = useRoute()
+const router = useRouter()
+const VALID_TABS = new Set(['outline', 'resources', 'questions', 'operations'])
+const activeTab = ref(VALID_TABS.has(String(route.query.tab || '')) ? String(route.query.tab) : 'outline')
 const courses = ref([])
 const loading = ref(true)
 const selectedCourseId = ref('')
 const statusMsg = ref('')
 
+const TAB_TITLES = {
+  outline: '提纲校准与版本',
+  resources: '课程与资料管理',
+  questions: '题库审阅与组卷',
+  operations: '答疑与学情分析',
+}
+
 const currentCourse = computed(() => courses.value.find((c) => c.id === selectedCourseId.value) || null)
+
+function switchTab(tab) {
+  if (!VALID_TABS.has(tab)) return
+  activeTab.value = tab
+  if (route.query.tab !== tab) {
+    router.replace({ path: '/teacher', query: { ...route.query, tab } })
+  }
+}
+
+watch(
+  () => route.query.tab,
+  (val) => {
+    const next = String(val || 'outline')
+    if (VALID_TABS.has(next) && activeTab.value !== next) {
+      activeTab.value = next
+    }
+  }
+)
+
+let toastTimer = null
 
 function toast(msg) {
   statusMsg.value = msg
-  setTimeout(() => {
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
     if (statusMsg.value === msg) statusMsg.value = ''
+    toastTimer = null
   }, 3400)
 }
 
@@ -33,35 +66,41 @@ async function loadCourses() {
       selectedCourseId.value = courses.value[0].id
     }
     if (!courses.value.length) {
-      activeTab.value = 'resources'
+      switchTab('resources')
     }
+  } catch (err) {
+    toast(`加载授课课程列表失败：${err.message || '请稍后重试'}`)
   } finally {
     loading.value = false
   }
 }
 
 onMounted(loadCourses)
+onUnmounted(() => {
+  if (toastTimer) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+})
 </script>
 
 <template>
   <article class="doc-page">
     <header class="doc-header">
-      <div class="section-label">教师智能教学工作台</div>
-      <h1 class="doc-display" style="margin-top: 6px;">教师教学工作台</h1>
-      <p class="doc-subtitle">
-        智能引擎负责视频语音转写、章节草稿与候选题目生成；授课教师在工作台中完成校准、审题与版本发布。
-      </p>
+      <div class="studio-header-row">
+        <div>
+          <div class="label-text">教师教学工作台</div>
+          <h1 class="doc-display" style="margin-top: 4px;">{{ TAB_TITLES[activeTab] || '教师教学工作台' }}</h1>
+        </div>
 
-      <div class="course-picker-bar" v-if="courses.length">
-        <label class="label-text" for="studio-course-select">当前工作课程</label>
-        <select id="studio-course-select" v-model="selectedCourseId" class="select course-select">
-          <option v-for="c in courses" :key="c.id" :value="c.id">
-            {{ c.title }}（{{ formatStatus(c.status) }}）
-          </option>
-        </select>
-        <span v-if="currentCourse" class="label-text">
-          存储空间：{{ currentCourse.storage_used_mb || 0 }} / {{ currentCourse.storage_quota_mb || 2048 }} 兆
-        </span>
+        <div class="course-picker-bar" v-if="courses.length">
+          <label class="label-text" for="studio-course-select">当前课程</label>
+          <select id="studio-course-select" v-model="selectedCourseId" class="select course-select">
+            <option v-for="c in courses" :key="c.id" :value="c.id">
+              {{ c.title }}（{{ formatStatus(c.status) }}）
+            </option>
+          </select>
+        </div>
       </div>
     </header>
 
@@ -71,17 +110,17 @@ onMounted(loadCourses)
     </div>
 
     <div class="tabs-bar">
-      <button type="button" class="tab-pill" :class="{ active: activeTab === 'outline' }" @click="activeTab = 'outline'">
-        提纲校准与版本
+      <button type="button" class="tab-pill" :class="{ active: activeTab === 'outline' }" @click="switchTab('outline')">
+        提纲校准
       </button>
-      <button type="button" class="tab-pill" :class="{ active: activeTab === 'resources' }" @click="activeTab = 'resources'">
-        课程 · 班级 · 资料上传
+      <button type="button" class="tab-pill" :class="{ active: activeTab === 'resources' }" @click="switchTab('resources')">
+        课程与资料
       </button>
-      <button type="button" class="tab-pill" :class="{ active: activeTab === 'questions' }" @click="activeTab = 'questions'">
-        命题审题与组卷
+      <button type="button" class="tab-pill" :class="{ active: activeTab === 'questions' }" @click="switchTab('questions')">
+        题库与组卷
       </button>
-      <button type="button" class="tab-pill" :class="{ active: activeTab === 'operations' }" @click="activeTab = 'operations'">
-        收件箱 · 精选问答 · 学情
+      <button type="button" class="tab-pill" :class="{ active: activeTab === 'operations' }" @click="switchTab('operations')">
+        答疑与学情
         <span v-if="currentCourse?.pending_unanswered_count > 0" class="badge badge-danger" style="margin-left: 4px;">
           {{ currentCourse.pending_unanswered_count }}
         </span>
@@ -98,16 +137,25 @@ onMounted(loadCourses)
         @refresh-courses="loadCourses"
       />
 
-      <p v-else-if="activeTab === 'outline' && !currentCourse" class="muted-text">
-        尚未创建任何课程。请先切换至「课程 · 班级 · 资料上传」创建您的第一门课程。
-      </p>
+      <div v-else-if="activeTab === 'outline' && !currentCourse" class="empty-state">
+        <div class="empty-state-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="empty-state-title">尚未创建任何课程</div>
+        <p class="empty-state-desc">前往「课程与资料」创建您的第一门课程并上传授课视频，即可开启智能提纲校准。</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-primary" @click="switchTab('resources')">
+            创建第一门课程 →
+          </button>
+        </div>
+      </div>
 
       <CourseResourcesPanel
         v-else-if="activeTab === 'resources'"
         :course="currentCourse"
         @notify="toast"
         @refresh-courses="loadCourses"
-        @switch-outline="activeTab = 'outline'"
+        @switch-outline="switchTab('outline')"
       />
 
       <QuestionBankPanel
@@ -123,23 +171,38 @@ onMounted(loadCourses)
         @notify="toast"
       />
 
-      <p v-else class="muted-text">请先在「课程 · 班级 · 资料上传」中创建或选择课程。</p>
+      <div v-else class="empty-state">
+        <div class="empty-state-title">请先创建或选择一门课程</div>
+        <p class="empty-state-desc">在「课程与资料」中建立课程后，即可使用题库组卷与学情分析功能。</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-primary" @click="switchTab('resources')">
+            前往课程与资料 →
+          </button>
+        </div>
+      </div>
     </template>
   </article>
 </template>
 
 <style scoped>
+.studio-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: var(--spacing-16);
+  flex-wrap: wrap;
+}
+
 .course-picker-bar {
   display: flex;
   align-items: center;
-  gap: var(--spacing-12);
+  gap: var(--spacing-8);
   flex-wrap: wrap;
-  margin-top: var(--spacing-16);
 }
 
 .course-select {
   width: auto;
-  min-width: 260px;
+  min-width: 240px;
   max-width: 100%;
 }
 </style>

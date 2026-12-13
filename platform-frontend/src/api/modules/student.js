@@ -18,6 +18,18 @@ export const studentApi = {
     const qs = params.toString()
     return apiRequest(`/api/v1/courses${qs ? `?${qs}` : ''}`)
   },
+  fetchCoursesWithMeta(paramsOrKeyword = {}) {
+    const params = new URLSearchParams()
+    if (paramsOrKeyword && typeof paramsOrKeyword === 'object') {
+      if (paramsOrKeyword.keyword?.trim()) params.set('keyword', paramsOrKeyword.keyword.trim())
+      if (paramsOrKeyword.category?.trim()) params.set('category', paramsOrKeyword.category.trim())
+      if (paramsOrKeyword.featuredOnly) params.set('featured_only', 'true')
+      if (paramsOrKeyword.page) params.set('page', String(paramsOrKeyword.page))
+      if (paramsOrKeyword.pageSize) params.set('page_size', String(paramsOrKeyword.pageSize))
+    }
+    const qs = params.toString()
+    return apiRequest(`/api/v1/courses${qs ? `?${qs}` : ''}`, { includeMeta: true })
+  },
   fetchCourseDetail(courseId) {
     return apiRequest(`/api/v1/courses/${encodeURIComponent(courseId)}`)
   },
@@ -58,17 +70,29 @@ export const studentApi = {
   fetchTutorThreads(courseId) {
     return apiRequest(`/api/v1/courses/${encodeURIComponent(courseId)}/tutor-threads`)
   },
+  renameTutorThread(threadId, title) {
+    return apiRequest(`/api/v1/tutor-threads/${encodeURIComponent(threadId)}`, {
+      method: 'PATCH',
+      body: { title },
+    })
+  },
+  deleteTutorThread(threadId) {
+    return apiRequest(`/api/v1/tutor-threads/${encodeURIComponent(threadId)}`, {
+      method: 'DELETE',
+    })
+  },
   createThreadAndAsk(courseId, payload) {
     return apiRequest(`/api/v1/courses/${encodeURIComponent(courseId)}/tutor-threads`, {
       method: 'POST',
       body: payload,
     })
   },
-  createThreadAndAskStream(courseId, payload, onEvent) {
+  createThreadAndAskStream(courseId, payload, onEvent, { signal } = {}) {
     return apiStreamRequest(`/api/v1/courses/${encodeURIComponent(courseId)}/tutor-threads/stream`, {
       method: 'POST',
       body: payload,
       onEvent,
+      signal,
     })
   },
   fetchThreadMessages(threadId) {
@@ -80,11 +104,12 @@ export const studentApi = {
       body: payload,
     })
   },
-  appendThreadMessageStream(threadId, payload, onEvent) {
+  appendThreadMessageStream(threadId, payload, onEvent, { signal } = {}) {
     return apiStreamRequest(`/api/v1/tutor-threads/${encodeURIComponent(threadId)}/messages/stream`, {
       method: 'POST',
       body: payload,
       onEvent,
+      signal,
     })
   },
   submitMessageFeedback(messageId, payload) {
@@ -121,6 +146,11 @@ export const studentApi = {
     return apiRequest(`/api/v1/users/me/wrong-questions/${encodeURIComponent(recordId)}`, {
       method: 'PATCH',
       body: payload,
+    })
+  },
+  deleteWrongQuestion(recordId) {
+    return apiRequest(`/api/v1/users/me/wrong-questions/${encodeURIComponent(recordId)}`, {
+      method: 'DELETE',
     })
   },
 }

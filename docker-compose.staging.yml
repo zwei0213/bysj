@@ -30,7 +30,8 @@ services:
 
   platform-frontend:
     container_name: slp-staging-platform-frontend
-    ports:
+    # 使用 Docker Compose v2 的 !override 替换基础配置中的 80 端口映射，避免叠加启动时端口冲突
+    ports: !override
       - "${STAGING_HTTP_PORT:-8088}:80"
 
   prometheus:

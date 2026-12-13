@@ -2,10 +2,35 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { commonApi } from '../api/modules/common'
 
+function loadStoredUser() {
+  const raw = localStorage.getItem('slp_user')
+  if (!raw) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    localStorage.removeItem('slp_user')
+    return null
+  }
+}
+
 export const useAuthStore = defineStore('auth', () => {
   const token = ref(localStorage.getItem('slp_access_token') || '')
   const refreshToken = ref(localStorage.getItem('slp_refresh_token') || '')
-  const user = ref(JSON.parse(localStorage.getItem('slp_user') || 'null'))
+  const user = ref(loadStoredUser())
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('slp:auth-refreshed', (ev) => {
+      const data = ev?.detail || {}
+      if (data.access_token) token.value = data.access_token
+      if (data.refresh_token) refreshToken.value = data.refresh_token
+      if (data.user) user.value = data.user
+    })
+    window.addEventListener('slp:session-expired', () => {
+      token.value = ''
+      refreshToken.value = ''
+      user.value = null
+    })
+  }
 
   const isAuthenticated = computed(() => Boolean(token.value && user.value))
   const role = computed(() => user.value?.role || '')
@@ -32,6 +57,8 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.setItem('slp_access_token', data.access_token)
     if (data.refresh_token) {
       localStorage.setItem('slp_refresh_token', data.refresh_token)
+    } else {
+      localStorage.removeItem('slp_refresh_token')
     }
     localStorage.setItem('slp_user', JSON.stringify(data.user))
   }

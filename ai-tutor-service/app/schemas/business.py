@@ -63,6 +63,11 @@ class TutorReplyDTO(BaseModel):
 
 
 class AssessmentScopeDTO(BaseModel):
+    video_id: str | None = None
+    video_ids: list[str] = Field(default_factory=list)
+    video_title: str | None = None
+    reference_context: str | None = None
+    chapters: list[dict[str, Any]] = Field(default_factory=list)
     chapter_ids: list[str] = Field(default_factory=list)
     knowledge_points: list[str] = Field(default_factory=list)
     question_types: list[Literal["single_choice", "multiple_choice", "true_false"]] = Field(

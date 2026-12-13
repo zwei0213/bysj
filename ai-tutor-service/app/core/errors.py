@@ -3,10 +3,24 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.core.config import settings
 from app.core.schemas import get_request_id
 
 logger = logging.getLogger(__name__)
+
+_HTTP_STATUS_ERROR_CODES: dict[int, str] = {
+    400: "BAD_REQUEST",
+    401: "UNAUTHORIZED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    405: "METHOD_NOT_ALLOWED",
+    409: "CONFLICT",
+    413: "PAYLOAD_TOO_LARGE",
+    415: "UNSUPPORTED_MEDIA_TYPE",
+    422: "VALIDATION_ERROR",
+    429: "RATE_LIMIT_EXCEEDED",
+}
 
 
 class AppError(Exception):
@@ -61,6 +75,27 @@ def register_exception_handlers(app: FastAPI) -> None:
                     "code": "VALIDATION_ERROR",
                     "message": "请求参数不符合契约格式规范",
                     "details": details,
+                    "request_id": req_id,
+                }
+            },
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        req_id = get_request_id(request)
+        code = _HTTP_STATUS_ERROR_CODES.get(exc.status_code, f"HTTP_{exc.status_code}")
+        headers = {"X-Request-ID": req_id}
+        if exc.headers:
+            for k, v in exc.headers.items():
+                headers.setdefault(k, v)
+        return JSONResponse(
+            status_code=exc.status_code,
+            headers=headers,
+            content={
+                "error": {
+                    "code": code,
+                    "message": str(exc.detail or code),
+                    "details": [],
                     "request_id": req_id,
                 }
             },

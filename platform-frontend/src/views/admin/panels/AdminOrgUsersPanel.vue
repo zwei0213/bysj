@@ -8,7 +8,6 @@ import AdminPermissionsMatrix from '../components/AdminPermissionsMatrix.vue'
 const props = defineProps({
   users: { type: Array, required: true },
   orgs: { type: Array, required: true },
-  courses: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['notify', 'refresh'])
 
@@ -92,7 +91,7 @@ async function saveEditUser() {
       display_name: editForm.value.display_name.trim(),
       email: editForm.value.email.trim(),
       role: editForm.value.role,
-      org_id: editForm.value.org_id || null,
+      org_id: editForm.value.org_id || '',
     })
     editingUser.value = null
     emit('notify', '用户资料与角色组织已更新。')
@@ -120,15 +119,25 @@ async function confirmResetPassword() {
 }
 
 async function toggleUserActive(user) {
-  await adminApi.patchUser(user.id, { is_active: !user.is_active })
-  emit('notify', `账号 ${user.username} 状态已更新。`)
-  emit('refresh')
+  errorTip.value = ''
+  try {
+    await adminApi.patchUser(user.id, { is_active: !user.is_active })
+    emit('notify', `账号 ${user.username} 状态已更新。`)
+    emit('refresh')
+  } catch (err) {
+    errorTip.value = err.message || '更新账号状态失败'
+  }
 }
 
 async function approveTeacher(user) {
-  await adminApi.patchUser(user.id, { teacher_approved: true, teacher_status: 'approved', reject_reason: '' })
-  emit('notify', `已批准教师「${user.display_name}」的授课资质。`)
-  emit('refresh')
+  errorTip.value = ''
+  try {
+    await adminApi.patchUser(user.id, { teacher_approved: true, teacher_status: 'approved', reject_reason: '' })
+    emit('notify', `已批准教师「${user.display_name}」的授课资质。`)
+    emit('refresh')
+  } catch (err) {
+    errorTip.value = err.message || '批准教师资质失败'
+  }
 }
 
 async function confirmRejectTeacher() {
@@ -216,7 +225,7 @@ async function handleBatchImport() {
         <input v-model="newUser.username" class="input" style="width: 115px;" placeholder="登录账号" />
         <input v-model="newUser.display_name" class="input" style="width: 105px;" placeholder="姓名" />
         <input v-model="newUser.email" class="input" style="width: 145px;" placeholder="联系邮箱（选填）" />
-        <input v-model="newUser.password" type="password" class="input" style="width: 145px;" placeholder="初始密码（不少于8位）" />
+        <input v-model="newUser.password" type="password" class="input" style="width: 145px;" placeholder="初始密码" />
         <select v-model="newUser.role" class="select" style="width: 116px;">
           <option value="student">学生</option>
           <option value="teacher">授课教师</option>
@@ -281,10 +290,7 @@ async function handleBatchImport() {
     <!-- 2. 批量导入师生账号 -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">批量导入师生账号</h2>
-          <div class="label-text">支持上传电子表格、纯文本表格文件，或直接粘贴多行账号数据</div>
-        </div>
+        <h2 class="section-title">批量导入师生账号</h2>
         <div class="mode-switch">
           <button type="button" class="btn btn-sm" :class="{ 'is-mode': importMode === 'xlsx' }" @click="importMode = 'xlsx'">上传表格文件</button>
           <button type="button" class="btn btn-sm" :class="{ 'is-mode': importMode === 'csv' }" @click="importMode = 'csv'">粘贴文本数据</button>
@@ -296,9 +302,9 @@ async function handleBatchImport() {
           <option value="">归属组织节点（选填）</option>
           <option v-for="o in orgs" :key="o.id" :value="o.id">{{ o.name }}（{{ formatOrgType(o.org_type) }}）</option>
         </select>
-        <div class="label-text">表头格式：账号,姓名,角色（学生/教师/管理员）,邮箱,初始密码（不少于8位）</div>
+        <div class="label-text">表头格式：账号,姓名,角色（学生/教师/管理员）,邮箱,初始密码</div>
         <div v-if="importMode === 'xlsx'" class="file-box">
-          <label class="label-text">选择本地电子表格或逗号分隔文本文件上传</label>
+          <label class="label-text">上传电子表格或文本文件</label>
           <input type="file" accept=".xlsx,.csv" @change="onPickXlsx" />
         </div>
         <textarea v-else v-model="batchCsv" class="textarea" rows="4" placeholder="账号,姓名,角色,邮箱,初始密码&#10;2026001,王晓明,学生,wangxm@edu.cn,88888888!"></textarea>
@@ -363,8 +369,8 @@ async function handleBatchImport() {
           <button type="button" class="btn btn-sm" @click="resetPwdTarget = null">关闭</button>
         </div>
         <div class="form-col">
-          <label class="label-text">输入新登录密码（不少于 8 位）</label>
-          <input v-model="resetPwdValue" type="password" class="input" placeholder="至少 8 位字符..." />
+          <label class="label-text">输入新登录密码</label>
+          <input v-model="resetPwdValue" type="password" class="input" placeholder="输入新登录密码..." />
           <div style="display: flex; justify-content: flex-end; gap: 8px;">
             <button type="button" class="btn" @click="resetPwdTarget = null">取消</button>
             <button type="button" class="btn btn-primary" @click="confirmResetPassword">确认重置</button>

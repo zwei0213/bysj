@@ -1,0 +1,12 @@
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+*.db
+*.db-wal
+*.db-shm
+.env
+.storage
+.git
+.DS_Store
+Thumbs.db

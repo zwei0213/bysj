@@ -1,6 +1,7 @@
 """公共认证、注册、刷新令牌、密码安全、课程分类与广场目录、选课、站内通知与反馈工单领域服务。"""
 from typing import Any
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.enums import (
     CourseStatus,
@@ -25,15 +26,14 @@ from app.models.entities import (
     CourseDocument,
     CourseFaq,
     Enrollment,
-    ExamPaper,
     Organization,
-    QuizSession,
     SupportTicket,
     User,
     UserNotification,
     VideoResource,
 )
 from app.services.audit_helper import record_audit
+from app.services.storage_service import refresh_signed_media_url
 
 
 def create_user_notification(
@@ -116,17 +116,21 @@ def register_user_account(
         streak_days=0,
         last_study_date="",
     )
-    db.add(user)
-    db.flush()
-    record_audit(
-        db,
-        actor=user,
-        action="SELF_REGISTER",
-        target_type="user",
-        target_id=user.id,
-        detail=f"用户自主注册 ({user.role}, teacher_status={user.teacher_status})",
-    )
-    db.commit()
+    try:
+        db.add(user)
+        db.flush()
+        record_audit(
+            db,
+            actor=user,
+            action="SELF_REGISTER",
+            target_type="user",
+            target_id=user.id,
+            detail=f"用户自主注册 ({user.role}, teacher_status={user.teacher_status})",
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("USERNAME_CONFLICT", "该用户名已被注册", status_code=409) from exc
     return _build_token_bundle(user)
 
 
@@ -248,7 +252,8 @@ def build_course_detail(db: Session, *, course_id: str, user: User) -> dict[str,
     course = db.get(Course, course_id)
     if not course:
         raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
-    if user.role == UserRole.STUDENT and course.status != CourseStatus.PUBLISHED:
+    is_owner_or_admin = user.role == UserRole.ADMIN or course.teacher_id == user.id
+    if not is_owner_or_admin and course.status != CourseStatus.PUBLISHED:
         raise PlatformError("COURSE_NOT_PUBLISHED", "该课程尚未审核上架", status_code=403)
 
     vid_stmt = (
@@ -256,7 +261,7 @@ def build_course_detail(db: Session, *, course_id: str, user: User) -> dict[str,
         .where(VideoResource.course_id == course_id, VideoResource.is_hidden.is_(False))
         .order_by(VideoResource.order_index)
     )
-    if user.role == UserRole.STUDENT:
+    if not is_owner_or_admin:
         vid_stmt = vid_stmt.where(VideoResource.outline_status == OutlineStatus.PUBLISHED)
     visible_videos = db.scalars(vid_stmt).all()
 
@@ -269,28 +274,11 @@ def build_course_detail(db: Session, *, course_id: str, user: User) -> dict[str,
     faqs = db.scalars(
         select(CourseFaq).where(CourseFaq.course_id == course_id).order_by(CourseFaq.is_pinned.desc())
     ).all()
-    exams = list(
-        db.scalars(
-            select(ExamPaper).where(ExamPaper.course_id == course_id, ExamPaper.is_published.is_(True))
-        ).all()
-    )
-    exam_ids = [ex.id for ex in exams]
-    used_attempts_map: dict[str, int] = {}
-    if exam_ids:
-        used_attempts_map = dict(
-            db.execute(
-                select(QuizSession.exam_id, func.count())
-                .where(
-                    QuizSession.user_id == user.id,
-                    QuizSession.exam_id.in_(exam_ids),
-                )
-                .group_by(QuizSession.exam_id)
-            ).all()
-        )
 
     enr = db.scalar(
         select(Enrollment).where(Enrollment.course_id == course_id, Enrollment.student_id == user.id)
     )
+    can_access_full_doc = is_owner_or_admin or (enr is not None)
     teacher_user = db.get(User, course.teacher_id)
 
     return {
@@ -326,9 +314,9 @@ def build_course_detail(db: Session, *, course_id: str, user: User) -> dict[str,
                 "id": d.id,
                 "title": d.title,
                 "file_format": d.file_format,
-                "file_url": d.file_url,
+                "file_url": refresh_signed_media_url(d.file_url) if can_access_full_doc else "",
                 "excerpt": (d.content_text or "")[:200],
-                "content_text": d.content_text,
+                "content_text": d.content_text if can_access_full_doc else "",
                 "index_status": d.index_status,
             }
             for d in docs
@@ -336,20 +324,6 @@ def build_course_detail(db: Session, *, course_id: str, user: User) -> dict[str,
         "faqs": [
             {"id": f.id, "question": f.question, "answer": f.answer, "is_pinned": f.is_pinned}
             for f in faqs
-        ],
-        "exams": [
-            {
-                "id": ex.id,
-                "title": ex.title,
-                "question_count": len(ex.question_ids_json),
-                "time_limit_min": ex.time_limit_min,
-                "max_attempts": ex.max_attempts,
-                "used_attempts": int(used_attempts_map.get(ex.id, 0)),
-                "start_time": ex.start_time,
-                "end_time": ex.end_time,
-                "target_class_id": ex.target_class_id,
-            }
-            for ex in exams
         ],
     }
 
@@ -372,8 +346,17 @@ def enroll_student_in_course(db: Session, *, course_id: str, user: User) -> tupl
         student_id=user.id,
         progress_pct=0.0,
     )
-    db.add(enr)
-    db.commit()
+    try:
+        db.add(enr)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing_race = db.scalar(
+            select(Enrollment).where(Enrollment.course_id == course_id, Enrollment.student_id == user.id)
+        )
+        if existing_race:
+            return {"enrollment_id": existing_race.id, "already_enrolled": True}, 200
+        raise PlatformError("ENROLLMENT_CONFLICT", "选课记录并发冲突，请重试", status_code=409)
     return {"enrollment_id": enr.id, "course_id": course_id}, 201
 
 

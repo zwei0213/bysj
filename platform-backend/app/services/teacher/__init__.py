@@ -1,12 +1,15 @@
 """teacher 领域服务子模块统一导出。"""
 from app.services.teacher.courses import (
     ensure_course_owner_or_admin,
-    check_course_storage_quota,
     query_teacher_courses,
+    get_teacher_course_detail,
     create_new_course,
     update_teacher_course,
+    delete_teacher_course,
     upload_course_cover,
     create_class_for_course,
+    update_course_class,
+    delete_course_class,
     query_course_students,
     import_course_students_text,
     import_course_students_tabular,
@@ -14,6 +17,7 @@ from app.services.teacher.courses import (
     remove_student_enrollment,
 )
 from app.services.teacher.media_and_outlines import (
+    cleanup_video_transcript_vectors,
     upload_video_and_trigger_ai,
     apply_chapterization_result_to_video,
     upload_real_video_file_and_trigger_ai,
@@ -25,6 +29,8 @@ from app.services.teacher.media_and_outlines import (
     query_video_outline_versions,
     save_calibrated_outline,
     publish_outline_version,
+    update_course_video,
+    delete_course_video,
     upload_course_document,
     upload_real_document_file,
     delete_course_document,
@@ -35,9 +41,6 @@ from app.services.teacher.assessments import (
     generate_questions_for_bank,
     update_question_review,
     delete_course_question,
-    query_course_exams,
-    create_course_exam,
-    delete_course_exam,
 )
 from app.services.teacher.inbox_and_analytics import (
     query_unanswered_inbox,

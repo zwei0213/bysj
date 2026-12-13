@@ -1,8 +1,7 @@
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
-import { formatSeconds } from '../api/client'
+import { ref, reactive, onMounted, onUnmounted } from 'vue'
 import { studentApi } from '../api/modules/student'
-import { formatQuestionType, formatDifficulty } from '../utils/labels'
+import { formatQuestionType, formatDifficulty, formatQuizTitle } from '../utils/labels'
 
 const props = defineProps({
   session: { type: Object, required: true },
@@ -14,51 +13,22 @@ const selectedAnswers = reactive({})
 const submitting = ref(false)
 const errorTip = ref('')
 const result = ref(null)
-const autoSubmittedByTimer = ref(false)
 
-// 考试实时倒计时 (MM:SS)
-const hasTimeLimit = computed(() => Number(props.session?.time_limit_min || 0) > 0)
-const remainingSec = ref(0)
-let countdownTimer = null
-
-function stopCountdown() {
-  if (countdownTimer) {
-    clearInterval(countdownTimer)
-    countdownTimer = null
-  }
-}
-
-function startCountdownIfNeeded() {
-  stopCountdown()
-  if (!hasTimeLimit.value) return
-  remainingSec.value = Math.max(1, Math.floor(Number(props.session.time_limit_min) * 60))
-  countdownTimer = setInterval(() => {
-    if (result.value || submitting.value) {
-      stopCountdown()
-      return
-    }
-    remainingSec.value -= 1
-    if (remainingSec.value <= 0) {
-      remainingSec.value = 0
-      stopCountdown()
-      autoSubmittedByTimer.value = true
-      submitPaper()
-    }
-  }, 1000)
+function requestClose() {
+  if (submitting.value) return
+  emit('close')
 }
 
 function onKeydown(e) {
-  if (e.key === 'Escape') emit('close')
+  if (e.key === 'Escape') requestClose()
 }
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
-  startCountdownIfNeeded()
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
-  stopCountdown()
 })
 
 function toggleOption(q, key) {
@@ -73,7 +43,6 @@ function toggleOption(q, key) {
 
 async function submitPaper() {
   if (submitting.value || result.value) return
-  stopCountdown()
   submitting.value = true
   errorTip.value = ''
   try {
@@ -82,6 +51,7 @@ async function submitPaper() {
     emit('submitted', res)
   } catch (err) {
     errorTip.value = err.message || '试卷提交失败'
+    return
   } finally {
     submitting.value = false
   }
@@ -89,22 +59,15 @@ async function submitPaper() {
 </script>
 
 <template>
-  <div class="modal-backdrop" @click.self="emit('close')">
-    <div class="popover-surface quiz-modal" role="dialog" aria-modal="true" :aria-label="session.title">
+  <div class="modal-backdrop" @click.self="requestClose">
+    <div class="popover-surface quiz-modal" role="dialog" aria-modal="true" :aria-label="formatQuizTitle(session.title)">
       <div class="section-header quiz-head">
         <div>
-          <h3 class="section-title">{{ session.title }}</h3>
-          <div class="label-text">共 {{ session.questions?.length || 0 }} 题 · 答错自动归入个人错题本</div>
+          <h3 class="section-title">{{ formatQuizTitle(session.title) }}</h3>
+          <div class="label-text">共 {{ session.questions?.length || 0 }} 题</div>
         </div>
         <div class="quiz-head-right">
-          <span
-            v-if="hasTimeLimit && !result"
-            class="badge countdown-badge"
-            :class="{ 'badge-danger': remainingSec <= 60 }"
-          >
-            倒计时 {{ formatSeconds(remainingSec) }}
-          </span>
-          <button type="button" class="btn btn-sm" @click="emit('close')">关闭</button>
+          <button type="button" class="btn btn-sm" :disabled="submitting" @click="requestClose">关闭</button>
         </div>
       </div>
 
@@ -113,13 +76,10 @@ async function submitPaper() {
         <span>{{ errorTip }}</span>
       </div>
 
-      <div v-if="result" class="callout" style="margin-bottom: 16px;">
+      <div v-if="result" class="callout callout-success" style="margin-bottom: 16px;">
         <span class="callout-icon" aria-hidden="true">✓</span>
         <div>
           <strong>批改得分：{{ result.score }} / {{ result.total_score }}</strong>
-          <div class="muted-text">
-            {{ autoSubmittedByTimer ? '考试时间到已自动交卷判分，' : '已完成自动判分，' }}错题已归集至「错题本与靶向重练」。
-          </div>
         </div>
       </div>
 
@@ -146,27 +106,41 @@ async function submitPaper() {
               @keydown.enter.prevent="toggleOption(q, opt.key)"
               @keydown.space.prevent="toggleOption(q, opt.key)"
             >
-              <span class="opt-check">{{ (selectedAnswers[q.id] || []).includes(opt.key) ? '[✓]' : '[ ]' }}</span>
+              <span
+                class="opt-indicator"
+                :class="{
+                  'is-multi': q.question_type === 'multiple_choice',
+                  'is-checked': (selectedAnswers[q.id] || []).includes(opt.key),
+                }"
+                aria-hidden="true"
+              >
+                <svg v-if="(selectedAnswers[q.id] || []).includes(opt.key)" viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.7 9.5 3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+              </span>
               <strong>{{ opt.key }}.</strong>
               <span class="block-body">{{ opt.text }}</span>
             </div>
           </div>
 
-          <div v-if="result" class="explain-block">
+          <div v-if="result" class="explain-wrap">
             <template v-for="det in (result.details || []).filter((d) => d.question_id === q.id)" :key="det.question_id">
-              <div class="verdict" :class="{ wrong: !det.is_correct }">
-                {{ det.is_correct ? '回答正确' : `回答有误（作答：${(det.user_answer || []).join(',') || '未选'} · 标准答案：${(det.standard_answer || []).join(',')}）` }}
+              <div class="callout" :class="det.is_correct ? 'callout-success' : 'callout-danger'">
+                <span class="callout-icon" aria-hidden="true">{{ det.is_correct ? '✓' : '!' }}</span>
+                <div>
+                  <div class="verdict">
+                    {{ det.is_correct ? '回答正确' : `回答有误（作答：${(det.user_answer || []).join(',') || '未选'} · 标准答案：${(det.standard_answer || []).join(',')}）` }}
+                  </div>
+                  <div style="margin-top: 4px;">解析：{{ det.explanation }}</div>
+                  <button
+                    v-if="det.chapter_id"
+                    type="button"
+                    class="btn btn-sm btn-link"
+                    style="margin-top: 4px; padding-left: 0;"
+                    @click="emit('jump-chapter', det.chapter_id)"
+                  >
+                    跳转至关联章节 →
+                  </button>
+                </div>
               </div>
-              <div class="muted-text" style="margin-top: 4px;">解析：{{ det.explanation }}</div>
-              <button
-                v-if="det.chapter_id"
-                type="button"
-                class="btn btn-sm btn-link"
-                style="margin-top: 4px; padding-left: 0;"
-                @click="emit('jump-chapter', det.chapter_id)"
-              >
-                跳转至关联章节 →
-              </button>
             </template>
           </div>
         </div>
@@ -199,12 +173,6 @@ async function submitPaper() {
   display: flex;
   align-items: center;
   gap: var(--spacing-8);
-}
-
-.countdown-badge {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  padding: 2px 10px;
 }
 
 .questions-scroll {
@@ -240,32 +208,46 @@ async function submitPaper() {
 
 .opt-row {
   margin-left: 0;
+  align-items: center;
   cursor: pointer;
 }
 
-.opt-check {
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  color: var(--color-ink-muted);
-  width: 24px;
+/* Custom radio/checkbox indicator replacing ASCII [ ] (§8.1) */
+.opt-indicator {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-pills);
+  border: 1.5px solid var(--neutral-300);
+  background-color: var(--surface-white-page);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
+  color: #ffffff;
+  transition: border-color 150ms ease, background-color 150ms ease;
 }
 
-.explain-block {
+.opt-indicator.is-multi {
+  border-radius: var(--radius-sm);
+}
+
+.opt-indicator.is-checked {
+  border-color: var(--brand-600);
+  background-color: var(--brand-600);
+}
+
+.opt-indicator svg {
+  width: 12px;
+  height: 12px;
+}
+
+.explain-wrap {
   margin-top: var(--spacing-12);
-  padding: var(--spacing-8) var(--spacing-12);
-  background-color: var(--color-hover-grey);
-  border-radius: var(--radius-cards);
 }
 
 .verdict {
-  font-size: 13px;
+  font-size: var(--text-label);
   font-weight: var(--font-weight-semibold);
-  color: var(--color-ink);
-}
-
-.verdict.wrong {
-  color: var(--color-marker-red);
 }
 
 .quiz-footer {

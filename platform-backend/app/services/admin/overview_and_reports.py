@@ -1,5 +1,6 @@
 """管理端域 5：平台总览看板与 CSV/XLSX 多维报表导出。"""
 
+import asyncio
 from collections import defaultdict
 import csv
 from datetime import datetime, timedelta, timezone
@@ -8,13 +9,14 @@ from typing import Any
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import CourseStatus, QuizSessionStatus, TicketStatus, UserRole
+from app.core.enums import CourseStatus, QuizSessionStatus, TicketStatus, UserRole, zh_course_status
 from app.models.entities import (
     AuditLog,
     ClassGroup,
     Course,
     Enrollment,
     LearningEvent,
+    Organization,
     QualitySample,
     QuestionBankItem,
     QuizSession,
@@ -22,7 +24,7 @@ from app.models.entities import (
     TutorMessage,
     User,
 )
-from app.services.xlsx_service import build_xlsx_bytes
+from app.services.xlsx_service import build_xlsx_bytes, sanitize_spreadsheet_cell
 
 def _in_date_window(ts_iso: str | None, start_date: str | None, end_date: str | None) -> bool:
     if not start_date and not end_date:
@@ -113,8 +115,10 @@ async def build_admin_overview(db: Session, *, request_id: str | None = None) ->
         })
     course_rankings.sort(key=lambda x: (x["ai_qa_count"], x["enrolled_count"]), reverse=True)
 
-    ai_health = await ai_client.ops_health(request_id=request_id)
-    ai_usage = await ai_client.ops_usage_metrics(request_id=request_id)
+    ai_health, ai_usage = await asyncio.gather(
+        ai_client.ops_health(request_id=request_id),
+        ai_client.ops_usage_metrics(request_id=request_id),
+    )
     pending_samples = int(
         db.scalar(select(func.count()).select_from(QualitySample).where(QualitySample.status == "pending")) or 0
     )
@@ -152,6 +156,26 @@ async def build_admin_overview(db: Session, *, request_id: str | None = None) ->
     }
 
 
+def _resolve_org_student_ids(db: Session, org_id: str) -> set[str] | None:
+    org = db.get(Organization, org_id)
+    if not org:
+        return None
+    all_orgs = list(db.scalars(select(Organization)).all())
+    children_by_parent: dict[str, list[str]] = defaultdict(list)
+    for o in all_orgs:
+        if o.parent_id:
+            children_by_parent[o.parent_id].append(o.id)
+    org_tree_ids = {org.id}
+    stack = [org.id]
+    while stack:
+        curr = stack.pop()
+        for child_id in children_by_parent.get(curr, []):
+            if child_id not in org_tree_ids:
+                org_tree_ids.add(child_id)
+                stack.append(child_id)
+    return set(db.scalars(select(User.id).where(User.org_id.in_(org_tree_ids))).all())
+
+
 def _collect_course_report_table(
     db: Session,
     *,
@@ -160,33 +184,58 @@ def _collect_course_report_table(
     course_id: str | None = None,
     class_id: str | None = None,
 ) -> tuple[list[str], list[list[Any]]]:
+    headers = [
+        "课程编号",
+        "课程代码",
+        "课程名称",
+        "课程状态",
+        "所属分类",
+        "选课人数",
+        "学习时长(分钟)",
+        "智能提问次数",
+        "测验提交数",
+        "测验均分",
+        "题库题量",
+        "存储占用(兆字节)",
+    ]
     course_stmt = select(Course).order_by(Course.created_at.desc())
     if course_id:
         course_stmt = course_stmt.where(Course.id == course_id)
+
+    use_class_group_id: str | None = None
+    org_student_ids: set[str] | None = None
     if class_id:
         cls = db.get(ClassGroup, class_id)
         if cls:
+            use_class_group_id = cls.id
             course_stmt = course_stmt.where(Course.id == cls.course_id)
         else:
-            return (
-                ["课程ID", "课程编码", "课程名称", "状态", "分类", "选课人数", "学习时长(分钟)", "AI提问次数", "测验提交数", "测验均分", "题库题量", "存储占用(MB)"],
-                [],
-            )
+            org_student_ids = _resolve_org_student_ids(db, class_id)
+            if org_student_ids is None:
+                return headers, []
 
     courses = list(db.scalars(course_stmt).all())
     if not courses:
-        return (
-            ["课程ID", "课程编码", "课程名称", "状态", "分类", "选课人数", "学习时长(分钟)", "AI提问次数", "测验提交数", "测验均分", "题库题量", "存储占用(MB)"],
-            [],
-        )
+        return headers, []
 
     c_ids = [c.id for c in courses]
     enr_stmt = select(Enrollment).where(Enrollment.course_id.in_(c_ids))
-    if class_id:
-        enr_stmt = enr_stmt.where(Enrollment.class_id == class_id)
+    if use_class_group_id:
+        enr_stmt = enr_stmt.where(Enrollment.class_id == use_class_group_id)
+    elif org_student_ids is not None:
+        if not org_student_ids:
+            return headers, []
+        enr_stmt = enr_stmt.where(Enrollment.student_id.in_(org_student_ids))
     all_enrs = [
         e for e in db.scalars(enr_stmt).all() if _in_date_window(e.created_at, start_date, end_date)
     ]
+    if org_student_ids is not None and not course_id:
+        matched_course_ids = {e.course_id for e in all_enrs}
+        courses = [c for c in courses if c.id in matched_course_ids]
+        if not courses:
+            return headers, []
+        c_ids = [c.id for c in courses]
+
     class_student_filter: set[str] | None = {e.student_id for e in all_enrs} if class_id else None
 
     enr_counts: dict[str, int] = defaultdict(int)
@@ -226,38 +275,15 @@ def _collect_course_report_table(
         if _in_date_window(qb.created_at, start_date, end_date):
             q_counts[qb.course_id] += 1
 
-    status_cn_map = {
-        "published": "已发布上架",
-        "pending_review": "待审核",
-        "draft": "草稿",
-        "rejected": "审核驳回",
-        "closed": "已结课",
-        "archived": "已归档",
-        "takedown": "已下架",
-    }
-    headers = [
-        "课程编号",
-        "课程代码",
-        "课程名称",
-        "课程状态",
-        "所属分类",
-        "选课人数",
-        "学习时长(分钟)",
-        "智能提问次数",
-        "测验提交数",
-        "测验均分",
-        "题库题量",
-        "存储占用(兆字节)",
-    ]
     rows: list[list[Any]] = []
     for c in courses:
         sc_list = quiz_scores[c.id]
         avg_sc = round(sum(sc_list) / len(sc_list), 1) if sc_list else 0.0
         rows.append([
             c.id,
-            c.code or "-",
+            c.code or "",
             c.title,
-            status_cn_map.get(c.status, c.status),
+            zh_course_status(c.status),
             c.category,
             int(enr_counts.get(c.id, 0)),
             round(watch_secs.get(c.id, 0) / 60.0, 1),
@@ -289,9 +315,9 @@ def export_platform_report_csv(
     buf = io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf)
-    writer.writerow(headers)
+    writer.writerow([sanitize_spreadsheet_cell(h) for h in headers])
     for r in rows:
-        writer.writerow(r)
+        writer.writerow([sanitize_spreadsheet_cell(v) for v in r])
     return buf.getvalue()
 
 
@@ -312,3 +338,56 @@ def export_platform_report_xlsx(
         class_id=class_id,
     )
     return build_xlsx_bytes("平台课程运营报表", headers, rows)
+
+
+def list_dropout_warning_students(
+    db: Session,
+    *,
+    course_id: str | None = None,
+    class_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """查询进度低于 20% 的低活跃弃学预警学生明细。"""
+    stmt = select(Enrollment).where(Enrollment.progress_pct < 20.0)
+    if course_id:
+        stmt = stmt.where(Enrollment.course_id == course_id)
+    if class_id:
+        if db.get(ClassGroup, class_id):
+            stmt = stmt.where(Enrollment.class_id == class_id)
+        else:
+            org_stu_ids = _resolve_org_student_ids(db, class_id)
+            if not org_stu_ids:
+                return []
+            stmt = stmt.where(Enrollment.student_id.in_(org_stu_ids))
+    enrs = list(db.scalars(stmt.order_by(Enrollment.progress_pct.asc())).all())
+    if not enrs:
+        return []
+
+    stu_ids = list({e.student_id for e in enrs})
+    crs_ids = list({e.course_id for e in enrs})
+    cls_ids = list({e.class_id for e in enrs if e.class_id})
+    stu_map = {u.id: u for u in db.scalars(select(User).where(User.id.in_(stu_ids))).all()}
+    crs_map = {c.id: c for c in db.scalars(select(Course).where(Course.id.in_(crs_ids))).all()}
+    cls_map = {cl.id: cl.name for cl in db.scalars(select(ClassGroup).where(ClassGroup.id.in_(cls_ids))).all()} if cls_ids else {}
+
+    items: list[dict[str, Any]] = []
+    for e in enrs:
+        stu = stu_map.get(e.student_id)
+        crs = crs_map.get(e.course_id)
+        if not stu or not crs:
+            continue
+        items.append(
+            {
+                "enrollment_id": e.id,
+                "student_id": stu.id,
+                "username": stu.username,
+                "display_name": stu.display_name,
+                "course_id": crs.id,
+                "course_title": crs.title,
+                "class_id": e.class_id,
+                "class_name": cls_map.get(e.class_id or "", "未分班"),
+                "progress_pct": e.progress_pct,
+                "last_study_date": stu.last_study_date,
+                "enrolled_at": e.created_at,
+            }
+        )
+    return items

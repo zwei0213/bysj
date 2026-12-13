@@ -5,7 +5,7 @@ from app.core.database import get_db
 from app.core.enums import UserRole
 from app.core.errors import PlatformError, get_request_id, ok_response
 from app.core.rate_limit import limit_ai_quota
-from app.core.security import require_roles
+from app.core.security import get_current_user, require_permission, require_roles
 from app.models.entities import User
 from app.schemas.teacher import (
     CalibratedOutlineDTO,
@@ -13,11 +13,11 @@ from app.schemas.teacher import (
     ChunkUploadCompleteDTO,
     ChunkUploadInitDTO,
     ClassCreateDTO,
+    ClassPatchDTO,
     CourseCreateDTO,
     CoursePatchDTO,
     DocumentUploadDTO,
     EnrollmentPatchDTO,
-    ExamCreateDTO,
     FaqCreateDTO,
     FaqPatchDTO,
     InboxResolveDTO,
@@ -27,27 +27,29 @@ from app.schemas.teacher import (
     StudentRosterImportDTO,
     TeacherQualityFeedbackDTO,
     TutorConfigDTO,
+    VideoPatchDTO,
     VideoUploadDTO,
 )
 from app.services.teacher_service import (
     build_teacher_course_analytics,
     complete_chunk_video_upload,
     create_class_for_course,
-    create_course_exam,
     create_manual_question,
     create_new_course,
     create_pinned_faq,
+    delete_course_class,
     delete_course_document,
-    delete_course_exam,
     delete_course_faq,
     delete_course_question,
+    delete_course_video,
+    delete_teacher_course,
     generate_questions_for_bank,
+    get_teacher_course_detail,
     get_tutor_config_dict,
     import_course_students_tabular,
     import_course_students_text,
     init_chunk_video_upload,
     publish_outline_version,
-    query_course_exams,
     query_course_faqs,
     query_course_questions,
     query_course_students,
@@ -61,7 +63,9 @@ from app.services.teacher_service import (
     save_chunk_part,
     submit_teacher_quality_feedback,
     sync_video_ai_job,
+    update_course_class,
     update_course_faq,
+    update_course_video,
     update_question_review,
     update_student_enrollment,
     update_teacher_course,
@@ -72,6 +76,9 @@ from app.services.teacher_service import (
     upload_video_and_trigger_ai,
     upsert_tutor_config,
 )
+
+MAX_ROSTER_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_SINGLE_CHUNK_BYTES = 64 * 1024 * 1024
 
 router = APIRouter(
     prefix="/api/v1/teacher",
@@ -84,9 +91,19 @@ router = APIRouter(
 async def list_teacher_courses(
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(get_current_user),
 ):
     return ok_response({"items": query_teacher_courses(db, teacher=teacher)}, request)
+
+
+@router.get("/courses/{course_id}")
+async def get_teacher_course(
+    course_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(get_current_user),
+):
+    return ok_response(get_teacher_course_detail(db, teacher=teacher, course_id=course_id), request)
 
 
 @router.post("/courses", status_code=201)
@@ -94,7 +111,7 @@ async def create_teacher_course(
     body: CourseCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     data = create_new_course(
         db,
@@ -118,7 +135,7 @@ async def patch_teacher_course(
     body: CoursePatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     data = update_teacher_course(
         db,
@@ -138,6 +155,22 @@ async def patch_teacher_course(
     return ok_response(data, request)
 
 
+@router.delete("/courses/{course_id}")
+async def remove_teacher_course(
+    course_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("course:manage")),
+):
+    data = await delete_teacher_course(
+        db,
+        teacher=teacher,
+        course_id=course_id,
+        request_id=get_request_id(request),
+    )
+    return ok_response(data, request)
+
+
 @router.post("/courses/{course_id}/cover-uploads", status_code=201)
 async def upload_teacher_course_cover(
     course_id: str,
@@ -145,7 +178,7 @@ async def upload_teacher_course_cover(
     cover_file: UploadFile | None = File(default=None),
     file: UploadFile | None = File(default=None),
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     target_upload = cover_file or file
     if not target_upload:
@@ -160,10 +193,32 @@ async def create_course_class(
     body: ClassCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("class:manage")),
 ):
     data = create_class_for_course(db, teacher=teacher, course_id=course_id, name=body.name, term=body.term)
     return ok_response(data, request, status_code=201)
+
+
+@router.patch("/classes/{class_id}")
+async def patch_course_class(
+    class_id: str,
+    body: ClassPatchDTO,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("class:manage")),
+):
+    data = update_course_class(db, teacher=teacher, class_id=class_id, name=body.name, term=body.term)
+    return ok_response(data, request)
+
+
+@router.delete("/classes/{class_id}")
+async def remove_course_class(
+    class_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("class:manage")),
+):
+    return ok_response(delete_course_class(db, teacher=teacher, class_id=class_id), request)
 
 
 @router.get("/courses/{course_id}/students")
@@ -184,7 +239,7 @@ async def import_course_students_endpoint(
     body: StudentRosterImportDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("class:manage")),
 ):
     data = import_course_students_text(
         db,
@@ -206,12 +261,14 @@ async def xlsx_import_course_students_endpoint(
     class_id: str | None = Form(default=None),
     group_name: str = Form(default=""),
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("class:manage")),
 ):
     upload = file or roster_file
     if not upload:
         raise PlatformError("MISSING_ROSTER_FILE", "请上传 .xlsx 或 .csv 学生名单文件", status_code=400)
-    raw_bytes = await upload.read()
+    raw_bytes = await upload.read(MAX_ROSTER_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > MAX_ROSTER_UPLOAD_BYTES:
+        raise PlatformError("ROSTER_FILE_TOO_LARGE", "学生名单表格文件不能超过 20 MB", status_code=413)
     data = import_course_students_tabular(
         db,
         teacher=teacher,
@@ -230,7 +287,7 @@ async def patch_enrollment(
     body: EnrollmentPatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("class:manage")),
 ):
     data = update_student_enrollment(
         db,
@@ -247,7 +304,7 @@ async def delete_enrollment(
     enrollment_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("class:manage")),
 ):
     data = remove_student_enrollment(db, teacher=teacher, enrollment_id=enrollment_id)
     return ok_response(data, request)
@@ -259,7 +316,7 @@ async def upload_video(
     body: VideoUploadDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     data = await upload_video_and_trigger_ai(
         db,
@@ -287,7 +344,7 @@ async def upload_real_video(
     knowledge_points: str = Form(default=""),
     run_inline: bool = Form(default=False),
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     kps = [s.strip() for s in knowledge_points.replace("，", ",").split(",") if s.strip()]
     data = await upload_real_video_file_and_trigger_ai(
@@ -311,7 +368,7 @@ async def init_chunked_video_upload(
     body: ChunkUploadInitDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     data, status_code = init_chunk_video_upload(
         db,
@@ -331,15 +388,24 @@ async def put_video_upload_chunk(
     chunk_index: int,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
+    content_length_hdr = request.headers.get("content-length")
+    if content_length_hdr:
+        try:
+            if int(content_length_hdr) > MAX_SINGLE_CHUNK_BYTES + 1024 * 1024:
+                raise PlatformError("CHUNK_TOO_LARGE", "单个分片大小不能超过 64 MB", status_code=413)
+        except ValueError:
+            pass
     content_type = (request.headers.get("content-type") or "").lower()
     if "multipart/form-data" in content_type:
         form = await request.form()
         target_part = form.get("chunk_file") or form.get("file")
-        raw_bytes = await target_part.read() if hasattr(target_part, "read") else b""
+        raw_bytes = await target_part.read(MAX_SINGLE_CHUNK_BYTES + 1) if hasattr(target_part, "read") else b""
     else:
         raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_SINGLE_CHUNK_BYTES:
+        raise PlatformError("CHUNK_TOO_LARGE", "单个分片大小不能超过 64 MB", status_code=413)
     data = save_chunk_part(
         db,
         teacher=teacher,
@@ -356,7 +422,7 @@ async def finish_chunked_video_upload(
     request: Request,
     body: ChunkUploadCompleteDTO | None = None,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     dto = body or ChunkUploadCompleteDTO()
     data = await complete_chunk_video_upload(
@@ -366,10 +432,46 @@ async def finish_chunked_video_upload(
         title=dto.title,
         knowledge_points=dto.knowledge_points,
         run_inline=dto.run_inline,
+        subtitle_filename=dto.subtitle_filename,
+        subtitle_text=dto.subtitle_text,
         request_id=get_request_id(request),
     )
     loc = f"/api/v1/teacher/videos/{data['video_id']}/job-sync"
     return ok_response(data, request, status_code=202, headers={"Location": loc})
+
+
+@router.patch("/videos/{video_id}")
+async def rename_teacher_video(
+    video_id: str,
+    body: VideoPatchDTO,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("course:manage")),
+):
+    data = await update_course_video(
+        db,
+        teacher=teacher,
+        video_id=video_id,
+        title=body.title,
+        request_id=get_request_id(request),
+    )
+    return ok_response(data, request)
+
+
+@router.delete("/videos/{video_id}")
+async def delete_teacher_video(
+    video_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("course:manage")),
+):
+    data = await delete_course_video(
+        db,
+        teacher=teacher,
+        video_id=video_id,
+        request_id=get_request_id(request),
+    )
+    return ok_response(data, request)
 
 
 @router.post("/videos/{video_id}/job-sync")
@@ -399,7 +501,7 @@ async def create_calibrated_outline_version(
     body: CalibratedOutlineDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("outline:calibrate")),
 ):
     ver = save_calibrated_outline(
         db,
@@ -427,7 +529,7 @@ async def publish_video_outline(
     version_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("outline:calibrate")),
 ):
     ver = await publish_outline_version(
         db,
@@ -456,7 +558,7 @@ async def regenerate_video_chapter_endpoint(
     body: ChapterRegenerateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("outline:calibrate")),
 ):
     data = await regenerate_single_chapter(
         db,
@@ -477,7 +579,7 @@ async def create_course_document(
     body: DocumentUploadDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     doc = await upload_course_document(
         db,
@@ -498,7 +600,7 @@ async def upload_real_document(
     document_file: UploadFile = File(...),
     title: str = Form(default=""),
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     data = await upload_real_document_file(
         db,
@@ -516,7 +618,7 @@ async def delete_teacher_document(
     document_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("course:manage")),
 ):
     data = await delete_course_document(
         db,
@@ -531,15 +633,17 @@ async def delete_teacher_document(
 async def list_course_questions(
     course_id: str,
     request: Request,
+    video_id: str | None = Query(default=None),
     review_status: str | None = Query(default=None),
     knowledge_point: str | None = Query(default=None),
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(get_current_user),
 ):
     items = query_course_questions(
         db,
         teacher=teacher,
         course_id=course_id,
+        video_id=video_id,
         review_status=review_status,
         knowledge_point=knowledge_point,
     )
@@ -552,12 +656,13 @@ async def create_course_manual_question(
     body: QuestionManualCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("question:review")),
 ):
     data = create_manual_question(
         db,
         teacher=teacher,
         course_id=course_id,
+        video_id=body.video_id,
         chapter_id=body.chapter_id,
         question_type=body.question_type,
         stem=body.stem,
@@ -580,12 +685,13 @@ async def trigger_question_generation(
     body: QuestionBatchGenDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("question:review")),
 ):
     created = await generate_questions_for_bank(
         db,
         teacher=teacher,
         course_id=course_id,
+        video_id=body.video_id,
         chapter_ids=body.chapter_ids,
         knowledge_points=body.knowledge_points,
         question_types=body.question_types,
@@ -606,7 +712,7 @@ async def review_or_edit_question(
     body: QuestionReviewPatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("question:review")),
 ):
     data = update_question_review(
         db,
@@ -619,6 +725,7 @@ async def review_or_edit_question(
         difficulty=body.difficulty,
         knowledge_point=body.knowledge_point,
         question_type=body.question_type,
+        video_id=body.video_id,
         chapter_id=body.chapter_id,
         review_status=body.review_status,
     )
@@ -630,52 +737,9 @@ async def delete_question_endpoint(
     question_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("question:review")),
 ):
     return ok_response(delete_course_question(db, teacher=teacher, question_id=question_id), request)
-
-
-@router.get("/courses/{course_id}/exams")
-async def list_course_exams_endpoint(
-    course_id: str,
-    request: Request,
-    db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
-):
-    return ok_response({"items": query_course_exams(db, teacher=teacher, course_id=course_id)}, request)
-
-
-@router.post("/courses/{course_id}/exams", status_code=201)
-async def publish_exam_paper(
-    course_id: str,
-    body: ExamCreateDTO,
-    request: Request,
-    db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
-):
-    data = create_course_exam(
-        db,
-        teacher=teacher,
-        course_id=course_id,
-        title=body.title,
-        question_ids=body.question_ids,
-        time_limit_min=body.time_limit_min,
-        max_attempts=body.max_attempts,
-        target_class_id=body.target_class_id,
-        start_time=body.start_time,
-        end_time=body.end_time,
-    )
-    return ok_response(data, request, status_code=201)
-
-
-@router.delete("/exams/{exam_id}")
-async def delete_exam_endpoint(
-    exam_id: str,
-    request: Request,
-    db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
-):
-    return ok_response(delete_course_exam(db, teacher=teacher, exam_id=exam_id), request)
 
 
 @router.get("/courses/{course_id}/unanswered-questions")
@@ -822,7 +886,7 @@ async def get_teacher_analytics(
     course_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    teacher: User = Depends(require_roles(UserRole.TEACHER, UserRole.ADMIN)),
+    teacher: User = Depends(require_permission("analytics:view")),
 ):
     data = await build_teacher_course_analytics(
         db,

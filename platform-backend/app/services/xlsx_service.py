@@ -89,6 +89,18 @@ def parse_tabular_upload(filename: str, raw_bytes: bytes) -> list[dict[str, str]
     raise PlatformError("UNSUPPORTED_TABULAR_FORMAT", f"不支持的表格文件格式 '{ext}'，请上传 .xlsx 或 .csv", status_code=400)
 
 
+_FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_spreadsheet_cell(val: Any) -> Any:
+    """防御 CSV/Excel 公式注入：对以 =/+/-/@/\\t/\\r 开头的字符串单元格自动前置单引号。"""
+    if val is None:
+        return ""
+    if isinstance(val, str) and val and val[0] in _FORMULA_TRIGGER_PREFIXES:
+        return f"'{val}"
+    return val
+
+
 def build_xlsx_bytes(sheet_name: str, headers: list[str], rows: list[list[Any]]) -> bytes:
     """使用 `openpyxl` 生成标准 `.xlsx` 字节流（可在 Excel / WPS / LibreOffice 直接打开）。"""
     safe_sheet = re.sub(r"[\[\]\*\?/\\:]", "_", (sheet_name or "Sheet1")).strip()[:31] or "Sheet1"
@@ -96,7 +108,7 @@ def build_xlsx_bytes(sheet_name: str, headers: list[str], rows: list[list[Any]])
     ws = wb.active
     ws.title = safe_sheet
 
-    ws.append(list(headers))
+    ws.append([sanitize_spreadsheet_cell(h) for h in headers])
     header_font = Font(name="Calibri", size=11, bold=True)
     header_fill = PatternFill(fill_type="solid", start_color="FFF3F4F6", end_color="FFF3F4F6")
     for cell in ws[1]:
@@ -104,8 +116,17 @@ def build_xlsx_bytes(sheet_name: str, headers: list[str], rows: list[list[Any]])
         cell.fill = header_fill
 
     for row in rows:
-        ws.append(["" if v is None else v for v in row])
+        ws.append([sanitize_spreadsheet_cell(v) for v in row])
 
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def pick_dict_field(row: dict[str, str], aliases: tuple[str, ...]) -> str:
+    """按大小写不敏感的候选列名别名提取首个非空单元格值。"""
+    lowered = {k.strip().lower(): v.strip() for k, v in row.items() if k}
+    for alias in aliases:
+        if alias.lower() in lowered and lowered[alias.lower()]:
+            return lowered[alias.lower()]
+    return ""

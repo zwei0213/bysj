@@ -15,8 +15,8 @@ class AiServiceSettings(BaseSettings):
     """
     AI 助教服务生产级配置中心。
     - `APP_ENV=production` 时强制校验跨服务鉴权密钥与 Webhook 签名密钥强度，杜绝弱口令上线；
-    - 配置了云端大模型 Key 时自动启用「稠密向量 Embedding + BM25 混合检索」与「云端推理/ASR」；
-    - 未配置外部 Key 时自动运行「本地 Faster-Whisper 离线语音识别 + 本地混合检索引擎」。
+    - 配置了云端大模型 Key 时启用「Qdrant 稠密向量 + 稀疏词法双路检索」与「云端推理/ASR」；
+    - 未配置外部 Key 且开启 `ALLOW_LOCAL_FALLBACK=true` 时可回退「本地 Faster-Whisper + 特征哈希混合检索」；生产默认严格要求配置外部大模型 Key。
     """
 
     app_env: Literal["development", "staging", "production"] = "production"
@@ -30,33 +30,43 @@ class AiServiceSettings(BaseSettings):
     ai_ops_key: str = "dev-ops-key-change-in-prod"
     webhook_signing_secret: str = "dev-webhook-hmac-secret-change-in-prod"
 
-    # 文本与向量模型提供方：local | openai（兼容 DeepSeek/通义千问/vLLM/OpenAI）| gemini
-    ai_provider: str = "local"
-    openai_base_url: str = "https://api.openai.com/v1"
+    # 文本与向量模型提供方：默认使用阿里云百炼 (DashScope OpenAI 兼容协议)
+    ai_provider: str = "openai"
+    # 是否允许在未配置外部大模型 API Key 时回退到本地模板生成（仅用于自动化测试/离线基准评估）
+    allow_local_fallback: bool = False
+    openai_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     openai_api_key: str = ""
-    openai_model: str = "gpt-4o-mini"
-    openai_embedding_model: str = "text-embedding-3-small"
-    openai_asr_model: str = "whisper-1"
+    openai_model: str = "qwen-plus"
+    openai_embedding_model: str = "text-embedding-v4"
+    openai_asr_model: str = "paraformer-v2"
+    openai_ocr_model: str = "qwen-vl-ocr"
+    dashscope_api_base: str = "https://dashscope.aliyuncs.com"
+    dashscope_api_key: str = ""
+    dashscope_asr_timeout_seconds: float = 300.0
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     gemini_embedding_model: str = "text-embedding-004"
     llm_timeout_seconds: float = 30.0
 
-    # 可选 Qdrant HTTP 向量检索后端配置（未配置时默认使用 SQLite WAL 本地稠密特征哈希 + BM25 混合检索）
+    # 可选 Qdrant HTTP 向量检索后端配置（未配置时默认使用嵌入式本地 Qdrant 稠密向量 + 稀疏词法双路混合检索）
     qdrant_url: str = ""
     qdrant_api_key: str = ""
     qdrant_collection_prefix: str = "slp_kb"
 
-    # 视频语音识别 (ASR) 策略：auto | openai | gemini | local_whisper
-    asr_provider: str = "auto"
-    whisper_model_size: str = "base"
+    # 视频语音识别 (ASR) 策略：默认使用阿里云百炼 Paraformer-v2 云端语音识别（无需本地 GPU）
+    asr_provider: str = "dashscope"
+    whisper_model_size: str = "small"
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
     hf_endpoint: str = "https://hf-mirror.com"
 
     # 异步长任务最大并发 Worker 数（防止多路长视频同时转写耗尽 CPU/GPU 显存）
     max_concurrent_jobs: int = 2
+
+    # 出站 URL SSRF 防护与媒体流下载大小上限配置
+    allowed_internal_hosts: str = "platform-backend,127.0.0.1:8000,localhost:8000,testserver"
+    max_media_download_mb: int = 10240
 
     # AI 服务独占持久化目录（SQLite WAL 向量切片库、任务队列库、遥测库与模型缓存）
     data_dir: str = str(Path(__file__).resolve().parents[2] / ".ai_runtime_data")

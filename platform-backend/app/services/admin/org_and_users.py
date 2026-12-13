@@ -3,17 +3,27 @@
 from collections import defaultdict
 import csv
 import io
+from pathlib import Path
+import secrets
+import shutil
 from typing import Any
 from sqlalchemy import delete, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from app.core.enums import TeacherApprovalStatus, UserRole
+from app.core.enums import TEACHER_APPROVAL_LABELS, TeacherApprovalStatus, USER_ROLE_LABELS, UserRole
 from app.core.errors import PlatformError, utc_now_iso
 from app.core.security import hash_password, validate_password_strength
 from app.models.entities import ChunkUploadSession, ClassGroup, Course, Enrollment, LearningEvent, Organization, QuizSession, RolePermissionConfig, SupportTicket, TutorMessage, TutorThread, UnansweredQuestion, User, UserNotification, VideoNote, WrongQuestionRecord
 from app.services.audit_helper import record_audit
 from app.services.bootstrap_service import DEFAULT_ROLE_PERMISSIONS
 from app.services.catalog_service import create_user_notification
-from app.services.xlsx_service import parse_tabular_upload
+from app.services.xlsx_service import parse_tabular_upload, pick_dict_field
+
+_IMPORT_ROLE_ALIASES = {
+    "student": UserRole.STUDENT, "学生": UserRole.STUDENT, "学员": UserRole.STUDENT,
+    "teacher": UserRole.TEACHER, "教师": UserRole.TEACHER, "老师": UserRole.TEACHER,
+    "admin": UserRole.ADMIN, "管理员": UserRole.ADMIN,
+}
 
 def query_organizations(db: Session) -> list[dict[str, Any]]:
     orgs = db.scalars(select(Organization).order_by(Organization.created_at.asc())).all()
@@ -31,11 +41,18 @@ def create_org_node(
     org_type: str,
     parent_id: str | None,
 ) -> dict[str, Any]:
-    org = Organization(name=name.strip(), org_type=org_type, parent_id=parent_id or None)
-    db.add(org)
-    db.flush()
-    record_audit(db, actor=admin, action="CREATE_ORG", target_type="organization", target_id=org.id, detail=org.name)
-    db.commit()
+    clean_parent = (parent_id or "").strip() or None
+    if clean_parent and not db.get(Organization, clean_parent):
+        raise PlatformError("ORG_NOT_FOUND", "指定的上级组织节点不存在", status_code=404)
+    org = Organization(name=name.strip(), org_type=org_type, parent_id=clean_parent)
+    try:
+        db.add(org)
+        db.flush()
+        record_audit(db, actor=admin, action="CREATE_ORG", target_type="organization", target_id=org.id, detail=org.name)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("ORG_CONFLICT", "创建组织节点发生数据约束冲突", status_code=400) from exc
     return {"id": org.id, "name": org.name, "org_type": org.org_type, "parent_id": org.parent_id}
 
 
@@ -56,11 +73,18 @@ def update_org_node(
     if org_type is not None:
         org.org_type = org_type
     if parent_id is not None:
-        if parent_id == org.id:
+        clean_parent = parent_id.strip() or None
+        if clean_parent == org.id:
             raise PlatformError("INVALID_PARENT_ORG", "不能将组织自身设为上级节点", status_code=400)
-        org.parent_id = parent_id or None
-    record_audit(db, actor=admin, action="UPDATE_ORG", target_type="organization", target_id=org.id, detail=org.name)
-    db.commit()
+        if clean_parent and not db.get(Organization, clean_parent):
+            raise PlatformError("ORG_NOT_FOUND", "指定的上级组织节点不存在", status_code=404)
+        org.parent_id = clean_parent
+    try:
+        record_audit(db, actor=admin, action="UPDATE_ORG", target_type="organization", target_id=org.id, detail=org.name)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("ORG_CONFLICT", "更新组织节点发生数据约束冲突", status_code=400) from exc
     return {"id": org.id, "name": org.name, "org_type": org.org_type, "parent_id": org.parent_id}
 
 
@@ -129,23 +153,29 @@ def create_managed_user(
     org_id: str | None,
 ) -> dict[str, Any]:
     validate_password_strength(password)
-    if db.scalar(select(User).where(User.username == username.strip())):
+    clean_username = username.strip()
+    if db.scalar(select(User).where(User.username == clean_username)):
         raise PlatformError("USERNAME_CONFLICT", "该用户名已存在", status_code=409)
+    clean_org_id = (org_id or "").strip() or None
     user = User(
-        username=username.strip(),
+        username=clean_username,
         display_name=display_name.strip(),
         email=email.strip(),
         password_hash=hash_password(password),
         role=role,
-        org_id=org_id,
+        org_id=clean_org_id,
         is_active=True,
         teacher_approved=True,
         teacher_status=TeacherApprovalStatus.APPROVED,
     )
-    db.add(user)
-    db.flush()
-    record_audit(db, actor=admin, action="CREATE_USER", target_type="user", target_id=user.id, detail=f"{user.username} ({user.role})")
-    db.commit()
+    try:
+        db.add(user)
+        db.flush()
+        record_audit(db, actor=admin, action="CREATE_USER", target_type="user", target_id=user.id, detail=f"{user.username} ({user.role})")
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("USERNAME_CONFLICT", "该用户名已存在或关联组织无效", status_code=409) from exc
     return {"id": user.id, "username": user.username, "role": user.role}
 
 
@@ -169,40 +199,44 @@ def batch_import_users_from_csv(
         "email": "email", "邮箱": "email",
         "password": "password", "密码": "password", "初始密码": "password",
     }
-    role_aliases = {
-        "student": UserRole.STUDENT, "学生": UserRole.STUDENT, "学员": UserRole.STUDENT,
-        "teacher": UserRole.TEACHER, "教师": UserRole.TEACHER, "老师": UserRole.TEACHER,
-        "admin": UserRole.ADMIN, "管理员": UserRole.ADMIN,
-    }
     start_row = 0
     if rows and rows[0][0].strip().lower() in header_aliases:
         header = [c.strip().lower() for c in rows[0]]
+        mapped_idx: dict[str, int] = {}
         for idx_col, col_name in enumerate(header):
             mapped = header_aliases.get(col_name)
-            if mapped:
-                col_idx[mapped] = idx_col
+            if mapped and mapped not in mapped_idx:
+                mapped_idx[mapped] = idx_col
+        col_idx = mapped_idx
         start_row = 1
 
     def _cell(row: list[str], key: str) -> str:
-        idx = col_idx[key]
-        return row[idx].strip() if idx < len(row) else ""
+        idx = col_idx.get(key)
+        if idx is None or idx >= len(row):
+            return ""
+        return row[idx].strip()
 
+    seen_usernames: set[str] = set()
+    clean_org_id = (org_id or "").strip() or None
     for row in rows[start_row:]:
         uname = _cell(row, "username")
         if not uname:
             continue
         dname = _cell(row, "display_name") or uname
         raw_role = _cell(row, "role").lower()
-        role = role_aliases.get(raw_role, UserRole.STUDENT)
+        role = _IMPORT_ROLE_ALIASES.get(raw_role, UserRole.STUDENT)
         email = _cell(row, "email")
         pwd = _cell(row, "password")
-        if len(pwd) < 8:
-            raise PlatformError("INVALID_IMPORT_PASSWORD", f"账号 '{uname}' 初始密码长度不得少于 8 位", status_code=400)
+        try:
+            validate_password_strength(pwd)
+        except PlatformError as exc:
+            raise PlatformError("INVALID_IMPORT_PASSWORD", f"账号 '{uname}' {exc.message}", status_code=400) from exc
 
-        if db.scalar(select(User).where(User.username == uname)):
+        if uname in seen_usernames or db.scalar(select(User).where(User.username == uname)):
             skipped_usernames.append(uname)
             continue
 
+        seen_usernames.add(uname)
         db.add(
             User(
                 username=uname,
@@ -210,7 +244,7 @@ def batch_import_users_from_csv(
                 email=email,
                 password_hash=hash_password(pwd),
                 role=role,
-                org_id=org_id,
+                org_id=clean_org_id,
                 is_active=True,
                 teacher_approved=True,
                 teacher_status=TeacherApprovalStatus.APPROVED,
@@ -218,29 +252,25 @@ def batch_import_users_from_csv(
         )
         created_usernames.append(uname)
 
-    db.flush()
-    record_audit(
-        db,
-        actor=admin,
-        action="BATCH_IMPORT_USERS",
-        target_type="user",
-        target_id="batch",
-        detail=f"批量导入成功 {len(created_usernames)} 人，跳过已存在 {len(skipped_usernames)} 人",
-    )
-    db.commit()
+    try:
+        db.flush()
+        record_audit(
+            db,
+            actor=admin,
+            action="BATCH_IMPORT_USERS",
+            target_type="user",
+            target_id="batch",
+            detail=f"批量导入成功 {len(created_usernames)} 人，跳过已存在 {len(skipped_usernames)} 人",
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("USERNAME_CONFLICT", "批量导入账号存在用户名冲突，请检查后重试", status_code=409) from exc
     return {
         "created_count": len(created_usernames),
         "skipped_count": len(skipped_usernames),
         "created_usernames": created_usernames,
     }
-
-
-def _pick_col(row: dict[str, str], keys: tuple[str, ...]) -> str:
-    lowered = {k.strip().lower(): v.strip() for k, v in row.items() if k}
-    for key in keys:
-        if key.lower() in lowered and lowered[key.lower()]:
-            return lowered[key.lower()]
-    return ""
 
 
 def batch_import_users_from_tabular(
@@ -251,37 +281,36 @@ def batch_import_users_from_tabular(
     raw_bytes: bytes,
     org_id: str | None = None,
 ) -> dict[str, Any]:
+    """批量导入 Excel/CSV 表格中的师生账号。"""
     parsed = parse_tabular_upload(filename, raw_bytes)
     created_usernames: list[str] = []
     skipped_usernames: list[str] = []
-
-    role_aliases = {
-        "student": UserRole.STUDENT,
-        "学生": UserRole.STUDENT,
-        "学员": UserRole.STUDENT,
-        "teacher": UserRole.TEACHER,
-        "教师": UserRole.TEACHER,
-        "老师": UserRole.TEACHER,
-        "admin": UserRole.ADMIN,
-        "管理员": UserRole.ADMIN,
-    }
+    seen_usernames: set[str] = set()
+    clean_org_id = (org_id or "").strip() or None
 
     for row in parsed:
-        uname = _pick_col(row, ("username", "用户名", "账号", "学号", "工号"))
+        uname = pick_dict_field(row, ("username", "用户名", "账号", "学号", "工号"))
         if not uname:
             continue
-        dname = _pick_col(row, ("display_name", "姓名", "显示名", "name")) or uname
-        raw_role = _pick_col(row, ("role", "角色", "身份")).lower()
-        role = role_aliases.get(raw_role, UserRole.STUDENT)
-        email = _pick_col(row, ("email", "邮箱"))
-        pwd = _pick_col(row, ("password", "密码", "初始密码")) or "Pass#2026Safe"
-        if len(pwd) < 8:
-            raise PlatformError("INVALID_IMPORT_PASSWORD", f"账号 '{uname}' 初始密码长度不得少于 8 位", status_code=400)
+        dname = pick_dict_field(row, ("display_name", "姓名", "显示名", "name")) or uname
+        raw_role = pick_dict_field(row, ("role", "角色", "身份")).lower()
+        role = _IMPORT_ROLE_ALIASES.get(raw_role, UserRole.STUDENT)
+        email = pick_dict_field(row, ("email", "邮箱"))
+        raw_pwd = pick_dict_field(row, ("password", "密码", "初始密码"))
+        if raw_pwd:
+            try:
+                validate_password_strength(raw_pwd)
+            except PlatformError as exc:
+                raise PlatformError("INVALID_IMPORT_PASSWORD", f"账号 '{uname}' {exc.message}", status_code=400) from exc
+            pwd = raw_pwd
+        else:
+            pwd = f"Slp@{secrets.token_urlsafe(9)}"
 
-        if db.scalar(select(User).where(User.username == uname)):
+        if uname in seen_usernames or db.scalar(select(User).where(User.username == uname)):
             skipped_usernames.append(uname)
             continue
 
+        seen_usernames.add(uname)
         db.add(
             User(
                 username=uname,
@@ -289,7 +318,7 @@ def batch_import_users_from_tabular(
                 email=email,
                 password_hash=hash_password(pwd),
                 role=role,
-                org_id=org_id,
+                org_id=clean_org_id,
                 is_active=True,
                 teacher_approved=True,
                 teacher_status=TeacherApprovalStatus.APPROVED,
@@ -297,16 +326,20 @@ def batch_import_users_from_tabular(
         )
         created_usernames.append(uname)
 
-    db.flush()
-    record_audit(
-        db,
-        actor=admin,
-        action="XLSX_IMPORT_USERS",
-        target_type="user",
-        target_id="batch",
-        detail=f"表格导入 ({filename}) 成功 {len(created_usernames)} 人，跳过已存在 {len(skipped_usernames)} 人",
-    )
-    db.commit()
+    try:
+        db.flush()
+        record_audit(
+            db,
+            actor=admin,
+            action="XLSX_IMPORT_USERS",
+            target_type="user",
+            target_id="batch",
+            detail=f"表格导入 ({filename}) 成功 {len(created_usernames)} 人，跳过已存在 {len(skipped_usernames)} 人",
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise PlatformError("USERNAME_CONFLICT", "表格导入账号存在用户名冲突，请检查后重试", status_code=409) from exc
     return {
         "created_count": len(created_usernames),
         "skipped_count": len(skipped_usernames),
@@ -333,6 +366,12 @@ def update_managed_user(
     if not target:
         raise PlatformError("USER_NOT_FOUND", "用户不存在", status_code=404)
 
+    if target.id == admin.id:
+        if is_active is False:
+            raise PlatformError("CANNOT_DEACTIVATE_SELF", "不能停用当前登录的管理员自身账号", status_code=400)
+        if role is not None and role != UserRole.ADMIN:
+            raise PlatformError("CANNOT_DOWNGRADE_SELF", "不能降级当前登录的管理员自身角色", status_code=400)
+
     prev_status = target.teacher_status
     prev_approved = target.teacher_approved
 
@@ -341,7 +380,10 @@ def update_managed_user(
     if email is not None:
         target.email = email.strip()
     if org_id is not None:
-        target.org_id = org_id or None
+        clean_org = org_id.strip() or None
+        if clean_org and not db.get(Organization, clean_org):
+            raise PlatformError("ORG_NOT_FOUND", "指定的组织节点不存在", status_code=404)
+        target.org_id = clean_org
     if role is not None:
         target.role = role
     if is_active is not None:
@@ -396,7 +438,11 @@ def update_managed_user(
         action="UPDATE_USER_ACCESS",
         target_type="user",
         target_id=target.id,
-        detail=f"role={target.role}, active={target.is_active}, teacher_status={target.teacher_status}",
+        detail=(
+            f"角色={USER_ROLE_LABELS.get(target.role, target.role)}, "
+            f"启用状态={'正常' if target.is_active else '已停用'}, "
+            f"教师审核={TEACHER_APPROVAL_LABELS.get(target.teacher_status, target.teacher_status)}"
+        ),
     )
     db.commit()
     return {
@@ -430,6 +476,11 @@ def delete_managed_user(db: Session, *, admin: User, user_id: str) -> dict[str, 
     db.execute(delete(WrongQuestionRecord).where(WrongQuestionRecord.user_id == target.id))
     db.execute(delete(QuizSession).where(QuizSession.user_id == target.id))
     db.execute(delete(UnansweredQuestion).where(UnansweredQuestion.student_id == target.id))
+    user_chunk_dirs = [
+        Path(s.temp_dir)
+        for s in db.scalars(select(ChunkUploadSession).where(ChunkUploadSession.user_id == target.id)).all()
+        if s.temp_dir
+    ]
     db.execute(delete(ChunkUploadSession).where(ChunkUploadSession.user_id == target.id))
 
     thread_ids = list(db.scalars(select(TutorThread.id).where(TutorThread.user_id == target.id)).all())
@@ -442,14 +493,33 @@ def delete_managed_user(db: Session, *, admin: User, user_id: str) -> dict[str, 
     db.delete(target)
     record_audit(db, actor=admin, action="DELETE_USER", target_type="user", target_id=user_id, detail=f"删除账号 {uname}")
     db.commit()
+    for c_dir in user_chunk_dirs:
+        shutil.rmtree(c_dir, ignore_errors=True)
     return {"deleted": True, "id": user_id}
+
+
+_KNOWN_PERMISSION_KEYS: frozenset[str] = frozenset(
+    {k for perms in DEFAULT_ROLE_PERMISSIONS.values() for k in perms.keys()}
+)
+_PROTECTED_ADMIN_KEYS: frozenset[str] = frozenset({"admin:users", "admin:governance"})
 
 
 def get_permissions_matrix(db: Session) -> dict[str, Any]:
     rows = list(db.scalars(select(RolePermissionConfig)).all())
-    by_role = {r.role: dict(r.permissions_json or {}) for r in rows}
+    stored_by_role = {r.role: dict(r.permissions_json or {}) for r in rows}
+    by_role: dict[str, dict[str, bool]] = {}
     for role_key, defaults in DEFAULT_ROLE_PERMISSIONS.items():
-        by_role.setdefault(str(role_key), dict(defaults))
+        r_str = str(role_key)
+        merged: dict[str, bool] = {}
+        stored = stored_by_role.get(r_str, {})
+        for k in sorted(_KNOWN_PERMISSION_KEYS):
+            if k in stored:
+                merged[k] = bool(stored[k])
+            elif k in defaults:
+                merged[k] = bool(defaults[k])
+            else:
+                merged[k] = (r_str == UserRole.ADMIN) or (not k.startswith("admin:"))
+        by_role[r_str] = merged
     items = [
         {"role": role_name, "permissions": perms}
         for role_name, perms in by_role.items()
@@ -464,26 +534,50 @@ def update_permissions_matrix(
     roles: dict[str, dict[str, Any]] | None = None,
     items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    merged_updates: dict[str, dict[str, Any]] = {}
+    merged_updates: dict[str, dict[str, bool]] = {}
     if roles:
         for rk, pv in roles.items():
             if isinstance(pv, dict):
-                merged_updates[str(rk)] = pv
+                merged_updates[str(rk)] = {str(k): bool(v) for k, v in pv.items()}
     if items:
         for entry in items:
             rk = str(entry.get("role", "")).strip()
             pv = entry.get("permissions")
             if rk and isinstance(pv, dict):
-                merged_updates[rk] = pv
+                merged_updates[rk] = {str(k): bool(v) for k, v in pv.items()}
+
+    valid_roles = {str(UserRole.STUDENT), str(UserRole.TEACHER), str(UserRole.ADMIN)}
+    for role_name, perm_dict in merged_updates.items():
+        if role_name not in valid_roles:
+            raise PlatformError("INVALID_ROLE", f"不支持的角色名: {role_name}", status_code=400)
+        unknown_keys = [k for k in perm_dict if k not in _KNOWN_PERMISSION_KEYS]
+        if unknown_keys:
+            raise PlatformError(
+                "INVALID_PERMISSION_KEY",
+                f"包含未定义的系统权限键: {', '.join(unknown_keys)}",
+                status_code=400,
+            )
+        if role_name == str(UserRole.ADMIN):
+            for pk in _PROTECTED_ADMIN_KEYS:
+                if pk in perm_dict and not perm_dict[pk]:
+                    raise PlatformError(
+                        "CANNOT_DISABLE_ADMIN_CORE_PERMISSION",
+                        f"禁止关闭管理员核心治理权限 ({pk})，避免全站自锁",
+                        status_code=400,
+                    )
 
     now = utc_now_iso()
     for role_name, perm_dict in merged_updates.items():
         cfg = db.get(RolePermissionConfig, role_name)
         if not cfg:
-            cfg = RolePermissionConfig(role=role_name, permissions_json=perm_dict, updated_at=now)
+            base = dict(DEFAULT_ROLE_PERMISSIONS.get(role_name, {}))
+            base.update(perm_dict)
+            cfg = RolePermissionConfig(role=role_name, permissions_json=base, updated_at=now)
             db.add(cfg)
         else:
-            cfg.permissions_json = perm_dict
+            updated = dict(cfg.permissions_json or {})
+            updated.update(perm_dict)
+            cfg.permissions_json = updated
             cfg.updated_at = now
 
     record_audit(

@@ -51,6 +51,29 @@ def _make_minimal_pdf_with_text(text_ascii: str) -> bytes:
     return buf.getvalue()
 
 
+def _make_scanned_image_pdf_bytes(text_ascii: str) -> bytes:
+    """构造纯图片扫描版 PDF（无文字层），验证本地 RapidOCR 模型识别能力。"""
+    import pymupdf
+    from PIL import Image, ImageDraw, ImageFont
+
+    img = Image.new("RGB", (900, 180), "white")
+    draw = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("arial.ttf", 36)
+    except Exception:
+        font = ImageFont.load_default()
+    draw.text((30, 60), text_ascii, fill="black", font=font)
+    img_buf = io.BytesIO()
+    img.save(img_buf, format="PNG")
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=900, height=180)
+    page.insert_image(page.rect, stream=img_buf.getvalue())
+    out = doc.tobytes()
+    doc.close()
+    return out
+
+
 def _make_docx_bytes(paragraph_text: str) -> bytes:
     doc = docx.Document()
     doc.add_heading("智能学习真实 Word 讲义", level=1)
@@ -110,6 +133,10 @@ def _setup_apps(tmp_path: Path):
     ai_cfg.settings.ai_service_key = PROD_SVC_KEY
     ai_cfg.settings.ai_ops_key = PROD_OPS_KEY
     ai_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
+    ai_cfg.settings.ai_provider = "local"
+    ai_cfg.settings.openai_api_key = ""
+    ai_cfg.settings.gemini_api_key = ""
+    ai_cfg.settings.allow_local_fallback = True
     ai_cfg.settings.data_dir = str(tmp_path / "ai_data")
 
     ai_asr_mod = importlib.import_module("app.providers.asr_provider")
@@ -202,6 +229,26 @@ def test_real_pdf_docx_mp4_upload_and_http206_range_streaming(tmp_path: Path):
         assert pdf_data["file_format"] == "pdf"
         assert pdf_data["extracted_chars"] > 30
         assert client.get(pdf_data["file_url"]).status_code == 200
+
+        # 1b. 上传纯图片扫描版 PDF（无文字层），检验本地 RapidOCR 离线识别提取
+        scanned_pdf_bytes = _make_scanned_image_pdf_bytes("Attention Is All You Need 2026")
+        up_scan = client.post(
+            f"/api/v1/teacher/courses/{course_id}/document-uploads",
+            headers=tea_h,
+            data={"title": "Scanned Attention Paper.pdf"},
+            files={"document_file": ("scanned.pdf", scanned_pdf_bytes, "application/pdf")},
+        )
+        assert up_scan.status_code == 201, up_scan.text
+        scan_data = up_scan.json()["data"]
+        assert scan_data["file_format"] == "pdf"
+        assert scan_data["extracted_chars"] >= 15
+        ask_scan = client.post(
+            f"/api/v1/courses/{course_id}/tutor-threads",
+            headers=stu_h,
+            json={"question": "Attention Is All You Need"},
+        )
+        assert ask_scan.status_code == 201
+        assert ask_scan.json()["data"]["assistant_message"]["needs_teacher_review"] is False
 
         # 2. 上传真实 Word (.docx) 实验指导书并验证 RAG 问答引用
         docx_bytes = _make_docx_bytes(

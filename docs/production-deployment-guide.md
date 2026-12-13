@@ -48,7 +48,17 @@ python3 scripts/init-prod-env.py \
 
 编辑根目录 `.env`，接入企业采购的大模型服务（若留空则自动启用内置离线混合检索与本地 `Faster-Whisper`）：
 
-- **接入 OpenAI / DeepSeek / 通义千问 DashScope / 私有化 vLLM（OpenAI 兼容协议）**：
+- **接入阿里云百炼 DashScope（国内无显卡服务器默认推荐，单 Key 打通对话 + 向量 + Paraformer-v2 语音识别）**：
+  ```ini
+  AI_PROVIDER=openai
+  OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+  OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
+  OPENAI_MODEL=qwen-plus
+  OPENAI_EMBEDDING_MODEL=text-embedding-v4
+  OPENAI_ASR_MODEL=paraformer-v2
+  ASR_PROVIDER=dashscope
+  ```
+- **接入 OpenAI / DeepSeek / 硅基流动 / 私有化 vLLM（OpenAI 兼容协议）**：
   ```ini
   AI_PROVIDER=openai
   OPENAI_BASE_URL=https://api.openai.com/v1

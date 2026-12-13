@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
 
@@ -12,11 +13,13 @@ class ChapterizerStrategy(Protocol):
 
 
 class KnowledgeRagStrategy(Protocol):
-    """课程级隔离 RAG 助教问答策略接口（V2 可升级为方向 C 多步推理 RSI 智能体）。"""
+    """课程级隔离 RAG 助教问答策略接口。"""
 
     strategy_name: str
 
     async def generate_reply(self, payload: dict[str, Any]) -> dict[str, Any]: ...
+
+    async def stream_reply(self, payload: dict[str, Any]) -> AsyncIterator[dict[str, Any]]: ...
 
 
 class AssessmentGeneratorStrategy(Protocol):

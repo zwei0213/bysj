@@ -1,18 +1,20 @@
 """管理端六大治理域 HTTP 路由层（薄控制器，全部数据库与代理逻辑委托至 admin_service 与 ai_client）。"""
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
 from app.core.database import get_db
-from app.core.enums import UserRole
-from app.core.errors import get_request_id, ok_response
+from app.core.enums import OutlineStatus, UserRole
+from app.core.errors import PlatformError, get_request_id, ok_response
 from app.core.rate_limit import get_role_ai_rate_limits, update_role_ai_rate_limits
-from app.core.security import require_roles
-from app.models.entities import User
+from app.core.security import require_permission, require_roles
+from app.models.entities import User, VideoResource
 from app.schemas.admin import (
     AdminRetryDTO,
     AdminRuntimePatchDTO,
     AnnouncementCreateDTO,
+    AnnouncementPatchDTO,
     BatchClassAssignDTO,
     BatchUserImportDTO,
     CategoryCreateDTO,
@@ -45,20 +47,22 @@ from app.services.admin_service import (
     delete_category,
     delete_managed_user,
     delete_org_node,
+    delete_sample_item,
     delete_system_announcement,
     draw_spot_check_candidates,
     export_platform_report_csv,
     export_platform_report_xlsx,
     get_permissions_matrix,
     list_admin_ai_jobs,
+    list_dropout_warning_students,
     list_merged_ai_indexes,
+    list_quality_samples_with_summary,
     list_recent_audit_logs,
     query_all_announcements,
     query_all_categories,
     query_all_courses_for_governance,
     query_course_resources_for_admin,
     query_organizations,
-    query_quality_samples,
     query_support_tickets,
     query_users,
     resolve_sample_item,
@@ -68,9 +72,12 @@ from app.services.admin_service import (
     update_managed_user,
     update_org_node,
     update_permissions_matrix,
+    update_system_announcement,
     update_ticket_status,
 )
 from app.services.audit_helper import record_audit
+
+MAX_ADMIN_TABULAR_BYTES = 20 * 1024 * 1024
 
 router = APIRouter(
     prefix="/api/v1/admin",
@@ -82,12 +89,23 @@ router = APIRouter(
 # ============================================================
 # 域 5：平台总览看板与多维报表导出 (.csv / .xlsx)
 # ============================================================
-@router.get("/overview")
+@router.get("/overview", dependencies=[Depends(require_permission("admin:reports"))])
 async def get_admin_overview(request: Request, db: Session = Depends(get_db)):
     return ok_response(await build_admin_overview(db, request_id=get_request_id(request)), request)
 
 
-@router.get("/reports/courses.csv")
+@router.get("/dropout-warnings", dependencies=[Depends(require_permission("admin:reports"))])
+async def get_dropout_warnings(
+    request: Request,
+    course_id: str | None = Query(default=None),
+    class_id: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    items = list_dropout_warning_students(db, course_id=course_id, class_id=class_id)
+    return ok_response({"items": items}, request)
+
+
+@router.get("/reports/courses.csv", dependencies=[Depends(require_permission("admin:reports"))])
 async def download_courses_report_csv(
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
@@ -109,7 +127,7 @@ async def download_courses_report_csv(
     )
 
 
-@router.get("/reports/courses.xlsx")
+@router.get("/reports/courses.xlsx", dependencies=[Depends(require_permission("admin:reports"))])
 async def download_courses_report_xlsx(
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
@@ -134,7 +152,7 @@ async def download_courses_report_xlsx(
 # ============================================================
 # 域 1：组织架构、账号管理、XLSX 批量导入、权限矩阵与批量分班
 # ============================================================
-@router.get("/organizations")
+@router.get("/organizations", dependencies=[Depends(require_permission("admin:users"))])
 async def list_organizations(request: Request, db: Session = Depends(get_db)):
     return ok_response({"items": query_organizations(db)}, request)
 
@@ -144,7 +162,7 @@ async def create_organization(
     body: OrgCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     data = create_org_node(db, admin=admin, name=body.name, org_type=body.org_type, parent_id=body.parent_id)
     return ok_response(data, request, status_code=201)
@@ -156,7 +174,7 @@ async def patch_organization(
     body: OrgPatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     data = update_org_node(
         db,
@@ -174,12 +192,12 @@ async def delete_organization(
     org_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     return ok_response(delete_org_node(db, admin=admin, org_id=org_id), request)
 
 
-@router.get("/users")
+@router.get("/users", dependencies=[Depends(require_permission("admin:users"))])
 async def list_users(
     request: Request,
     role: str | None = Query(default=None),
@@ -194,7 +212,7 @@ async def create_user_account(
     body: UserCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     data = create_managed_user(
         db,
@@ -214,7 +232,7 @@ async def batch_import_users(
     body: BatchUserImportDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     data = batch_import_users_from_csv(db, admin=admin, csv_text=body.csv_text, org_id=body.org_id)
     return ok_response(data, request, status_code=201)
@@ -226,9 +244,11 @@ async def xlsx_import_users(
     file: UploadFile = File(...),
     org_id: str | None = Form(default=None),
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
-    raw_bytes = await file.read()
+    raw_bytes = await file.read(MAX_ADMIN_TABULAR_BYTES + 1)
+    if len(raw_bytes) > MAX_ADMIN_TABULAR_BYTES:
+        raise PlatformError("FILE_TOO_LARGE", "上传的用户表格文件不能超过 20 MB", status_code=413)
     data = batch_import_users_from_tabular(
         db,
         admin=admin,
@@ -245,7 +265,7 @@ async def update_user_account(
     body: UserPatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     data = update_managed_user(
         db,
@@ -269,12 +289,12 @@ async def delete_user_account(
     user_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     return ok_response(delete_managed_user(db, admin=admin, user_id=user_id), request)
 
 
-@router.get("/permissions-matrix")
+@router.get("/permissions-matrix", dependencies=[Depends(require_permission("admin:users"))])
 async def get_admin_permissions_matrix(request: Request, db: Session = Depends(get_db)):
     return ok_response(get_permissions_matrix(db), request)
 
@@ -284,7 +304,7 @@ async def put_admin_permissions_matrix(
     body: PermissionsMatrixPutDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     data = update_permissions_matrix(db, admin=admin, roles=body.roles, items=body.items)
     return ok_response(data, request)
@@ -295,7 +315,7 @@ async def admin_batch_assign_classes(
     body: BatchClassAssignDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:users")),
 ):
     data = batch_assign_students_to_class(
         db,
@@ -312,7 +332,7 @@ async def admin_batch_assign_classes(
 # ============================================================
 # 域 2：课程审核上下架、分类目录、资源审查与合规下架、过期清理
 # ============================================================
-@router.get("/categories")
+@router.get("/categories", dependencies=[Depends(require_permission("admin:governance"))])
 async def list_admin_categories(request: Request, db: Session = Depends(get_db)):
     return ok_response({"items": query_all_categories(db)}, request)
 
@@ -322,7 +342,7 @@ async def create_admin_category(
     body: CategoryCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     data = create_category(
         db,
@@ -341,7 +361,7 @@ async def patch_admin_category(
     body: CategoryPatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     data = update_category(
         db,
@@ -360,12 +380,12 @@ async def delete_admin_category(
     cat_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     return ok_response(delete_category(db, admin=admin, cat_id=cat_id), request)
 
 
-@router.get("/courses")
+@router.get("/courses", dependencies=[Depends(require_permission("admin:governance"))])
 async def list_all_courses_for_governance(request: Request, db: Session = Depends(get_db)):
     return ok_response({"items": query_all_courses_for_governance(db)}, request)
 
@@ -376,7 +396,7 @@ async def review_or_govern_course(
     body: CourseGovernancePatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     data = apply_course_governance(
         db,
@@ -391,7 +411,7 @@ async def review_or_govern_course(
     return ok_response(data, request)
 
 
-@router.get("/courses/{course_id}/resources")
+@router.get("/courses/{course_id}/resources", dependencies=[Depends(require_permission("admin:governance"))])
 async def inspect_course_resources(course_id: str, request: Request, db: Session = Depends(get_db)):
     return ok_response(query_course_resources_for_admin(db, course_id=course_id), request)
 
@@ -400,7 +420,7 @@ async def inspect_course_resources(course_id: str, request: Request, db: Session
 async def admin_cleanup_expired_courses(
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     return ok_response(cleanup_expired_courses(db, admin=admin), request)
 
@@ -411,7 +431,7 @@ async def admin_takedown_document(
     request: Request,
     body: TakedownDTO | None = None,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     reason = body.reason if body else "敏感或版权合规处置下架"
     doc = await takedown_course_document(
@@ -421,7 +441,14 @@ async def admin_takedown_document(
         reason=reason,
         request_id=get_request_id(request),
     )
-    return ok_response({"id": doc.id, "index_status": doc.index_status}, request)
+    return ok_response(
+        {
+            "id": doc.id,
+            "index_status": doc.index_status,
+            "ai_vector_cleanup_degraded": bool(getattr(doc, "_ai_vector_cleanup_degraded", False)),
+        },
+        request,
+    )
 
 
 @router.post("/videos/{video_id}/takedown")
@@ -430,7 +457,7 @@ async def admin_takedown_video(
     request: Request,
     body: TakedownDTO | None = None,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     reason = body.reason if body else "敏感或版权合规处置下架"
     data = await takedown_course_video(
@@ -446,7 +473,7 @@ async def admin_takedown_video(
 # ============================================================
 # 域 3：AI 生产任务监控与全课程索引状态
 # ============================================================
-@router.get("/ai-jobs")
+@router.get("/ai-jobs", dependencies=[Depends(require_permission("admin:ai_ops"))])
 async def list_ai_jobs(
     request: Request,
     status: str | None = Query(default=None),
@@ -470,19 +497,22 @@ async def retry_ai_job(
     request: Request,
     body: AdminRetryDTO | None = None,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:ai_ops")),
 ):
     job = await ai_client.ops_retry_job(
         job_id,
         run_inline=False if body is None else body.run_inline,
         request_id=get_request_id(request),
     )
+    video = db.scalar(select(VideoResource).where(VideoResource.ai_job_id == job_id))
+    if video and video.outline_status == OutlineStatus.FAILED and job.get("status") in ("queued", "running"):
+        video.outline_status = OutlineStatus.PROCESSING
     record_audit(db, actor=admin, action="RETRY_AI_JOB", target_type="ai_job", target_id=job_id, detail=f"重试后状态: {job.get('status')}")
     db.commit()
     return ok_response(job, request, status_code=202, headers={"Location": f"/api/v1/admin/ai-jobs"})
 
 
-@router.get("/ai-indexes")
+@router.get("/ai-indexes", dependencies=[Depends(require_permission("admin:ai_ops"))])
 async def list_ai_indexes(request: Request, db: Session = Depends(get_db)):
     return ok_response(await list_merged_ai_indexes(db, request_id=get_request_id(request)), request)
 
@@ -493,7 +523,7 @@ async def rebuild_ai_index(
     request: Request,
     body: AdminRetryDTO | None = None,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:ai_ops")),
 ):
     job = await ai_client.ops_rebuild_index(
         course_id,
@@ -508,12 +538,26 @@ async def rebuild_ai_index(
 # ============================================================
 # 域 4：AI 质量随机抽检、问题样本队列处置与运行时配置热更新
 # ============================================================
-@router.get("/feedback-samples")
-async def list_quality_samples(request: Request, db: Session = Depends(get_db)):
-    return ok_response({"items": query_quality_samples(db)}, request)
+@router.get("/feedback-samples", dependencies=[Depends(require_permission("admin:quality"))])
+async def list_quality_samples(
+    request: Request,
+    status: str | None = Query(default=None),
+    course_id: str | None = Query(default=None),
+    sample_type: str | None = Query(default=None),
+    source_reason: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    data = list_quality_samples_with_summary(
+        db,
+        status=status,
+        course_id=course_id,
+        sample_type=sample_type,
+        source_reason=source_reason,
+    )
+    return ok_response(data, request)
 
 
-@router.post("/spot-checks/draw")
+@router.post("/spot-checks/draw", dependencies=[Depends(require_permission("admin:quality"))])
 async def draw_spot_checks(
     body: SpotCheckDrawDTO,
     request: Request,
@@ -534,7 +578,7 @@ async def create_spot_check_sample(
     body: SpotCheckCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:quality")),
 ):
     data = await create_spot_check(
         db,
@@ -544,6 +588,7 @@ async def create_spot_check_sample(
         input_text=body.input_text,
         model_output=body.model_output,
         admin_note=body.admin_note,
+        corrected_output=body.corrected_output,
         message_id=body.message_id,
         request_id=get_request_id(request),
     )
@@ -556,7 +601,7 @@ async def resolve_quality_sample(
     body: SampleResolutionDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:quality")),
 ):
     data = await resolve_sample_item(
         db,
@@ -570,7 +615,23 @@ async def resolve_quality_sample(
     return ok_response(data, request)
 
 
-@router.get("/ai-runtime-config")
+@router.delete("/feedback-samples/{sample_id}")
+async def remove_quality_sample(
+    sample_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_permission("admin:quality")),
+):
+    data = await delete_sample_item(
+        db,
+        admin=admin,
+        sample_id=sample_id,
+        request_id=get_request_id(request),
+    )
+    return ok_response(data, request)
+
+
+@router.get("/ai-runtime-config", dependencies=[Depends(require_permission("admin:quality"))])
 async def get_ai_runtime_config(request: Request):
     cfg = await ai_client.ops_get_runtime_config(request_id=get_request_id(request))
     if isinstance(cfg.get("rate_limit_per_minute"), dict):
@@ -585,15 +646,21 @@ async def patch_ai_runtime_config(
     body: AdminRuntimePatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:quality")),
 ):
     patch_dict = body.model_dump(exclude_none=True)
-    if body.rate_limit_per_minute:
-        update_role_ai_rate_limits(body.rate_limit_per_minute)
     updated = await ai_client.ops_patch_runtime_config(
         patch_dict,
         request_id=get_request_id(request),
     )
+    if updated.get("degraded"):
+        raise PlatformError(
+            "AI_SERVICE_UNAVAILABLE",
+            f"AI 服务运行时配置同步失败：{updated.get('error') or '请检查 AI 服务连通性与配置格式'}",
+            status_code=502,
+        )
+    if body.rate_limit_per_minute:
+        update_role_ai_rate_limits(body.rate_limit_per_minute)
     updated.setdefault("rate_limit_per_minute", get_role_ai_rate_limits())
     record_audit(
         db,
@@ -620,7 +687,7 @@ async def publish_announcement(
     body: AnnouncementCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     data = create_system_announcement(
         db,
@@ -632,17 +699,37 @@ async def publish_announcement(
     return ok_response(data, request, status_code=201)
 
 
+@router.patch("/announcements/{ann_id}")
+async def patch_admin_announcement(
+    ann_id: str,
+    body: AnnouncementPatchDTO,
+    request: Request,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_permission("admin:governance")),
+):
+    data = update_system_announcement(
+        db,
+        admin=admin,
+        ann_id=ann_id,
+        title=body.title,
+        content=body.content,
+        target_role=body.target_role,
+        is_active=body.is_active,
+    )
+    return ok_response(data, request)
+
+
 @router.delete("/announcements/{ann_id}")
 async def delete_admin_announcement(
     ann_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     return ok_response(delete_system_announcement(db, admin=admin, ann_id=ann_id), request)
 
 
-@router.get("/tickets")
+@router.get("/tickets", dependencies=[Depends(require_permission("admin:governance"))])
 async def list_support_tickets(request: Request, db: Session = Depends(get_db)):
     return ok_response({"items": query_support_tickets(db)}, request)
 
@@ -653,7 +740,7 @@ async def update_support_ticket(
     body: TicketPatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    admin: User = Depends(require_permission("admin:governance")),
 ):
     data = update_ticket_status(
         db,
@@ -667,7 +754,7 @@ async def update_support_ticket(
     return ok_response(data, request)
 
 
-@router.get("/audit-logs")
+@router.get("/audit-logs", dependencies=[Depends(require_permission("admin:audit"))])
 async def get_audit_logs(
     request: Request,
     actor_role: str | None = Query(default=None),
@@ -690,7 +777,7 @@ async def get_audit_logs(
     return ok_response({"items": items}, request)
 
 
-@router.get("/system-status")
+@router.get("/system-status", dependencies=[Depends(require_permission("admin:audit"))])
 async def get_admin_system_status(request: Request, db: Session = Depends(get_db)):
     data = await build_system_status_panorama(db, request_id=get_request_id(request))
     return ok_response(data, request)

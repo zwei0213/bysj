@@ -4,12 +4,13 @@ import { adminApi } from '../../../api/modules/admin'
 import {
   formatStatus,
   formatRole,
-  formatDialect,
-  formatProvider,
-  formatStrategyKey,
-  formatStrategyName,
   formatAuditAction,
   formatTargetType,
+  formatProvider,
+  formatDialect,
+  formatStrategyKey,
+  formatStrategyName,
+  formatLocalDateTime,
 } from '../../../utils/labels'
 
 const props = defineProps({
@@ -18,13 +19,23 @@ const props = defineProps({
 })
 const emit = defineEmits(['notify', 'refresh'])
 
-// 1. 系统运行健康状态探针
+// 1. 公告管理（含目标角色下拉框 + 编辑 + 历史公告撤回删除）
+const newAnn = ref({ title: '', content: '', target_role: 'all' })
+const announcements = ref([])
+const editingAnnId = ref('')
+const editAnnForm = ref({ title: '', content: '', target_role: 'all', is_active: true })
+
+// 2. 系统运行状态全景
 const systemStatus = ref(null)
 const loadingStatus = ref(false)
 
-// 2. 公告管理（含目标角色下拉框 + 历史公告撤回删除）
-const newAnn = ref({ title: '', content: '', target_role: 'all' })
-const announcements = ref([])
+const aiHealth = computed(() => systemStatus.value?.ai_service?.health || systemStatus.value?.ai_service || {})
+const aiStatus = computed(() => {
+  const aiSvc = systemStatus.value?.ai_service
+  if (!aiSvc) return 'degraded'
+  if (aiSvc.reachable === false) return 'unhealthy'
+  return aiHealth.value?.status || 'degraded'
+})
 
 // 3. 工单分派处理与回复
 const localTickets = ref([])
@@ -161,26 +172,6 @@ const displayedAuditLogs = computed(() => {
   })
 })
 
-const activeStrategyPairs = computed(() => {
-  const map =
-    systemStatus.value?.ai_service?.health?.active_strategies ||
-    systemStatus.value?.ai_service?.active_strategies ||
-    systemStatus.value?.active_strategies ||
-    {}
-  return Object.entries(map)
-})
-
-async function loadSystemStatus() {
-  loadingStatus.value = true
-  try {
-    systemStatus.value = await adminApi.fetchSystemStatus()
-  } catch {
-    systemStatus.value = null
-  } finally {
-    loadingStatus.value = false
-  }
-}
-
 async function loadAnnouncements() {
   try {
     const res = await adminApi.fetchAnnouncements()
@@ -190,12 +181,23 @@ async function loadAnnouncements() {
   }
 }
 
+async function loadSystemStatus() {
+  loadingStatus.value = true
+  try {
+    systemStatus.value = await adminApi.fetchSystemStatus()
+  } catch (err) {
+    emit('notify', `加载系统状态失败：${err.message}`)
+  } finally {
+    loadingStatus.value = false
+  }
+}
+
 onMounted(() => {
-  loadSystemStatus()
   loadAnnouncements()
+  loadSystemStatus()
 })
 
-// ---------------- 公告发布与撤回 ----------------
+// ---------------- 公告发布、编辑与撤回 ----------------
 function roleTargetLabel(r) {
   if (r === 'student') return '仅学生可见'
   if (r === 'teacher') return '仅授课教师可见'
@@ -204,34 +206,73 @@ function roleTargetLabel(r) {
 
 async function publishAnnouncement() {
   if (!newAnn.value.title.trim() || !newAnn.value.content.trim()) return
-  await adminApi.publishAnnouncement({
-    title: newAnn.value.title.trim(),
-    content: newAnn.value.content.trim(),
-    target_role: newAnn.value.target_role,
-  })
-  newAnn.value = { title: '', content: '', target_role: 'all' }
-  emit('notify', '系统公告已推送发布。')
-  await loadAnnouncements()
-  emit('refresh')
+  try {
+    await adminApi.publishAnnouncement({
+      title: newAnn.value.title.trim(),
+      content: newAnn.value.content.trim(),
+      target_role: newAnn.value.target_role,
+    })
+    newAnn.value = { title: '', content: '', target_role: 'all' }
+    emit('notify', '系统公告已推送发布。')
+    await loadAnnouncements()
+    emit('refresh')
+  } catch (err) {
+    emit('notify', `发布公告失败：${err.message}`)
+  }
+}
+
+function startEditAnn(ann) {
+  editingAnnId.value = ann.id
+  editAnnForm.value = {
+    title: ann.title,
+    content: ann.content,
+    target_role: ann.target_role || 'all',
+    is_active: ann.is_active !== false,
+  }
+}
+
+async function saveEditAnn(ann) {
+  try {
+    await adminApi.patchAnnouncement(ann.id, {
+      title: editAnnForm.value.title.trim(),
+      content: editAnnForm.value.content.trim(),
+      target_role: editAnnForm.value.target_role,
+      is_active: Boolean(editAnnForm.value.is_active),
+    })
+    editingAnnId.value = ''
+    emit('notify', '公告已更新。')
+    await loadAnnouncements()
+    emit('refresh')
+  } catch (err) {
+    emit('notify', `编辑公告失败：${err.message}`)
+  }
 }
 
 async function revokeAnnouncement(ann) {
-  await adminApi.deleteAnnouncement(ann.id)
-  announcements.value = announcements.value.filter((a) => a.id !== ann.id)
-  emit('notify', `公告《${ann.title}》已撤回删除。`)
-  emit('refresh')
+  try {
+    await adminApi.deleteAnnouncement(ann.id)
+    announcements.value = announcements.value.filter((a) => a.id !== ann.id)
+    emit('notify', `公告《${ann.title}》已撤回删除。`)
+    emit('refresh')
+  } catch (err) {
+    emit('notify', `撤回公告失败：${err.message}`)
+  }
 }
 
 // ---------------- 工单分派与状态流转 ----------------
 async function updateTicket(ticket, nextStatus) {
-  await adminApi.patchTicket(ticket.id, {
-    status: nextStatus,
-    assignee_name: ticket._assigneeName.trim(),
-    assignee_note: ticket._assigneeNote.trim() || (nextStatus === 'resolved' ? '已核实处理完毕' : '正在跟进核查'),
-  })
-  ticket.status = nextStatus
-  emit('notify', `工单状态已更新为「${formatStatus(nextStatus)}」并同步回复内容。`)
-  emit('refresh')
+  try {
+    await adminApi.patchTicket(ticket.id, {
+      status: nextStatus,
+      assignee_name: ticket._assigneeName.trim(),
+      assignee_note: ticket._assigneeNote.trim() || (nextStatus === 'resolved' ? '已核实处理完毕' : '正在跟进核查'),
+    })
+    ticket.status = nextStatus
+    emit('notify', `工单状态已更新为「${formatStatus(nextStatus)}」并同步回复内容。`)
+    emit('refresh')
+  } catch (err) {
+    emit('notify', `更新工单失败：${err.message}`)
+  }
 }
 
 // ---------------- 审计日志查询 ----------------
@@ -240,10 +281,14 @@ async function queryAudit() {
   try {
     const rawAct = auditFilters.value.action.trim()
     const res = await adminApi.fetchAuditLogs({
-      ...auditFilters.value,
-      action: /^[\x00-\x7F]*$/.test(rawAct) ? rawAct : '',
+      role: auditFilters.value.role,
+      keyword: /^[\x00-\x7F]*$/.test(rawAct) ? rawAct : '',
+      startDate: auditFilters.value.startDate,
+      endDate: auditFilters.value.endDate,
     })
     localAuditLogs.value = res.items || []
+  } catch (err) {
+    emit('notify', `检索审计日志失败：${err.message}`)
   } finally {
     queryingAudit.value = false
   }
@@ -257,78 +302,7 @@ function resetAudit() {
 
 <template>
   <div>
-    <!-- 1. 系统运行健康状态探针 -->
-    <section class="doc-section">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">系统运行健康状态</h2>
-          <div class="label-text">实时探测业务后端、数据库连通延迟、对象存储空间及智能助教活跃策略</div>
-        </div>
-        <button type="button" class="btn btn-outline btn-sm" :disabled="loadingStatus" @click="loadSystemStatus">
-          {{ loadingStatus ? '探测中...' : '刷新健康探针' }}
-        </button>
-      </div>
-
-      <div v-if="systemStatus" class="prop-grid">
-        <div class="prop-cell">
-          <div class="label-text">业务后端服务</div>
-          <div class="status-val">
-            <span class="badge">{{ formatStatus(systemStatus.backend?.status || 'healthy') }}</span>
-          </div>
-          <div class="label-text" style="margin-top: 4px;">
-            {{ systemStatus.backend?.version ? `版本 ${systemStatus.backend.version}` : '核心业务服务' }}
-            <template v-if="systemStatus.backend?.pid"> · 进程号 {{ systemStatus.backend.pid }}</template>
-            <template v-if="systemStatus.backend?.uptime_sec !== undefined"> · 已运行 {{ systemStatus.backend.uptime_sec }} 秒</template>
-          </div>
-        </div>
-
-        <div class="prop-cell">
-          <div class="label-text">数据库连通与延迟</div>
-          <div class="status-val">
-            <span class="badge" :class="{ 'badge-danger': systemStatus.database?.connected === false }">
-              {{ formatStatus(systemStatus.database?.connected === false ? 'disconnected' : 'connected') }}
-            </span>
-            <small v-if="systemStatus.database?.latency_ms !== undefined"> {{ systemStatus.database.latency_ms }} 毫秒</small>
-          </div>
-          <div class="label-text" style="margin-top: 4px;">
-            引擎：{{ formatDialect(systemStatus.database?.dialect || systemStatus.database?.engine) }}
-          </div>
-        </div>
-
-        <div class="prop-cell">
-          <div class="label-text">对象存储空间</div>
-          <div class="status-val">
-            <strong>{{ systemStatus.storage?.used_mb ?? 0 }}</strong>
-            <small> 兆（{{ systemStatus.storage?.file_count ?? 0 }} 个文件）</small>
-          </div>
-          <div class="label-text" style="margin-top: 4px;">
-            剩余可用 {{ systemStatus.storage?.disk_free_gb ?? systemStatus.storage?.free_gb ?? '充足' }}<template v-if="systemStatus.storage?.disk_free_gb !== undefined || systemStatus.storage?.free_gb !== undefined"> 吉</template>
-          </div>
-        </div>
-
-        <div class="prop-cell">
-          <div class="label-text">智能助教服务状态</div>
-          <div class="status-val">
-            <span class="badge" :class="{ 'badge-danger': (systemStatus.ai_service?.health?.status || systemStatus.ai_service?.status || 'healthy') !== 'healthy' }">
-              {{ formatStatus(systemStatus.ai_service?.health?.status || systemStatus.ai_service?.status || 'healthy') }}
-            </span>
-          </div>
-          <div class="label-text" style="margin-top: 4px;">
-            推理引擎：{{ formatProvider(systemStatus.ai_service?.health?.provider || systemStatus.ai_service?.runtime_config?.active_provider || 'local') }}
-          </div>
-        </div>
-      </div>
-      <p v-else class="muted-text">正在获取系统健康遥测快照...</p>
-
-      <div v-if="activeStrategyPairs.length" class="strategy-strip">
-        <span class="label-text">智能服务活跃算法策略：</span>
-        <span v-for="[k, v] in activeStrategyPairs" :key="k" class="badge">
-          {{ formatStrategyKey(k) }}：{{ formatStrategyName(v) }}
-        </span>
-      </div>
-    </section>
-
-    <!-- 2. 发布与撤回系统公告 -->
+    <!-- 1. 发布与撤回系统公告 -->
     <section class="doc-section">
       <div class="section-header">
         <h2 class="section-title">全站系统公告管理</h2>
@@ -361,19 +335,101 @@ function resetAudit() {
         <div v-for="a in announcements" :key="a.id" class="block-row ann-item">
           <span class="block-handle" aria-hidden="true">⋮⋮</span>
           <div class="block-body">
-            <div class="ticket-head">
-              <div>
-                <strong>{{ a.title }}</strong>
-                <span class="badge" style="margin-left: 6px;">{{ roleTargetLabel(a.target_role) }}</span>
+            <template v-if="editingAnnId === a.id">
+              <div class="form-col">
+                <div class="ann-top-row">
+                  <input v-model="editAnnForm.title" class="input" style="flex: 1;" />
+                  <select v-model="editAnnForm.target_role" class="select" style="width: 150px;">
+                    <option value="all">全站师生可见</option>
+                    <option value="student">仅学生可见</option>
+                    <option value="teacher">仅授课教师可见</option>
+                  </select>
+                  <label style="display: inline-flex; align-items: center; gap: 4px; font-size: 12px;">
+                    <input type="checkbox" v-model="editAnnForm.is_active" /> 启用展示
+                  </label>
+                </div>
+                <textarea v-model="editAnnForm.content" class="textarea" rows="2"></textarea>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-primary btn-sm" @click="saveEditAnn(a)">保存修改</button>
+                  <button type="button" class="btn btn-sm" @click="editingAnnId = ''">取消</button>
+                </div>
               </div>
-              <button type="button" class="btn btn-sm btn-danger" @click="revokeAnnouncement(a)">
-                撤回删除
-              </button>
-            </div>
-            <div class="muted-text" style="font-size: 13px; margin-top: 2px;">{{ a.content }}</div>
+            </template>
+            <template v-else>
+              <div class="ticket-head">
+                <div>
+                  <strong>{{ a.title }}</strong>
+                  <span class="badge" style="margin-left: 6px;">{{ roleTargetLabel(a.target_role) }}</span>
+                  <span v-if="a.is_active === false" class="badge badge-danger" style="margin-left: 6px;">已停用</span>
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm" @click="startEditAnn(a)">编辑</button>
+                  <button type="button" class="btn btn-sm btn-danger" @click="revokeAnnouncement(a)">
+                    撤回删除
+                  </button>
+                </div>
+              </div>
+              <div class="muted-text" style="font-size: 13px; margin-top: 2px;">{{ a.content }}</div>
+            </template>
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- 2. 系统运行状态全景 -->
+    <section class="doc-section">
+      <div class="section-header">
+        <h2 class="section-title">系统运行状态全景</h2>
+        <button type="button" class="btn btn-outline btn-sm" :disabled="loadingStatus" @click="loadSystemStatus">
+          {{ loadingStatus ? '探活中...' : '刷新探活' }}
+        </button>
+      </div>
+
+      <div v-if="systemStatus" class="card form-col">
+        <div class="prop-grid">
+          <div class="prop-cell">
+            <div class="label-text">业务后端运行时</div>
+            <div><strong>{{ systemStatus.backend?.version || '1.0.0' }}</strong></div>
+            <div class="label-text">已运行 {{ systemStatus.backend?.uptime_sec ?? systemStatus.backend?.uptime_seconds ?? 0 }} 秒</div>
+          </div>
+          <div class="prop-cell">
+            <div class="label-text">业务数据库</div>
+            <div>
+              <strong>{{ formatDialect(systemStatus.database?.dialect) }}</strong>
+              <span class="badge" style="margin-left: 6px;">{{ formatStatus(systemStatus.database?.status || 'healthy') }}</span>
+            </div>
+            <div class="label-text">延迟 {{ systemStatus.database?.latency_ms ?? 0 }} ms</div>
+          </div>
+          <div class="prop-cell">
+            <div class="label-text">本地媒体存储</div>
+            <div><strong>可用 {{ systemStatus.storage?.disk_free_gb ?? '-' }} GB</strong></div>
+            <div class="label-text">课程媒体占用 {{ systemStatus.storage?.used_mb ?? systemStatus.storage?.media_used_mb ?? 0 }} MB</div>
+          </div>
+          <div class="prop-cell">
+            <div class="label-text">AI 推理服务</div>
+            <div>
+              <strong>{{ formatProvider(aiHealth.provider) }}</strong>
+              <span
+                class="badge"
+                :class="{ 'badge-danger': aiStatus === 'unhealthy' || aiStatus === 'degraded' }"
+                style="margin-left: 6px;"
+              >
+                {{ formatStatus(aiStatus) }}
+              </span>
+            </div>
+            <div class="label-text">版本 {{ aiHealth.version || '1.0.0' }}</div>
+          </div>
+        </div>
+
+        <div v-if="aiHealth.active_strategies" style="display: flex; gap: 6px; flex-wrap: wrap;">
+          <template v-for="(sVal, sKey) in aiHealth.active_strategies" :key="sKey">
+            <span v-if="sKey !== 'v2_flags_snapshot'" class="badge">
+              {{ formatStrategyKey(sKey) }}：{{ formatStrategyName(sVal) }}
+            </span>
+          </template>
+        </div>
+      </div>
+      <p v-else class="muted-text">正在获取系统健康状态...</p>
     </section>
 
     <!-- 3. 师生反馈工单分派与回复跟踪 -->
@@ -483,7 +539,7 @@ function resetAudit() {
             <tr v-for="l in displayedAuditLogs" :key="l.id">
               <td>
                 <div>{{ l.actor_name }} <span class="badge">{{ formatRole(l.actor_role) }}</span></div>
-                <div v-if="l.created_at" class="label-text">{{ String(l.created_at).replace('T', ' ').slice(0, 19) }}</div>
+                <div v-if="l.created_at" class="label-text">{{ formatLocalDateTime(l.created_at, true) }}</div>
               </td>
               <td><span class="badge">{{ displayAuditAction(l.action) }}</span></td>
               <td>
@@ -503,26 +559,6 @@ function resetAudit() {
 </template>
 
 <style scoped>
-.status-val {
-  margin-top: var(--spacing-4);
-  font-size: var(--text-subheading);
-  font-weight: var(--font-weight-semibold);
-}
-
-.status-val small {
-  font-size: var(--text-label);
-  font-weight: var(--font-weight-regular);
-  color: var(--color-ink-muted);
-}
-
-.strategy-strip {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-8);
-  flex-wrap: wrap;
-  margin-top: var(--spacing-12);
-}
-
 .form-col {
   display: flex;
   flex-direction: column;

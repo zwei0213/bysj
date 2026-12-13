@@ -26,12 +26,8 @@ _INCREMENTAL_COLUMNS: list[tuple[str, str, str, str]] = [
     ("enrollments", "group_name", "VARCHAR(80) DEFAULT ''", "VARCHAR(80) DEFAULT ''"),
     # video_resources
     ("video_resources", "is_hidden", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
-    # exam_papers
-    ("exam_papers", "target_class_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
-    ("exam_papers", "start_time", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
-    ("exam_papers", "end_time", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
-    # quiz_sessions
-    ("quiz_sessions", "exam_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
+    # question_bank_items
+    ("question_bank_items", "video_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
     # tutor_messages
     ("tutor_messages", "is_blocked", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
     # quality_samples
@@ -66,11 +62,26 @@ def run_incremental_migrations(bind_engine: Engine) -> list[str]:
         statements.append((f"{table_name}.{col_name}", f"ALTER TABLE {table_name} ADD COLUMN {col_name} {ddl}"))
         cols_cache[table_name].add(col_name)
 
+    if is_postgres and "chunk_upload_sessions" in existing_tables:
+        for col in insp.get_columns("chunk_upload_sessions"):
+            if col["name"] == "total_size" and "BIGINT" not in str(col.get("type", "")).upper():
+                statements.append(
+                    (
+                        "chunk_upload_sessions.total_size->BIGINT",
+                        "ALTER TABLE chunk_upload_sessions ALTER COLUMN total_size TYPE BIGINT",
+                    )
+                )
+                break
+
     if statements:
         with bind_engine.begin() as conn:
             for label, sql_str in statements:
-                conn.execute(text(sql_str))
-                applied.append(label)
-                logger.info("Applied incremental column migration: %s", label)
+                try:
+                    conn.execute(text(sql_str))
+                    applied.append(label)
+                    logger.info("Applied incremental column migration: %s", label)
+                except Exception as exc:
+                    # 兼容多 Worker 并发启动时另一进程已完成同列迁移的幂等场景
+                    logger.warning("Skipped migration '%s' (likely already applied): %s", label, exc)
 
     return applied

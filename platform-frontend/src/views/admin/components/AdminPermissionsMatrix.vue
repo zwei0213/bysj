@@ -7,48 +7,37 @@ const emit = defineEmits(['notify', 'error'])
 
 const permRows = ref([])
 const savingPerms = ref(false)
-
-const DEFAULT_PERM_DEFS = [
-  { key: 'course:browse_enroll', label: '浏览与选修上架课程' },
-  { key: 'tutor:ask_rag', label: '调用课程智能助教问答与资料溯源' },
-  { key: 'quiz:self_practice', label: '发起章节自测、错题重做与变式练习' },
-  { key: 'studio:manage_course', label: '创建课程、上传音视频讲义与班级管理' },
-  { key: 'studio:calibrate_outline', label: '校准发布视频提纲与审阅题库组卷' },
-  { key: 'admin:govern_platform', label: '全站账号审批、智能监控抽检与合规下架' },
-]
+const loadError = ref('')
 
 async function loadPermissionsMatrix() {
+  loadError.value = ''
   try {
     const res = await adminApi.fetchPermissionsMatrix()
     const byRole = res?.roles || res?.matrix || res
     if (byRole && typeof byRole === 'object' && byRole.student && typeof byRole.student === 'object' && !Array.isArray(byRole.student)) {
       const keys = Object.keys({ ...byRole.student, ...byRole.teacher, ...byRole.admin })
       permRows.value = keys.map((k) => {
-        const def = DEFAULT_PERM_DEFS.find((d) => d.key === k)
         const mapped = formatPermissionKey(k)
+        const defaultAllow = !k.startsWith('admin:')
         return {
           key: k,
-          label: mapped !== k ? mapped : (res?.labels?.[k] || def?.label || '系统功能权限'),
-          student: Boolean(byRole.student?.[k]),
-          teacher: Boolean(byRole.teacher?.[k]),
+          label: mapped !== k ? mapped : (res?.labels?.[k] || k),
+          student: byRole.student?.[k] !== undefined ? Boolean(byRole.student[k]) : defaultAllow,
+          teacher: byRole.teacher?.[k] !== undefined ? Boolean(byRole.teacher[k]) : defaultAllow,
           admin: byRole.admin?.[k] !== undefined ? Boolean(byRole.admin[k]) : true,
         }
       })
       return
     }
-  } catch {
-    // 回退默认矩阵
+    loadError.value = '权限矩阵返回格式异常，已禁止保存以免覆盖系统权限配置。'
+  } catch (err) {
+    permRows.value = []
+    loadError.value = err?.message || '加载角色权限矩阵失败，请刷新重试。'
   }
-  permRows.value = DEFAULT_PERM_DEFS.map((d) => ({
-    key: d.key,
-    label: formatPermissionKey(d.key) !== d.key ? formatPermissionKey(d.key) : d.label,
-    student: d.key.startsWith('course:') || d.key.startsWith('tutor:') || d.key.startsWith('quiz:'),
-    teacher: !d.key.startsWith('admin:'),
-    admin: true,
-  }))
 }
 
 async function savePermissionsMatrix() {
+  if (loadError.value || !permRows.value.length) return
   savingPerms.value = true
   emit('error', '')
   try {
@@ -73,13 +62,17 @@ onMounted(loadPermissionsMatrix)
 <template>
   <section class="doc-section">
     <div class="section-header">
-      <div>
-        <h2 class="section-title">三角色权限矩阵配置</h2>
-        <div class="label-text">集中管控 学生 / 授课教师 / 平台管理员 的功能域访问权限</div>
+      <h2 class="section-title">三角色权限矩阵配置</h2>
+      <div class="row-actions">
+        <button v-if="loadError" type="button" class="btn btn-sm" @click="loadPermissionsMatrix">重新加载</button>
+        <button type="button" class="btn btn-primary btn-sm" :disabled="savingPerms || Boolean(loadError) || !permRows.length" @click="savePermissionsMatrix">
+          {{ savingPerms ? '保存中...' : '保存权限矩阵' }}
+        </button>
       </div>
-      <button type="button" class="btn btn-primary btn-sm" :disabled="savingPerms" @click="savePermissionsMatrix">
-        {{ savingPerms ? '保存中...' : '保存权限矩阵' }}
-      </button>
+    </div>
+
+    <div v-if="loadError" class="callout callout-danger" role="alert" style="margin-bottom: 12px;">
+      <span>{{ loadError }}</span>
     </div>
 
     <div class="table-scroll">

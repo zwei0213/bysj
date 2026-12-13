@@ -82,18 +82,46 @@ async function loadFaqs() {
 
 async function loadPanelData() {
   if (!props.courseId) return
-  const [inb, cfg, ana] = await Promise.all([
-    teacherApi.fetchUnansweredInbox(props.courseId),
-    teacherApi.fetchTutorConfig(props.courseId),
-    teacherApi.fetchAnalytics(props.courseId),
-    loadFaqs(),
-  ])
-  inboxItems.value = inb.items || []
-  tutorConfig.value = {
-    ...cfg,
-    forbidden_str: (cfg.forbidden_topics || []).join(', '),
+  try {
+    const [inbRes, cfgRes, anaRes] = await Promise.allSettled([
+      teacherApi.fetchUnansweredInbox(props.courseId),
+      teacherApi.fetchTutorConfig(props.courseId),
+      teacherApi.fetchAnalytics(props.courseId),
+      loadFaqs(),
+    ])
+
+    const errors = []
+    if (inbRes.status === 'fulfilled') {
+      inboxItems.value = inbRes.value?.items || []
+    } else {
+      inboxItems.value = []
+      errors.push(`收件箱：${inbRes.reason?.message || '加载失败'}`)
+    }
+
+    if (cfgRes.status === 'fulfilled' && cfgRes.value) {
+      tutorConfig.value = {
+        ...cfgRes.value,
+        forbidden_str: (cfgRes.value.forbidden_topics || []).join(', '),
+      }
+    } else if (cfgRes.status === 'rejected') {
+      errors.push(`助教配置：${cfgRes.reason?.message || '加载失败'}`)
+    }
+
+    if (anaRes.status === 'fulfilled') {
+      analytics.value = anaRes.value
+    } else {
+      analytics.value = null
+      if (anaRes.reason?.status !== 403) {
+        errors.push(`学情分析：${anaRes.reason?.message || '加载失败'}`)
+      }
+    }
+
+    if (errors.length) {
+      emit('notify', `部分数据加载异常（${errors.join('；')}）`)
+    }
+  } catch (err) {
+    emit('notify', `加载答疑与学情数据失败：${err.message || '请稍后重试'}`)
   }
-  analytics.value = ana
 }
 
 watch(() => props.courseId, loadPanelData, { immediate: true })
@@ -101,26 +129,34 @@ watch(() => props.courseId, loadPanelData, { immediate: true })
 async function resolveInbox(item, pinFaq = true) {
   const ans = (replyDrafts.value[item.id] || '').trim()
   if (!ans) return
-  await teacherApi.resolveInboxQuestion(item.id, {
-    teacher_answer: ans,
-    sync_to_kb: true,
-    pin_as_faq: pinFaq,
-  })
-  emit('notify', pinFaq ? '教师解答已回流知识库并沉淀为置顶精选问答。' : '教师解答已同步写入本课检索知识库。')
-  await loadPanelData()
+  try {
+    await teacherApi.resolveInboxQuestion(item.id, {
+      teacher_answer: ans,
+      sync_to_kb: true,
+      pin_as_faq: pinFaq,
+    })
+    emit('notify', pinFaq ? '教师解答已回流知识库并沉淀为置顶精选问答。' : '教师解答已同步写入本课检索知识库。')
+    await loadPanelData()
+  } catch (err) {
+    emit('notify', `提交教师解答失败：${err.message || '请稍后重试'}`)
+  }
 }
 
 // ---------------- 精选问答独立增删改置顶 ----------------
 async function addFaq() {
   if (!newFaq.value.question.trim() || !newFaq.value.answer.trim()) return
-  await teacherApi.createFaq(props.courseId, {
-    question: newFaq.value.question.trim(),
-    answer: newFaq.value.answer.trim(),
-    is_pinned: newFaq.value.is_pinned,
-  })
-  newFaq.value = { question: '', answer: '', is_pinned: true }
-  emit('notify', '课程精选问答已添加。')
-  await loadFaqs()
+  try {
+    await teacherApi.createFaq(props.courseId, {
+      question: newFaq.value.question.trim(),
+      answer: newFaq.value.answer.trim(),
+      is_pinned: newFaq.value.is_pinned,
+    })
+    newFaq.value = { question: '', answer: '', is_pinned: true }
+    emit('notify', '课程精选问答已添加。')
+    await loadFaqs()
+  } catch (err) {
+    emit('notify', `新增精选问答失败：${err.message || '请稍后重试'}`)
+  }
 }
 
 function startEditFaq(fq) {
@@ -134,38 +170,54 @@ function startEditFaq(fq) {
 
 async function saveEditFaq(fq) {
   if (!editFaqForm.value.question.trim() || !editFaqForm.value.answer.trim()) return
-  await teacherApi.updateFaq(fq.id, {
-    question: editFaqForm.value.question.trim(),
-    answer: editFaqForm.value.answer.trim(),
-    is_pinned: editFaqForm.value.is_pinned,
-  })
-  editingFaqId.value = ''
-  emit('notify', '精选问答内容已更新。')
-  await loadFaqs()
+  try {
+    await teacherApi.updateFaq(fq.id, {
+      question: editFaqForm.value.question.trim(),
+      answer: editFaqForm.value.answer.trim(),
+      is_pinned: editFaqForm.value.is_pinned,
+    })
+    editingFaqId.value = ''
+    emit('notify', '精选问答内容已更新。')
+    await loadFaqs()
+  } catch (err) {
+    emit('notify', `更新精选问答失败：${err.message || '请稍后重试'}`)
+  }
 }
 
 async function toggleFaqPin(fq) {
-  await teacherApi.updateFaq(fq.id, { is_pinned: !fq.is_pinned })
-  fq.is_pinned = !fq.is_pinned
-  emit('notify', fq.is_pinned ? '已设为置顶精选问答。' : '已取消置顶。')
-  await loadFaqs()
+  try {
+    await teacherApi.updateFaq(fq.id, { is_pinned: !fq.is_pinned })
+    fq.is_pinned = !fq.is_pinned
+    emit('notify', fq.is_pinned ? '已设为置顶精选问答。' : '已取消置顶。')
+    await loadFaqs()
+  } catch (err) {
+    emit('notify', `切换置顶状态失败：${err.message || '请稍后重试'}`)
+  }
 }
 
 async function removeFaq(fq) {
-  await teacherApi.deleteFaq(fq.id)
-  faqs.value = faqs.value.filter((item) => item.id !== fq.id)
-  emit('notify', '精选问答条目已删除。')
+  try {
+    await teacherApi.deleteFaq(fq.id)
+    faqs.value = faqs.value.filter((item) => item.id !== fq.id)
+    emit('notify', '精选问答条目已删除。')
+  } catch (err) {
+    emit('notify', `删除精选问答失败：${err.message || '请稍后重试'}`)
+  }
 }
 
 async function saveConfig() {
-  const forbidden = tutorConfig.value.forbidden_str.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
-  await teacherApi.saveTutorConfig(props.courseId, {
-    strict_course_only: tutorConfig.value.strict_course_only,
-    allow_out_of_syllabus: tutorConfig.value.allow_out_of_syllabus,
-    tone: tutorConfig.value.tone,
-    forbidden_topics: forbidden,
-  })
-  emit('notify', '助教行为规范配置已保存。')
+  try {
+    const forbidden = tutorConfig.value.forbidden_str.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
+    await teacherApi.saveTutorConfig(props.courseId, {
+      strict_course_only: tutorConfig.value.strict_course_only,
+      allow_out_of_syllabus: tutorConfig.value.allow_out_of_syllabus,
+      tone: tutorConfig.value.tone,
+      forbidden_topics: forbidden,
+    })
+    emit('notify', '助教行为规范配置已保存。')
+  } catch (err) {
+    emit('notify', `保存助教策略失败：${err.message || '请稍后重试'}`)
+  }
 }
 
 function heatCellStyle(intensity) {
@@ -185,10 +237,7 @@ function formatAccuracyPct(row) {
     <!-- 1. 未解答问题收件箱 -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">未解答问题收件箱</h2>
-          <div class="label-text">低置信度提问自动流转至此 · 教师解答后一键回流课程知识库</div>
-        </div>
+        <h2 class="section-title">未解答问题收件箱</h2>
       </div>
 
       <div v-if="inboxItems.length" class="inbox-list">
@@ -227,15 +276,12 @@ function formatAccuracyPct(row) {
     <!-- 2. 独立「课程精选问答管理」区块 -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">课程精选问答管理</h2>
-          <div class="label-text">维护课程高频标准问答，置顶条目将在学生端课程文档页优先展示</div>
-        </div>
+        <h2 class="section-title">课程精选问答管理</h2>
         <span class="label-text">共 {{ faqs.length }} 条</span>
       </div>
 
       <div class="card form-col" style="margin-bottom: 16px;">
-        <input v-model="newFaq.question" class="input" placeholder="新增典型问题（如：实验报告提交截止日期与评分标准是什么？）" />
+        <input v-model="newFaq.question" class="input" placeholder="新增典型问题..." />
         <textarea v-model="newFaq.answer" class="textarea" rows="2" placeholder="输入权威解答内容..."></textarea>
         <div style="display: flex; justify-content: space-between; align-items: center;">
           <label class="chk-line">
@@ -293,7 +339,10 @@ function formatAccuracyPct(row) {
           </div>
         </div>
       </div>
-      <p v-else class="muted-text">当前课程暂未沉淀精选问答。</p>
+      <div v-else class="empty-state empty-state-compact">
+        <div class="empty-state-title">暂未沉淀课程精选问答</div>
+        <p class="empty-state-desc">添加高频常见问题并置顶，学员可在学习页直接查阅标准解答。</p>
+      </div>
     </section>
 
     <!-- 3. 助教行为规范配置 -->
@@ -322,8 +371,8 @@ function formatAccuracyPct(row) {
         </div>
 
         <div class="field">
-          <label class="label-text">禁答话题关键词（逗号分隔，如：期末原题答案）</label>
-          <input v-model="tutorConfig.forbidden_str" class="input" placeholder="例如：期末考试原题, 作业直接答案" />
+          <label class="label-text">禁答话题关键词</label>
+          <input v-model="tutorConfig.forbidden_str" class="input" placeholder="输入禁答话题关键词" />
         </div>
 
         <div>
@@ -372,7 +421,10 @@ function formatAccuracyPct(row) {
             <span class="bar-count">误答 {{ wp.wrong_appearances }} 次</span>
           </div>
         </div>
-        <p v-else class="muted-text">当前班级暂无高频误答薄弱知识点记录。</p>
+        <div v-else class="empty-state empty-state-compact">
+          <div class="empty-state-title">暂无高频误答薄弱知识点</div>
+          <p class="empty-state-desc">学员完成随堂测验与自测后，系统会自动汇总薄弱盲区排行。</p>
+        </div>
       </div>
 
       <!-- 4.2 测验成绩分数段分布条形图 -->
@@ -398,19 +450,19 @@ function formatAccuracyPct(row) {
               <tr>
                 <th>题目摘要</th>
                 <th>考查知识点</th>
-                <th>作答人次</th>
-                <th>正确率</th>
+                <th class="num-col">作答人次</th>
+                <th class="num-col">正确率</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="(qa, qidx) in questionAccuracyRows" :key="qa.question_id || qidx">
                 <td>{{ qa.stem }}</td>
                 <td><span class="badge">{{ qa.knowledge_point || '核心概念' }}</span></td>
-                <td>{{ qa.attempt_count ?? qa.total_attempts ?? qa.attempts ?? 0 }}</td>
-                <td>
+                <td class="num-col">{{ qa.attempt_count ?? qa.total_attempts ?? qa.attempts ?? 0 }}</td>
+                <td class="num-col">
                   <span
                     class="badge"
-                    :class="{ 'badge-danger': formatAccuracyPct(qa) < 60 }"
+                    :class="{ 'badge-danger': formatAccuracyPct(qa) < 60, 'badge-success': formatAccuracyPct(qa) >= 80 }"
                   >
                     {{ formatAccuracyPct(qa) }}%
                   </span>
@@ -502,7 +554,7 @@ function formatAccuracyPct(row) {
 .form-col {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-12);
+  gap: var(--spacing-16);
 }
 
 .chk-line {
@@ -519,15 +571,15 @@ function formatAccuracyPct(row) {
 }
 
 .prop-val {
-  margin-top: var(--spacing-4);
-  font-size: var(--text-heading);
+  margin-top: var(--spacing-8);
+  font-size: var(--text-xl);
   font-weight: var(--font-weight-semibold);
 }
 
 .bar-stack {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-8);
+  gap: var(--spacing-12);
   background-color: var(--surface-white-page);
 }
 
@@ -540,7 +592,7 @@ function formatAccuracyPct(row) {
 .bar-label {
   width: 160px;
   flex-shrink: 0;
-  font-size: 13px;
+  font-size: var(--text-label);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -555,7 +607,7 @@ function formatAccuracyPct(row) {
 
 .rank-num {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--color-ink-muted);
 }
 
@@ -563,31 +615,33 @@ function formatAccuracyPct(row) {
   flex: 1;
   height: 8px;
   background-color: var(--color-hover-grey);
-  border-radius: var(--radius-cards);
+  border-radius: var(--radius-pills);
   overflow: hidden;
 }
 
 .bar-fill {
   height: 100%;
-  background-color: var(--color-ink);
+  border-radius: var(--radius-pills);
+  background-color: var(--brand-600);
   transition: width 200ms ease;
 }
 
 .bar-fill-danger {
-  background-color: var(--color-marker-red);
+  background-color: var(--danger-600);
 }
 
 .bar-count {
-  width: 78px;
+  width: 82px;
   text-align: right;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   color: var(--color-ink-secondary);
+  font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
 .va-row {
-  padding: var(--spacing-8) 0;
+  padding: var(--spacing-12) 0;
   border-bottom: 1px solid var(--color-hairline);
 }
 
@@ -600,9 +654,9 @@ function formatAccuracyPct(row) {
 
 .heat-cell {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   padding: 2px 6px;
-  border-radius: var(--radius-cards);
+  border-radius: var(--radius-sm);
   border: 1px solid var(--color-hairline);
   color: var(--color-ink);
 }

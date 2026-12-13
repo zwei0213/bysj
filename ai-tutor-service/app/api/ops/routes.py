@@ -55,6 +55,7 @@ async def retry_failed_job(job_id: str, request: Request, body: RetryJobDTO | No
     job = await job_manager.retry_job(
         job_id,
         override_payload=body.override_payload if body else None,
+        request_id=get_request_id(request),
         run_inline=bool(body and body.run_inline),
     )
     return ok_response(
@@ -131,6 +132,12 @@ async def list_feedback_samples(
     all_samples = telemetry_store.list_feedback_samples(course_id=course_id)
     items, pagination = paginate_items(all_samples, page=page, page_size=page_size)
     return ok_response({"items": items}, request, pagination=pagination)
+
+
+@router.delete("/feedback-samples/{sample_id}")
+async def delete_feedback_sample(sample_id: str, request: Request):
+    deleted = telemetry_store.delete_feedback_sample(sample_id)
+    return ok_response({"sample_id": sample_id, "deleted": deleted}, request)
 
 
 @router.get("/runtime-config")

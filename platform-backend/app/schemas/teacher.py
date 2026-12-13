@@ -6,7 +6,7 @@ class CourseCreateDTO(BaseModel):
     code: str = ""
     title: str = Field(..., min_length=2, max_length=160)
     subtitle: str = ""
-    category: str = "人工智能"
+    category: str = ""
     cover_url: str = ""
     description: str = ""
     start_date: str = ""
@@ -32,6 +32,11 @@ class ClassCreateDTO(BaseModel):
     term: str = "2026秋季学期"
 
 
+class ClassPatchDTO(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=100)
+    term: str | None = None
+
+
 class StudentRosterImportDTO(BaseModel):
     class_id: str | None = None
     group_name: str = ""
@@ -52,6 +57,10 @@ class VideoUploadDTO(BaseModel):
     run_inline: bool = False
 
 
+class VideoPatchDTO(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160)
+
+
 class ChunkUploadInitDTO(BaseModel):
     filename: str = Field(..., min_length=1, max_length=260)
     title: str = ""
@@ -63,6 +72,8 @@ class ChunkUploadCompleteDTO(BaseModel):
     title: str = ""
     knowledge_points: list[str] = Field(default_factory=list)
     run_inline: bool = False
+    subtitle_filename: str = ""
+    subtitle_text: str = ""
 
 
 class ChapterRegenerateDTO(BaseModel):
@@ -84,6 +95,7 @@ class DocumentUploadDTO(BaseModel):
 
 
 class QuestionBatchGenDTO(BaseModel):
+    video_id: str | None = None
     chapter_ids: list[str] = Field(default_factory=list)
     knowledge_points: list[str] = Field(default_factory=list)
     question_types: list[str] = Field(default_factory=lambda: ["single_choice", "multiple_choice", "true_false"])
@@ -92,6 +104,7 @@ class QuestionBatchGenDTO(BaseModel):
 
 
 class QuestionManualCreateDTO(BaseModel):
+    video_id: str | None = None
     chapter_id: str | None = None
     question_type: str = "single_choice"
     stem: str = Field(..., min_length=2)
@@ -110,18 +123,9 @@ class QuestionReviewPatchDTO(BaseModel):
     difficulty: str | None = None
     knowledge_point: str | None = None
     question_type: str | None = None
+    video_id: str | None = None
     chapter_id: str | None = None
     review_status: Literal["pending_review", "approved", "rejected"] | None = None
-
-
-class ExamCreateDTO(BaseModel):
-    title: str = Field(..., min_length=2, max_length=160)
-    question_ids: list[str] = Field(..., min_length=1)
-    time_limit_min: int = Field(default=30, ge=5, le=300)
-    max_attempts: int = Field(default=3, ge=1, le=50)
-    target_class_id: str | None = None
-    start_time: str | None = None
-    end_time: str | None = None
 
 
 class InboxResolveDTO(BaseModel):

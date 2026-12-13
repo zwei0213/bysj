@@ -38,9 +38,9 @@ class MessageFeedbackDTO(BaseModel):
 
 
 class QuizSessionStartDTO(BaseModel):
-    session_type: Literal["chapter_practice", "personalized", "exam", "wrong_retry"] = "chapter_practice"
+    session_type: Literal["chapter_practice", "personalized", "wrong_retry"] = "chapter_practice"
+    video_id: str | None = None
     chapter_id: str | None = None
-    exam_id: str | None = None
     wrong_record_ids: list[str] = Field(default_factory=list)
     count: int = Field(default=3, ge=1, le=25)
 
@@ -52,3 +52,7 @@ class QuizSubmissionDTO(BaseModel):
 class WrongQuestionPatchDTO(BaseModel):
     is_mastered: bool | None = None
     review_note: str | None = None
+
+
+class TutorThreadPatchDTO(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)

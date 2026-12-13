@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.errors import get_request_id, ok_response
 from app.core.rate_limit import limit_ai_quota
-from app.core.security import get_current_user
+from app.core.security import get_current_user, require_permission
 from app.models.entities import User
 from app.schemas.student import (
     LearningEventDTO,
@@ -15,25 +15,30 @@ from app.schemas.student import (
     QuizSessionStartDTO,
     QuizSubmissionDTO,
     TutorAskDTO,
+    TutorThreadPatchDTO,
     WrongQuestionPatchDTO,
 )
 from app.services.student_service import (
     ask_tutor_in_thread,
     build_student_dashboard,
     create_user_note,
+    delete_tutor_thread,
     delete_user_note,
     get_student_video_playback,
     get_tutor_thread_detail,
+    iterate_tutor_stream,
     list_user_tutor_threads,
     patch_wrong_question_record,
+    delete_wrong_question_record,
+    prepare_tutor_stream,
     query_bookmarked_messages,
     query_user_notes,
     query_wrong_questions,
     record_message_feedback,
     record_watch_event,
+    rename_tutor_thread,
     sanitize_session_for_student,
     start_student_quiz_session,
-    stream_tutor_in_thread,
     submit_student_quiz_session,
     update_user_note,
 )
@@ -46,7 +51,7 @@ async def get_video_playback(
     video_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("video:watch")),
 ):
     return ok_response(get_student_video_playback(db, video_id=video_id, user=user), request)
 
@@ -78,7 +83,7 @@ async def list_my_notes(
     course_id: str | None = Query(default=None),
     bookmarks_only: bool = Query(default=False),
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("note:manage")),
 ):
     items = query_user_notes(
         db,
@@ -95,7 +100,7 @@ async def create_my_note(
     body: NoteCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("note:manage")),
 ):
     data = create_user_note(
         db,
@@ -115,7 +120,7 @@ async def patch_my_note(
     body: NotePatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("note:manage")),
 ):
     data = update_user_note(
         db,
@@ -133,7 +138,7 @@ async def delete_my_note(
     note_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("note:manage")),
 ):
     delete_user_note(db, user=user, note_id=note_id)
     return ok_response({"deleted": True}, request)
@@ -163,7 +168,7 @@ async def list_course_tutor_threads(
 @router.post(
     "/courses/{course_id}/tutor-threads",
     status_code=201,
-    dependencies=[Depends(limit_ai_quota)],
+    dependencies=[Depends(require_permission("tutor:ask")), Depends(limit_ai_quota)],
 )
 async def create_thread_and_ask(
     course_id: str,
@@ -187,7 +192,7 @@ async def create_thread_and_ask(
 
 @router.post(
     "/courses/{course_id}/tutor-threads/stream",
-    dependencies=[Depends(limit_ai_quota)],
+    dependencies=[Depends(require_permission("tutor:ask")), Depends(limit_ai_quota)],
 )
 async def create_thread_and_ask_stream(
     course_id: str,
@@ -197,20 +202,52 @@ async def create_thread_and_ask_stream(
     user: User = Depends(get_current_user),
 ):
     req_id = get_request_id(request)
+    prepared = prepare_tutor_stream(
+        db,
+        user=user,
+        course_id=course_id,
+        thread_id=None,
+        question=body.question,
+        video_context=body.video_context,
+    )
     return StreamingResponse(
-        stream_tutor_in_thread(
+        iterate_tutor_stream(
             db,
             user=user,
-            course_id=course_id,
-            thread_id=None,
+            prepared=prepared,
             question=body.question,
             quick_action=body.quick_action,
             video_context=body.video_context,
             request_id=req_id,
         ),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Request-ID": req_id},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Request-ID": req_id,
+        },
     )
+
+
+@router.patch("/tutor-threads/{thread_id}")
+async def update_tutor_thread_title(
+    thread_id: str,
+    body: TutorThreadPatchDTO,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return ok_response(rename_tutor_thread(db, user=user, thread_id=thread_id, title=body.title), request)
+
+
+@router.delete("/tutor-threads/{thread_id}")
+async def remove_tutor_thread(
+    thread_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return ok_response(delete_tutor_thread(db, user=user, thread_id=thread_id), request)
 
 
 @router.get("/tutor-threads/{thread_id}/messages")
@@ -226,7 +263,7 @@ async def get_thread_messages(
 @router.post(
     "/tutor-threads/{thread_id}/messages",
     status_code=201,
-    dependencies=[Depends(limit_ai_quota)],
+    dependencies=[Depends(require_permission("tutor:ask")), Depends(limit_ai_quota)],
 )
 async def append_thread_message(
     thread_id: str,
@@ -250,7 +287,7 @@ async def append_thread_message(
 
 @router.post(
     "/tutor-threads/{thread_id}/messages/stream",
-    dependencies=[Depends(limit_ai_quota)],
+    dependencies=[Depends(require_permission("tutor:ask")), Depends(limit_ai_quota)],
 )
 async def append_thread_message_stream(
     thread_id: str,
@@ -260,19 +297,30 @@ async def append_thread_message_stream(
     user: User = Depends(get_current_user),
 ):
     req_id = get_request_id(request)
+    prepared = prepare_tutor_stream(
+        db,
+        user=user,
+        course_id=None,
+        thread_id=thread_id,
+        question=body.question,
+        video_context=body.video_context,
+    )
     return StreamingResponse(
-        stream_tutor_in_thread(
+        iterate_tutor_stream(
             db,
             user=user,
-            course_id=None,
-            thread_id=thread_id,
+            prepared=prepared,
             question=body.question,
             quick_action=body.quick_action,
             video_context=body.video_context,
             request_id=req_id,
         ),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Request-ID": req_id},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Request-ID": req_id,
+        },
     )
 
 
@@ -299,7 +347,7 @@ async def submit_message_feedback(
 @router.post(
     "/courses/{course_id}/quiz-sessions",
     status_code=201,
-    dependencies=[Depends(limit_ai_quota)],
+    dependencies=[Depends(require_permission("quiz:participate")), Depends(limit_ai_quota)],
 )
 async def create_quiz_session(
     course_id: str,
@@ -313,8 +361,8 @@ async def create_quiz_session(
         user=user,
         course_id=course_id,
         session_type=body.session_type,
+        video_id=body.video_id,
         chapter_id=body.chapter_id,
-        exam_id=body.exam_id,
         wrong_record_ids=body.wrong_record_ids,
         count=body.count,
         request_id=get_request_id(request),
@@ -328,7 +376,7 @@ async def submit_quiz_answers(
     body: QuizSubmissionDTO,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("quiz:participate")),
 ):
     graded = submit_student_quiz_session(db, user=user, session_id=session_id, answers=body.answers)
     return ok_response(
@@ -352,7 +400,7 @@ async def list_my_wrong_questions(
     knowledge_point: str | None = Query(default=None),
     include_mastered: bool = Query(default=True),
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("wrong_book:manage")),
 ):
     items = query_wrong_questions(
         db,
@@ -370,7 +418,7 @@ async def update_my_wrong_question(
     body: WrongQuestionPatchDTO,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("wrong_book:manage")),
 ):
     data = patch_wrong_question_record(
         db,
@@ -380,6 +428,17 @@ async def update_my_wrong_question(
         review_note=body.review_note,
     )
     return ok_response(data, request)
+
+
+@router.delete("/users/me/wrong-questions/{record_id}")
+async def delete_my_wrong_question(
+    record_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("wrong_book:manage")),
+):
+    delete_wrong_question_record(db, user=user, record_id=record_id)
+    return ok_response({"deleted": True, "id": record_id}, request)
 
 
 @router.get("/users/me/dashboard")

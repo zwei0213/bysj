@@ -1,6 +1,6 @@
 """课程分类、课程、班级、选课、授课视频、分片上传会话、多版本提纲与讲义资料实体模型。"""
 from typing import Any
-from sqlalchemy import Boolean, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 from app.core.enums import CourseStatus, DocumentIndexStatus, OutlineStatus
@@ -25,7 +25,7 @@ class Course(Base):
     code: Mapped[str] = mapped_column(String(60), default="")
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     subtitle: Mapped[str] = mapped_column(String(260), default="")
-    category: Mapped[str] = mapped_column(String(60), default="人工智能")
+    category: Mapped[str] = mapped_column(String(60), default="")
     cover_color: Mapped[str] = mapped_column(String(40), default="#2563eb")
     cover_url: Mapped[str] = mapped_column(String(500), default="")
     description: Mapped[str] = mapped_column(Text, default="")
@@ -33,7 +33,7 @@ class Course(Base):
     status: Mapped[str] = mapped_column(String(30), index=True, default=CourseStatus.PUBLISHED)
     reject_reason: Mapped[str] = mapped_column(String(300), default="")
     is_featured: Mapped[bool] = mapped_column(Boolean, default=False)
-    storage_quota_mb: Mapped[int] = mapped_column(Integer, default=2048)
+    storage_quota_mb: Mapped[int] = mapped_column(Integer, default=51200)
     storage_used_mb: Mapped[float] = mapped_column(Float, default=0.0)
     start_date: Mapped[str] = mapped_column(String(30), default="")
     end_date: Mapped[str] = mapped_column(String(30), default="")
@@ -91,7 +91,7 @@ class ChunkUploadSession(Base):
     user_id: Mapped[str] = mapped_column(String(40), ForeignKey("users.id"), index=True)
     filename: Mapped[str] = mapped_column(String(260), nullable=False)
     title: Mapped[str] = mapped_column(String(160), default="")
-    total_size: Mapped[int] = mapped_column(Integer, default=0)
+    total_size: Mapped[int] = mapped_column(BigInteger, default=0)
     total_chunks: Mapped[int] = mapped_column(Integer, default=1)
     received_chunks_json: Mapped[list[int]] = mapped_column(JSON, default=list)
     temp_dir: Mapped[str] = mapped_column(String(500), default="")

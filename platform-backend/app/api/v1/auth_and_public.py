@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.errors import ok_response
 from app.core.rate_limit import limit_requests
-from app.core.security import get_current_user
+from app.core.security import get_current_user, require_permission
 from app.models.entities import User
 from app.schemas.auth import (
     LoginRequestDTO,
@@ -155,7 +155,7 @@ async def list_published_courses(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("course:browse")),
 ):
     sliced, pagination = query_published_courses(
         db,
@@ -174,7 +174,7 @@ async def get_course_detail(
     course_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("course:browse")),
 ):
     data = build_course_detail(db, course_id=course_id, user=user)
     return ok_response(data, request)
@@ -185,7 +185,7 @@ async def enroll_in_course(
     course_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("course:enroll")),
 ):
     data, status_code = enroll_student_in_course(db, course_id=course_id, user=user)
     return ok_response(data, request, status_code=status_code)
@@ -196,7 +196,7 @@ async def create_support_ticket(
     body: SupportTicketCreateDTO,
     request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_permission("ticket:submit")),
 ):
     data = submit_user_support_ticket(
         db,

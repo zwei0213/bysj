@@ -19,13 +19,16 @@ const jobProgress = ref(0)
 const savingVersion = ref(false)
 const regeneratingIdx = ref(-1)
 const dragIndex = ref(null)
-
-// 提纲质量问题上报状态
-const showFeedbackBar = ref(false)
-const feedbackReason = ref('')
-const submittingFeedback = ref(false)
+const failedErrorMsg = ref('')
+const regenErrorMsg = ref('')
+const actionErrorMsg = ref('')
+const showQualityBox = ref(false)
+const qualityReason = ref('')
+const submittingQuality = ref(false)
 
 let pollTimer = null
+let isUnmounted = false
+let selectSeq = 0
 
 const isProcessing = computed(() => videoMeta.value?.outline_status === 'processing')
 
@@ -36,7 +39,11 @@ function clearPoll() {
   }
 }
 
-onUnmounted(clearPoll)
+onUnmounted(() => {
+  isUnmounted = true
+  selectSeq += 1
+  clearPoll()
+})
 
 function decorateChapters(rawChapters) {
   return JSON.parse(JSON.stringify(rawChapters || [])).map((ch) => ({
@@ -55,45 +62,75 @@ function syncKpArray(ch) {
 }
 
 async function selectVideo(vid) {
+  const seq = ++selectSeq
   selectedVideoId.value = vid
   clearPoll()
   jobProgress.value = 0
+  failedErrorMsg.value = ''
+  regenErrorMsg.value = ''
+  actionErrorMsg.value = ''
   if (!vid) {
     videoMeta.value = null
     outlineVersions.value = []
     editableChapters.value = []
     return
   }
-  const res = await teacherApi.fetchOutlineVersions(vid)
-  videoMeta.value = res.video || null
-  outlineVersions.value = res.versions || []
-  editableChapters.value = outlineVersions.value.length
-    ? decorateChapters(outlineVersions.value[0].chapters || [])
-    : []
+  try {
+    const res = await teacherApi.fetchOutlineVersions(vid)
+    if (isUnmounted || seq !== selectSeq) return
+    videoMeta.value = res.video || null
+    outlineVersions.value = res.versions || []
+    editableChapters.value = outlineVersions.value.length
+      ? decorateChapters(outlineVersions.value[0].chapters || [])
+      : []
 
-  if (videoMeta.value?.outline_status === 'processing') {
-    await pollVideoJob()
     if (videoMeta.value?.outline_status === 'processing') {
-      pollTimer = setInterval(() => pollVideoJob(), 3000)
+      await pollVideoJob()
+      if (!isUnmounted && seq === selectSeq && videoMeta.value?.outline_status === 'processing') {
+        clearPoll()
+        pollTimer = setInterval(() => pollVideoJob(), 3000)
+      }
+    } else if (videoMeta.value?.outline_status === 'failed') {
+      try {
+        const syncRes = await teacherApi.syncVideoJob(vid)
+        if (isUnmounted || seq !== selectSeq) return
+        failedErrorMsg.value = syncRes?.error_message || '智能章节化任务执行失败，请检查模型 API 配置或视频音轨/字幕后重试。'
+      } catch {
+        if (isUnmounted || seq !== selectSeq) return
+        failedErrorMsg.value = '智能章节化任务执行失败，请检查模型 API 配置。'
+      }
     }
+  } catch (err) {
+    if (isUnmounted || seq !== selectSeq) return
+    actionErrorMsg.value = err.message || '加载视频提纲版本失败'
   }
 }
 
 async function pollVideoJob() {
-  if (!selectedVideoId.value || syncingJob.value) return
+  const targetVid = selectedVideoId.value
+  const seq = selectSeq
+  if (!targetVid || syncingJob.value || isUnmounted) return
   syncingJob.value = true
   try {
-    const syncRes = await teacherApi.syncVideoJob(selectedVideoId.value)
+    const syncRes = await teacherApi.syncVideoJob(targetVid)
+    if (isUnmounted || seq !== selectSeq || selectedVideoId.value !== targetVid) return
     jobProgress.value = Math.max(0, Math.min(100, Number(syncRes?.progress ?? 0)))
     if (syncRes.outline_status !== 'processing') {
       clearPoll()
       emit('refresh-courses')
-      await selectVideo(selectedVideoId.value)
+      await selectVideo(targetVid)
+      if (isUnmounted) return
       if (syncRes.outline_status === 'draft_review') {
         emit('notify', '视频语音转写与章节初稿已生成，请校准后发布。')
       } else if (syncRes.outline_status === 'failed') {
-        emit('notify', `智能处理任务失败：${syncRes.error_message || '可在管理端重试'}`)
+        const msg = syncRes.error_message || '可在管理端重试'
+        failedErrorMsg.value = msg
+        emit('notify', `智能处理任务失败：${msg}`)
       }
+    }
+  } catch (err) {
+    if (!isUnmounted && seq === selectSeq) {
+      actionErrorMsg.value = err.message || '同步视频处理进度失败'
     }
   } finally {
     syncingJob.value = false
@@ -195,6 +232,7 @@ async function regenerateSingleChapter(idx) {
   const ch = editableChapters.value[idx]
   if (!selectedVideoId.value || regeneratingIdx.value !== -1) return
   regeneratingIdx.value = idx
+  regenErrorMsg.value = ''
   try {
     const res = await teacherApi.regenerateChapter(selectedVideoId.value, {
       start_sec: Number(ch.start_sec || 0),
@@ -211,7 +249,8 @@ async function regenerateSingleChapter(idx) {
     }
     emit('notify', `第 ${idx + 1} 节已按最新时间段智能重新生成提要，确认无误后请保存版本。`)
   } catch (err) {
-    emit('notify', `单章节重生成失败：${err.message}`)
+    regenErrorMsg.value = `第 ${idx + 1} 节智能重生成失败：${err.message}`
+    emit('notify', regenErrorMsg.value)
   } finally {
     regeneratingIdx.value = -1
   }
@@ -220,6 +259,7 @@ async function regenerateSingleChapter(idx) {
 async function saveCalibratedVersion() {
   if (!selectedVideoId.value || !editableChapters.value.length || savingVersion.value) return
   savingVersion.value = true
+  actionErrorMsg.value = ''
   try {
     const normalized = editableChapters.value.map((ch, idx) => {
       syncKpArray(ch)
@@ -239,44 +279,79 @@ async function saveCalibratedVersion() {
     })
     emit('notify', `已保存人工校准快照（第 ${ver.version_no} 版）`)
     await selectVideo(selectedVideoId.value)
+  } catch (err) {
+    actionErrorMsg.value = err.message || '保存人工校准版本失败'
   } finally {
     savingVersion.value = false
   }
 }
 
 async function publishVersion(versionId) {
-  const res = await teacherApi.publishOutlineVersion(selectedVideoId.value, versionId)
-  emit('notify', `提纲第 ${res.version_no} 版已正式发布，学生端现可阅读与跳转。`)
-  emit('refresh-courses')
-  await selectVideo(selectedVideoId.value)
+  actionErrorMsg.value = ''
+  try {
+    const res = await teacherApi.publishOutlineVersion(selectedVideoId.value, versionId)
+    emit('notify', `提纲第 ${res.version_no} 版已正式发布，学生端现可阅读与跳转。`)
+    emit('refresh-courses')
+    await selectVideo(selectedVideoId.value)
+  } catch (err) {
+    actionErrorMsg.value = err.message || '发布提纲版本失败'
+  }
 }
 
 async function submitOutlineQualityFeedback() {
-  if (!props.course?.id || submittingFeedback.value) return
-  submittingFeedback.value = true
+  if (!selectedVideoId.value || submittingQuality.value) return
+  const reason = qualityReason.value.trim()
+  if (!reason) {
+    actionErrorMsg.value = '请简要填写提纲质量问题说明'
+    return
+  }
+  submittingQuality.value = true
+  actionErrorMsg.value = ''
   try {
-    const note = feedbackReason.value.trim() || '章节切分边界或摘要不够准确'
+    const summaryText = editableChapters.value
+      .slice(0, 6)
+      .map((c, idx) => `${idx + 1}. ${c.title} (${c.start_sec}-${c.end_sec}s)`)
+      .join('\n')
     await teacherApi.submitQualityFeedback(props.course.id, {
       sample_type: 'outline',
-      video_id: selectedVideoId.value || null,
-      input_text: `视频提纲校准反馈：${videoMeta.value?.title || selectedVideoId.value}`,
-      model_output: JSON.stringify(editableChapters.value.slice(0, 3).map((c) => ({ title: c.title, summary: c.summary }))),
-      reason: note,
-      note,
-      admin_note: note,
+      input_text: `视频：${videoMeta.value?.title || selectedVideoId.value}`,
+      model_output: summaryText || '空提纲',
+      reason,
     })
-    feedbackReason.value = ''
-    showFeedbackBar.value = false
-    emit('notify', '章节提纲质量问题已上报至管理端评测样本池。')
+    qualityReason.value = ''
+    showQualityBox.value = false
+    emit('notify', '已上报 AI 提纲质量问题至评测样本池。')
   } catch (err) {
-    emit('notify', `上报失败：${err.message}`)
+    actionErrorMsg.value = err.message || '上报质量问题失败'
   } finally {
-    submittingFeedback.value = false
+    submittingQuality.value = false
   }
 }
 
 function statusLabel(status) {
   return formatStatus(status)
+}
+
+const deletingVideoId = ref('')
+
+async function handleDeleteVideo(v) {
+  if (!v?.id || deletingVideoId.value) return
+  if (typeof window !== 'undefined' && !window.confirm(`确认删除授课视频《${v.title}》吗？删除后将清理对应章节提纲与检索索引。`)) {
+    return
+  }
+  deletingVideoId.value = v.id
+  try {
+    await teacherApi.deleteVideo(v.id)
+    if (selectedVideoId.value === v.id) {
+      selectVideo('')
+    }
+    emit('notify', `视频《${v.title}》已删除。`)
+    emit('refresh-courses')
+  } catch (err) {
+    emit('notify', `删除视频失败：${err.message}`)
+  } finally {
+    deletingVideoId.value = ''
+  }
 }
 
 function formatChangeNote(note) {
@@ -312,9 +387,19 @@ function formatChangeNote(note) {
               <span class="vid-title">{{ v.title }}</span>
               <span class="label-text" style="margin-left: 8px;">{{ formatSeconds(v.duration_sec) }}</span>
             </div>
-            <span class="badge" :class="{ 'badge-danger': v.outline_status === 'failed' }">
-              {{ statusLabel(v.outline_status) }}
-            </span>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="badge" :class="{ 'badge-danger': v.outline_status === 'failed' }">
+                {{ statusLabel(v.outline_status) }}
+              </span>
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                :disabled="deletingVideoId === v.id"
+                @click.stop="handleDeleteVideo(v)"
+              >
+                {{ deletingVideoId === v.id ? '删除中...' : '删除视频' }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -332,28 +417,31 @@ function formatChangeNote(note) {
           <div class="ink-progress" style="margin: 8px 0 6px;">
             <div class="ink-progress-fill" :style="{ width: `${Math.max(5, jobProgress)}%` }"></div>
           </div>
-          <div class="muted-text" style="font-size: 12px;">
-            后台每 3 秒自动同步任务进度，完成后章节草稿将自动载入下方编辑器。
-          </div>
         </div>
         <button type="button" class="btn btn-sm btn-outline" :disabled="syncingJob" @click="pollVideoJob">
           {{ syncingJob ? '同步中...' : '刷新状态' }}
         </button>
       </div>
+
+      <!-- 智能切分、重生成或保存发布报错提示条 -->
+      <div v-if="failedErrorMsg || regenErrorMsg || actionErrorMsg" class="callout" style="margin-top: 16px; border-color: #ef4444; background: #fef2f2; color: #991b1b;">
+        <span class="callout-icon" aria-hidden="true">!</span>
+        <div class="block-body">
+          <strong>{{ actionErrorMsg ? '操作失败' : '智能生成失败' }}</strong>
+          <div style="margin-top: 4px; font-size: 13px;">{{ actionErrorMsg || failedErrorMsg || regenErrorMsg }}</div>
+        </div>
+      </div>
     </section>
 
-    <!-- 2. 章节提纲块编辑器（拖拽排序 + 单章节重生成 + 增删节 + 质量问题上报） -->
+    <!-- 2. 章节提纲块编辑器 -->
     <section class="doc-section" v-if="selectedVideoId">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">章节边界与提要编辑</h2>
-          <div class="label-text">悬停章节块左侧拖拽手柄可排序；支持按章智能重新生成、拆合与增删</div>
-        </div>
+        <h2 class="section-title">章节边界与提要编辑</h2>
         <div class="btn-row">
-          <button type="button" class="btn btn-outline btn-sm" @click="addEmptyChapter">+ 新增空章节</button>
-          <button type="button" class="btn btn-sm btn-danger" @click="showFeedbackBar = !showFeedbackBar">
-            上报智能提纲质量问题
+          <button type="button" class="btn btn-outline btn-sm" @click="showQualityBox = !showQualityBox">
+            {{ showQualityBox ? '收起反馈' : '上报 AI 提纲质量问题' }}
           </button>
+          <button type="button" class="btn btn-outline btn-sm" @click="addEmptyChapter">+ 新增空章节</button>
           <button
             type="button"
             class="btn btn-primary btn-sm"
@@ -365,19 +453,24 @@ function formatChangeNote(note) {
         </div>
       </div>
 
-      <!-- 上报智能提纲质量问题折叠条 -->
-      <div v-if="showFeedbackBar" class="card feedback-bar" style="margin-bottom: 16px;">
-        <input
-          v-model="feedbackReason"
-          class="input"
-          style="flex: 1;"
-          placeholder="描述智能生成提纲存在的质量问题（如：时间戳切分过碎、专业术语识别有误）..."
-          @keyup.enter="submitOutlineQualityFeedback"
-        />
-        <button type="button" class="btn btn-sm" @click="showFeedbackBar = false">取消</button>
-        <button type="button" class="btn btn-primary btn-sm" :disabled="submittingFeedback" @click="submitOutlineQualityFeedback">
-          {{ submittingFeedback ? '上报中...' : '提交至质量样本池' }}
-        </button>
+      <div v-if="showQualityBox" class="callout" style="margin-bottom: 16px; align-items: center;">
+        <div class="block-body" style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; width: 100%;">
+          <input
+            v-model="qualityReason"
+            class="input"
+            style="flex: 1; min-width: 220px;"
+            placeholder="请描述 AI 切分或提要的质量问题（如时间点偏移、要点遗漏）..."
+            @keyup.enter="submitOutlineQualityFeedback"
+          />
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="submittingQuality"
+            @click="submitOutlineQualityFeedback"
+          >
+            {{ submittingQuality ? '上报中...' : '提交质量样本' }}
+          </button>
+        </div>
       </div>
 
       <input
@@ -411,16 +504,12 @@ function formatChangeNote(note) {
 
             <textarea v-model="ch.summary" class="textarea" rows="2" placeholder="章节内容提要..."></textarea>
 
-            <!-- 知识点标签编辑行 -->
-            <div class="kp-edit-row">
-              <span class="label-text" style="flex-shrink: 0;">知识点标签：</span>
-              <input
-                v-model="ch._kpStr"
-                class="inline-input kp-line-input"
-                placeholder="输入知识点（逗号分隔）..."
-                @blur="syncKpArray(ch)"
-              />
-            </div>
+            <input
+              v-model="ch._kpStr"
+              class="input"
+              placeholder="本节知识点（逗号分隔，如：注意力机制, QKV 投影）"
+              @blur="syncKpArray(ch)"
+            />
 
             <!-- 单章节智能重新生成指令与工具栏 -->
             <div class="ch-action-line">
@@ -428,7 +517,7 @@ function formatChangeNote(note) {
                 <input
                   v-model="ch._instruction"
                   class="inline-input regen-input"
-                  placeholder="可选重生成提示（如：侧重数学推导）..."
+                  placeholder="可选重生成提示..."
                 />
                 <button
                   type="button"
@@ -469,7 +558,6 @@ function formatChangeNote(note) {
     <section class="doc-section" v-if="outlineVersions.length">
       <div class="section-header">
         <h2 class="section-title">提纲版本历史</h2>
-        <span class="label-text">支持载入任意历史快照或一键切换线上发布版</span>
       </div>
 
       <div class="block-list">
@@ -532,14 +620,6 @@ function formatChangeNote(note) {
   transition: width 250ms ease;
 }
 
-.feedback-bar {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-8);
-  flex-wrap: wrap;
-  background-color: var(--surface-white-page);
-}
-
 .chapter-editor-list {
   display: flex;
   flex-direction: column;
@@ -580,18 +660,6 @@ function formatChangeNote(note) {
 .sec-input {
   width: 72px;
   font-family: var(--font-mono);
-}
-
-.kp-edit-row {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-8);
-  border-bottom: 1px dashed var(--color-hairline);
-}
-
-.kp-line-input {
-  flex: 1;
-  font-size: 12.5px;
 }
 
 .ch-action-line {

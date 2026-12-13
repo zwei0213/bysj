@@ -19,9 +19,50 @@ import uuid
 SERVICE_KEY = os.environ.get("AI_SERVICE_KEY", "dev-service-key-change-in-prod")
 OPS_KEY = os.environ.get("AI_OPS_KEY", "dev-ops-key-change-in-prod")
 
+_MOCK_GATEWAY_FIELDS = (
+    "openai_base_url",
+    "openai_api_key",
+    "openai_model",
+    "openai_embedding_model",
+    "openai_asr_model",
+    "openai_ocr_model",
+    "dashscope_api_base",
+    "dashscope_api_key",
+    "gemini_api_key",
+    "gemini_model",
+    "gemini_embedding_model",
+    "asr_provider",
+    "whisper_model_size",
+)
+_MOCK_GATEWAY_FIELDS_SET = frozenset(_MOCK_GATEWAY_FIELDS)
+_MOCK_SECRET_FIELDS = frozenset({"openai_api_key", "dashscope_api_key", "gemini_api_key"})
+_MOCK_FORBIDDEN_FIELDS = frozenset(
+    {
+        "ai_service_key",
+        "ai_ops_key",
+        "webhook_signing_secret",
+        "data_dir",
+        "qdrant_url",
+        "qdrant_api_key",
+        "qdrant_collection_prefix",
+        "app_env",
+        "allowed_internal_hosts",
+        "max_media_download_mb",
+    }
+)
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _mask_secret(val: str) -> str:
+    cleaned = val.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 8:
+        return "****"
+    return f"{cleaned[:3]}****{cleaned[-4:]}"
 
 
 _MOCK_STATE: dict[str, Any] = {
@@ -47,6 +88,25 @@ _MOCK_STATE: dict[str, Any] = {
         "rate_limit_per_minute": {
             "student": 30,
             "teacher": 60,
+            "admin": 120,
+        },
+        "model_gateway": {
+            "openai_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "openai_model": "qwen-plus",
+            "openai_embedding_model": "text-embedding-v4",
+            "openai_asr_model": "paraformer-v2",
+            "openai_ocr_model": "qwen-vl-ocr",
+            "dashscope_api_base": "https://dashscope.aliyuncs.com",
+            "has_dashscope_api_key": False,
+            "dashscope_api_key_masked": "",
+            "asr_provider": "dashscope",
+            "whisper_model_size": "small",
+            "has_openai_api_key": False,
+            "openai_api_key_masked": "",
+            "gemini_model": "gemini-2.5-flash",
+            "gemini_embedding_model": "text-embedding-004",
+            "has_gemini_api_key": False,
+            "gemini_api_key_masked": "",
         },
         "updated_at": _now(),
     },
@@ -77,9 +137,20 @@ def _error_envelope(code: str, message: str, req_id: str, details: list[dict[str
     ).encode("utf-8")
 
 
+def _parse_int_query(query: dict[str, list[str]], name: str, default: int, *, min_val: int = 1, max_val: int | None = None) -> int:
+    raw = (query.get(name) or [str(default)])[0]
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"查询参数 {name} 必须为整数") from exc
+    if val < min_val or (max_val is not None and val > max_val):
+        raise ValueError(f"查询参数 {name} 超出允许范围")
+    return val
+
+
 def _paginate(items: list[Any], query: dict[str, list[str]]) -> tuple[list[Any], dict[str, int]]:
-    page = max(1, int((query.get("page") or ["1"])[0]))
-    page_size = max(1, min(100, int((query.get("page_size") or ["20"])[0])))
+    page = _parse_int_query(query, "page", 1, min_val=1)
+    page_size = _parse_int_query(query, "page_size", 20, min_val=1, max_val=100)
     total = len(items)
     total_pages = max(1, (total + page_size - 1) // page_size)
     start = (page - 1) * page_size
@@ -98,12 +169,27 @@ class ContractMockHandler(BaseHTTPRequestHandler):
     def _req_id(self) -> str:
         return self.headers.get("X-Request-ID") or f"mock_{uuid.uuid4().hex[:10]}"
 
-    def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
+    def _read_json(self) -> dict[str, Any] | None:
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_error(400, "INVALID_CONTENT_LENGTH", "请求头 Content-Length 必须为非负整数")
+            return None
         if length <= 0:
             return {}
-        raw = self.rfile.read(length).decode("utf-8")
-        return json.loads(raw) if raw.strip() else {}
+        try:
+            raw = self.rfile.read(length).decode("utf-8")
+            if not raw.strip():
+                return {}
+            parsed = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_error(400, "INVALID_JSON", f"请求体不是合法的 JSON 格式: {exc}")
+            return None
+        if not isinstance(parsed, dict):
+            self._send_error(422, "VALIDATION_ERROR", "请求体 JSON 顶层必须为对象")
+            return None
+        return parsed
 
     def _send(
         self,
@@ -175,24 +261,31 @@ class ContractMockHandler(BaseHTTPRequestHandler):
 
         if path == "/metrics":
             jobs_list = list(_MOCK_STATE["jobs"].values())
-            succeeded_cnt = sum(1 for j in jobs_list if j.get("status") == "succeeded")
-            failed_cnt = sum(1 for j in jobs_list if j.get("status") == "failed")
-            queued_cnt = sum(1 for j in jobs_list if j.get("status") == "queued")
+            tokens = int(_MOCK_STATE["tokens_total"])
+            prompt_tokens = int(tokens * 0.6)
+            completion_tokens = tokens - prompt_tokens
+            status_counts = {
+                st: sum(1 for j in jobs_list if j.get("status") == st)
+                for st in ("queued", "running", "succeeded", "failed", "cancelled")
+            }
             prom_lines = [
-                "# HELP ai_tutor_calls_total Total number of AI capability calls",
+                "# HELP ai_tutor_calls_total Total number of AI capability invocations",
                 "# TYPE ai_tutor_calls_total counter",
                 f'ai_tutor_calls_total{{capability="all"}} {_MOCK_STATE["calls_total"]}',
-                "# HELP ai_tutor_tokens_total Total tokens processed",
+                "# HELP ai_tutor_tokens_total Total prompt and completion tokens processed",
                 "# TYPE ai_tutor_tokens_total counter",
-                f'ai_tutor_tokens_total{{type="total"}} {_MOCK_STATE["tokens_total"]}',
-                "# HELP ai_tutor_degraded_calls_total Total degraded fallback calls",
+                f'ai_tutor_tokens_total{{type="prompt"}} {prompt_tokens}',
+                f'ai_tutor_tokens_total{{type="completion"}} {completion_tokens}',
+                "# HELP ai_tutor_degraded_calls_total Total number of degraded fallback AI calls",
                 "# TYPE ai_tutor_degraded_calls_total counter",
                 "ai_tutor_degraded_calls_total 0",
                 "# HELP ai_tutor_jobs_count Current count of async AI jobs by status",
                 "# TYPE ai_tutor_jobs_count gauge",
-                f'ai_tutor_jobs_count{{status="queued"}} {queued_cnt}',
-                f'ai_tutor_jobs_count{{status="succeeded"}} {succeeded_cnt}',
-                f'ai_tutor_jobs_count{{status="failed"}} {failed_cnt}',
+                f'ai_tutor_jobs_count{{status="queued"}} {status_counts["queued"]}',
+                f'ai_tutor_jobs_count{{status="running"}} {status_counts["running"]}',
+                f'ai_tutor_jobs_count{{status="succeeded"}} {status_counts["succeeded"]}',
+                f'ai_tutor_jobs_count{{status="failed"}} {status_counts["failed"]}',
+                f'ai_tutor_jobs_count{{status="cancelled"}} {status_counts["cancelled"]}',
                 "",
             ]
             self._send_text(200, "\n".join(prom_lines))
@@ -212,6 +305,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                         "assessment_generator": "v1_knowledge_driven_quiz_generator",
                         "recommender": "v1_rule_and_topic_similarity",
                         "question_clusterer": "v1_keyword_semantic_clusterer",
+                        "v2_flags_snapshot": str(_MOCK_STATE["runtime_config"]["feature_flags"]),
                     },
                 },
             )
@@ -222,13 +316,23 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             status_f = (query.get("status") or [None])[0]
             course_f = (query.get("course_id") or [None])[0]
             type_f = (query.get("job_type") or [None])[0]
+            start_f = (query.get("start_time") or [None])[0]
+            end_f = (query.get("end_time") or [None])[0]
             if status_f:
                 jobs = [j for j in jobs if j["status"] == status_f]
             if course_f:
                 jobs = [j for j in jobs if j["course_id"] == course_f]
             if type_f:
                 jobs = [j for j in jobs if j["job_type"] == type_f]
-            items, pagination = _paginate(jobs, query)
+            if start_f:
+                jobs = [j for j in jobs if (j.get("created_at") or "") >= start_f]
+            if end_f:
+                jobs = [j for j in jobs if (j.get("created_at") or "") <= end_f]
+            try:
+                items, pagination = _paginate(jobs, query)
+            except ValueError as exc:
+                self._send_error(422, "VALIDATION_ERROR", str(exc))
+                return
             self._send(200, {"items": items}, pagination=pagination)
             return
 
@@ -267,12 +371,16 @@ class ContractMockHandler(BaseHTTPRequestHandler):
         if path == "/v1/ops/metrics/usage":
             calls = _MOCK_STATE["calls_total"]
             tokens = _MOCK_STATE["tokens_total"]
+            prompt_tokens = int(tokens * 0.6)
+            completion_tokens = tokens - prompt_tokens
             prov = _MOCK_STATE["runtime_config"]["active_provider"]
             cost = 0.0 if str(prov).startswith("local") else round(tokens * 0.0000006, 6)
             self._send(
                 200,
                 {
                     "total_calls": calls,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
                     "total_tokens": tokens,
                     "estimated_total_cost_usd": cost,
                     "avg_latency_ms": 12.5 if calls > 0 else 0.0,
@@ -297,7 +405,11 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             course_f = (query.get("course_id") or [None])[0]
             if course_f:
                 samples = [s for s in samples if s["course_id"] == course_f]
-            items, pagination = _paginate(samples, query)
+            try:
+                items, pagination = _paginate(samples, query)
+            except ValueError as exc:
+                self._send_error(422, "VALIDATION_ERROR", str(exc))
+                return
             self._send(200, {"items": items}, pagination=pagination)
             return
 
@@ -309,47 +421,13 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             job_id = path.rsplit("/", 1)[-1]
             existing = _MOCK_STATE["jobs"].get(job_id)
             if existing:
-                existing["status"] = "succeeded"
-                existing["progress"] = 100
+                if existing.get("status") == "queued":
+                    existing["status"] = "succeeded"
+                    existing["progress"] = 100
+                    existing["updated_at"] = _now()
                 self._send(200, existing)
                 return
-            self._send(
-                200,
-                {
-                    "job_id": job_id,
-                    "job_type": "video_chapterization",
-                    "course_id": "crs_mock",
-                    "status": "succeeded",
-                    "progress": 100,
-                    "retry_count": 0,
-                    "result": {
-                        "chapters": [
-                            {
-                                "order_index": 1,
-                                "title": "课程导引与核心概念",
-                                "summary": "介绍本节背景与总体脉络。",
-                                "start_sec": 0,
-                                "end_sec": 180,
-                                "knowledge_points": ["核心概念"],
-                            },
-                            {
-                                "order_index": 2,
-                                "title": "关键算法推导与案例",
-                                "summary": "结合实例拆解核心步骤。",
-                                "start_sec": 180,
-                                "end_sec": 420,
-                                "knowledge_points": ["算法推导"],
-                            },
-                        ],
-                        "transcript_segments": [
-                            {"start_sec": 0, "end_sec": 30, "text": "欢迎同学们来到本门智能课程的第一讲。"},
-                            {"start_sec": 180, "end_sec": 215, "text": "接下来我们进入核心算法的推导环节。"},
-                        ],
-                    },
-                    "created_at": _now(),
-                    "updated_at": _now(),
-                },
-            )
+            self._send_error(404, "JOB_NOT_FOUND", f"未找到异步任务: {job_id}")
             return
 
         self._send_error(404, "NOT_FOUND", f"未找到路由: {path}")
@@ -360,6 +438,8 @@ class ContractMockHandler(BaseHTTPRequestHandler):
         if not self._check_auth(path):
             return
         body = self._read_json()
+        if body is None:
+            return
         parts = path.strip("/").split("/")
         # /v1/knowledge-bases/{course_id}/documents/{document_id}
         if len(parts) == 5 and parts[0] == "v1" and parts[1] == "knowledge-bases" and parts[3] == "documents":
@@ -401,6 +481,13 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if len(parts) == 4 and parts[0] == "v1" and parts[1] == "ops" and parts[2] == "feedback-samples":
+            sample_id = parts[3]
+            before = len(_MOCK_STATE["feedback_samples"])
+            _MOCK_STATE["feedback_samples"] = [s for s in _MOCK_STATE["feedback_samples"] if s.get("sample_id") != sample_id]
+            deleted = len(_MOCK_STATE["feedback_samples"]) < before
+            self._send(200, {"deleted": deleted, "sample_id": sample_id})
+            return
         self._send_error(404, "NOT_FOUND", f"未找到路由: {path}")
 
     def do_PATCH(self) -> None:
@@ -409,18 +496,79 @@ class ContractMockHandler(BaseHTTPRequestHandler):
         if not self._check_auth(path):
             return
         body = self._read_json()
+        if body is None:
+            return
         if path == "/v1/ops/runtime-config":
+            raw_gw = body.get("model_gateway")
+            if isinstance(raw_gw, dict):
+                for k in raw_gw.keys():
+                    if str(k) in _MOCK_FORBIDDEN_FIELDS:
+                        self._send_error(400, "FORBIDDEN_CONFIG_FIELD", f"禁止通过运行时配置修改受保护的系统字段: {k}")
+                        return
+            for k in body.keys():
+                if str(k) in _MOCK_FORBIDDEN_FIELDS:
+                    self._send_error(400, "FORBIDDEN_CONFIG_FIELD", f"禁止通过运行时配置修改受保护的系统字段: {k}")
+                    return
+
+            validated_rates: dict[str, int] | None = None
+            if body.get("rate_limit_per_minute") is not None:
+                if not isinstance(body.get("rate_limit_per_minute"), dict):
+                    self._send_error(422, "VALIDATION_ERROR", "rate_limit_per_minute 必须为对象")
+                    return
+                validated_rates = {}
+                for role_k, quota_v in body["rate_limit_per_minute"].items():
+                    if isinstance(quota_v, bool):
+                        self._send_error(422, "VALIDATION_ERROR", "rate_limit_per_minute 配额必须为 >= 1 的正整数")
+                        return
+                    try:
+                        iv = int(quota_v)
+                    except (TypeError, ValueError):
+                        self._send_error(422, "VALIDATION_ERROR", "rate_limit_per_minute 配额必须为 >= 1 的正整数")
+                        return
+                    if iv < 1:
+                        self._send_error(422, "VALIDATION_ERROR", "rate_limit_per_minute 配额必须为 >= 1 的正整数")
+                        return
+                    validated_rates[str(role_k)] = iv
+
             cfg = _MOCK_STATE["runtime_config"]
             if body.get("active_provider") in ("local", "openai", "gemini"):
                 cfg["active_provider"] = body["active_provider"]
             if body.get("confidence_threshold") is not None:
-                cfg["confidence_threshold"] = float(body["confidence_threshold"])
+                try:
+                    cfg["confidence_threshold"] = float(body["confidence_threshold"])
+                except (TypeError, ValueError):
+                    self._send_error(422, "VALIDATION_ERROR", "confidence_threshold 必须为数值")
+                    return
             if isinstance(body.get("feature_flags"), dict):
                 cfg["feature_flags"].update(body["feature_flags"])
             if isinstance(body.get("safety_filter"), dict):
                 cfg["safety_filter"].update(body["safety_filter"])
-            if isinstance(body.get("rate_limit_per_minute"), dict):
-                cfg["rate_limit_per_minute"].update(body["rate_limit_per_minute"])
+            if validated_rates is not None:
+                cfg["rate_limit_per_minute"].update(validated_rates)
+
+            gw_in: dict[str, Any] = {}
+            if isinstance(raw_gw, dict):
+                for k, v in raw_gw.items():
+                    if k in _MOCK_GATEWAY_FIELDS_SET and v is not None:
+                        gw_in[k] = v
+            for k in _MOCK_GATEWAY_FIELDS:
+                if body.get(k) is not None:
+                    gw_in[k] = body[k]
+
+            gw_state = cfg.setdefault("model_gateway", {})
+            for k, raw_v in gw_in.items():
+                v = str(raw_v).strip()
+                if k in _MOCK_SECRET_FIELDS:
+                    has_key = f"has_{k}"
+                    masked_key = f"{k}_masked"
+                    if v == "CLEAR":
+                        gw_state[has_key] = False
+                        gw_state[masked_key] = ""
+                    elif v and "****" not in v:
+                        gw_state[has_key] = True
+                        gw_state[masked_key] = _mask_secret(v)
+                else:
+                    gw_state[k] = v
             cfg["updated_at"] = _now()
             self._send(200, cfg)
             return
@@ -432,6 +580,8 @@ class ContractMockHandler(BaseHTTPRequestHandler):
         if not self._check_auth(path):
             return
         body = self._read_json()
+        if body is None:
+            return
 
         if path == "/v1/jobs":
             idem_key = self.headers.get("Idempotency-Key")
@@ -488,10 +638,14 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/chapters/regenerations":
+            try:
+                start_sec = max(0, int(body.get("start_sec", 0)))
+                end_sec = max(start_sec + 1, int(body.get("end_sec", 60)))
+            except (TypeError, ValueError):
+                self._send_error(422, "VALIDATION_ERROR", "start_sec 与 end_sec 必须为整数")
+                return
             _MOCK_STATE["calls_total"] += 1
             _MOCK_STATE["tokens_total"] += 120
-            start_sec = int(body.get("start_sec", 0))
-            end_sec = max(start_sec + 1, int(body.get("end_sec", 60)))
             instr = body.get("instruction") or "结构化精修"
             base_title = body.get("current_title") or body.get("video_title") or "核心章节"
             self._send(
@@ -535,11 +689,68 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/v1/tutor/replies/stream":
+            _MOCK_STATE["calls_total"] += 1
+            _MOCK_STATE["tokens_total"] += 160
+            answer = f"【Mock 助教回答】针对您的问题「{body.get('question', '')}」，根据课程讲义，核心要点在于分层解耦与契约先行。"
+            payload_done = {
+                "answer": answer,
+                "confidence": 0.91,
+                "needs_teacher_review": False,
+                "policy_blocked": False,
+                "degraded": False,
+                "strategy_used": "v1_course_isolated_rag",
+                "citations": [
+                    {
+                        "source_type": "document",
+                        "source_id": "doc_mock_1",
+                        "title": "第一章讲义",
+                        "snippet": "核心要点在于分层解耦与契约先行。",
+                        "timestamp_sec": None,
+                        "score": 0.89,
+                    }
+                ],
+                "suggested_followups": ["能举一个实际场景的例子吗？", "这一节常考的知识点有哪些？"],
+            }
+            sse_text = (
+                f"event: delta\ndata: {json.dumps({'event': 'delta', 'delta': answer}, ensure_ascii=False)}\n\n"
+                f"event: done\ndata: {json.dumps({'event': 'done', 'data': payload_done}, ensure_ascii=False)}\n\n"
+            )
+            self._send_text(200, sse_text, content_type="text/event-stream; charset=utf-8")
+            return
+
+        if path == "/v1/ocr/extractions":
+            images = body.get("images")
+            if not isinstance(images, list) or not images or len(images) > 30:
+                self._send_error(422, "VALIDATION_ERROR", "images 必须为 1~30 项的非空列表")
+                return
+            _MOCK_STATE["calls_total"] += 1
+            _MOCK_STATE["tokens_total"] += 100 * len(images)
+            ocr_model = (_MOCK_STATE["runtime_config"].get("model_gateway") or {}).get("openai_ocr_model", "qwen-vl-ocr")
+            pages = [
+                {
+                    "index": idx,
+                    "text": f"# Mock OCR 第 {idx + 1} 页\n\n已抽取扫描页课程正文与公式内容。",
+                    "ok": True,
+                }
+                for idx, _ in enumerate(images)
+            ]
+            self._send(200, {"pages": pages, "model": ocr_model, "degraded": False})
+            return
+
         if path == "/v1/assessments/generations":
+            scope = body.get("scope") or {}
+            if not isinstance(scope, dict):
+                self._send_error(422, "VALIDATION_ERROR", "scope 必须为对象")
+                return
+            try:
+                count = max(1, min(20, int(scope.get("count") or 4)))
+            except (TypeError, ValueError):
+                self._send_error(422, "VALIDATION_ERROR", "scope.count 必须为整数")
+                return
             _MOCK_STATE["calls_total"] += 1
             _MOCK_STATE["tokens_total"] += 220
-            scope = body.get("scope") or {}
-            count = max(1, min(20, int(scope.get("count") or 1)))
+            vid = scope.get("video_id") or ((scope.get("video_ids") or [None])[0])
             keys = ["A", "B", "C", "D"]
             questions = []
             for idx in range(count):
@@ -561,6 +772,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                         "explanation": f"正确答案 {ans_key}：通过异步任务协议可彻底解耦并避免网关超时。",
                         "difficulty": "medium",
                         "knowledge_point": "异步任务协议",
+                        "video_id": vid,
                         "chapter_id": None,
                     }
                 )
@@ -577,12 +789,16 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/recommendations/generations":
+            try:
+                top_k = max(1, min(10, int(body.get("top_k") or 4)))
+            except (TypeError, ValueError):
+                self._send_error(422, "VALIDATION_ERROR", "top_k 必须为整数")
+                return
             _MOCK_STATE["calls_total"] += 1
             _MOCK_STATE["tokens_total"] += 90
             candidates = body.get("candidate_items") or [
                 {"item_id": "ch_mock_1", "item_type": "chapter", "course_id": body.get("course_id", "crs_mock"), "title": "第一章重点复习"}
             ]
-            top_k = max(1, min(10, int(body.get("top_k") or 4)))
             items = [
                 {
                     "item_id": c.get("item_id", f"item_{i}"),
@@ -626,16 +842,10 @@ class ContractMockHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/v1/ops/jobs/") and path.endswith("/retries"):
             job_id = path.split("/")[4]
-            job_obj = _MOCK_STATE["jobs"].get(job_id) or {
-                "job_id": job_id,
-                "job_type": "video_chapterization",
-                "course_id": "crs_mock",
-                "status": "queued",
-                "progress": 0,
-                "retry_count": 0,
-                "payload": {},
-                "created_at": _now(),
-            }
+            job_obj = _MOCK_STATE["jobs"].get(job_id)
+            if not job_obj:
+                self._send_error(404, "JOB_NOT_FOUND", f"未找到异步任务: {job_id}")
+                return
             if isinstance(body.get("override_payload"), dict):
                 job_obj.setdefault("payload", {}).update(body["override_payload"])
             job_obj["retry_count"] = int(job_obj.get("retry_count", 0)) + 1
@@ -677,7 +887,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 "model_output": body.get("model_output", ""),
                 "expected_correction": body.get("expected_correction"),
                 "tags": body.get("tags", []),
-                "status": "queued_for_harness_eval",
+                "status": str(body.get("status") or "queued_for_harness_eval"),
                 "created_at": _now(),
             }
             _MOCK_STATE["feedback_samples"].insert(0, sample)

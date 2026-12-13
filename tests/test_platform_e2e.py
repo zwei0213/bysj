@@ -29,7 +29,7 @@ PROD_WH_SECRET = "whsec_commercial_e2e_secret_0123456789abcdef"
 ADMIN_BOOTSTRAP_PWD = "AdminProd!2026Safe"
 
 
-def _load_isolated_apps(tmp_path: Path):
+def _load_isolated_apps(tmp_path: Path, *, allow_local_fallback: bool = True):
     """在独立命名空间分别以 APP_ENV=production 加载 AI 服务与工程后端。"""
     for mod_name in list(sys.modules.keys()):
         if mod_name == "app" or mod_name.startswith("app."):
@@ -45,6 +45,10 @@ def _load_isolated_apps(tmp_path: Path):
     ai_cfg.settings.ai_service_key = PROD_SVC_KEY
     ai_cfg.settings.ai_ops_key = PROD_OPS_KEY
     ai_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
+    ai_cfg.settings.ai_provider = "local"
+    ai_cfg.settings.openai_api_key = ""
+    ai_cfg.settings.gemini_api_key = ""
+    ai_cfg.settings.allow_local_fallback = allow_local_fallback
     ai_cfg.settings.data_dir = str(tmp_path / "ai_data")
 
     ai_main = importlib.import_module("app.main")
@@ -147,6 +151,30 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
         )
         assert csv_import.status_code == 201
         assert csv_import.json()["data"]["created_count"] == 2
+
+        # 验证自助注册强制要求至少 8 位密码（拒绝 1234 弱密码）
+        weak_reg = client.post(
+            "/api/v1/auth/registrations",
+            json={
+                "username": "stu_simple_pwd",
+                "password": "1234",
+                "display_name": "简密同学",
+                "email": "",
+                "role": "student",
+            },
+        )
+        assert weak_reg.status_code == 422, weak_reg.text
+        simple_reg = client.post(
+            "/api/v1/auth/registrations",
+            json={
+                "username": "stu_simple_pwd",
+                "password": "StuSafe#2026",
+                "display_name": "简密同学",
+                "email": "",
+                "role": "student",
+            },
+        )
+        assert simple_reg.status_code == 201, simple_reg.text
 
         # 门户自助注册学生账号 + 验证 Refresh Token 轮换 + 修改密码闭环
         reg_stu = client.post(
@@ -284,6 +312,26 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
         assert play.status_code == 200
         assert len(play.json()["data"]["chapters"]) == 2
 
+        # 教师修改已上传视频名称（空名称校验 + 学生端回放同步更新）
+        bad_rename = client.patch(
+            f"/api/v1/teacher/videos/{new_vid_id}",
+            headers=tea_h,
+            json={"title": "   "},
+        )
+        assert bad_rename.status_code == 400
+
+        renamed = client.patch(
+            f"/api/v1/teacher/videos/{new_vid_id}",
+            headers=tea_h,
+            json={"title": "第一讲：vLLM KV Cache 与 PagedAttention 精讲"},
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["data"]["title"] == "第一讲：vLLM KV Cache 与 PagedAttention 精讲"
+
+        play_renamed = client.get(f"/api/v1/videos/{new_vid_id}/playback", headers=stu_h)
+        assert play_renamed.status_code == 200
+        assert play_renamed.json()["data"]["title"] == "第一讲：vLLM KV Cache 与 PagedAttention 精讲"
+
         # -----------------------------------------------------
         # 3. 内部签名 Webhook 防伪造、防重放与幂等去重校验
         # -----------------------------------------------------
@@ -402,9 +450,16 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
         gen_q = client.post(
             f"/api/v1/teacher/courses/{course_id}/question-generations",
             headers=tea_h,
-            json={"knowledge_points": ["KV Cache", "PagedAttention"], "count": 3},
+            json={"video_id": new_vid_id, "knowledge_points": ["KV Cache", "PagedAttention"], "count": 3},
         )
         assert gen_q.status_code == 201
+        vid_qs = client.get(
+            f"/api/v1/teacher/courses/{course_id}/questions?video_id={new_vid_id}",
+            headers=tea_h,
+        )
+        assert vid_qs.status_code == 200
+        assert len(vid_qs.json()["data"]["items"]) == 3
+        assert all(item["video_id"] == new_vid_id for item in vid_qs.json()["data"]["items"])
         for qid in gen_q.json()["data"]["question_ids"]:
             rev = client.patch(
                 f"/api/v1/teacher/questions/{qid}",
@@ -412,6 +467,41 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
                 json={"review_status": "approved"},
             )
             assert rev.status_code == 200
+
+        # 验证学生端按视频/章节随堂测验严格只出该视频的题，且绝不串用其他视频题目
+        up_vid2 = client.post(
+            f"/api/v1/teacher/courses/{course_id}/videos",
+            headers=tea_h,
+            json={
+                "title": "第 2 讲：FlashAttention 算子融合",
+                "duration_sec": 180,
+                "raw_transcript_text": "FlashAttention 通过分块 Tiling 与在线 Softmax 重计算减少 HBM 读写次数。",
+                "knowledge_points": ["FlashAttention"],
+                "run_inline": True,
+            },
+        )
+        assert up_vid2.status_code == 202
+        vid2_id = up_vid2.json()["data"]["video_id"]
+        vid2_vers = client.get(f"/api/v1/teacher/videos/{vid2_id}/outline-versions", headers=tea_h).json()["data"]["versions"]
+        client.post(f"/api/v1/teacher/videos/{vid2_id}/outline-versions/{vid2_vers[0]['id']}/publications", headers=tea_h)
+        gen_q2 = client.post(
+            f"/api/v1/teacher/courses/{course_id}/question-generations",
+            headers=tea_h,
+            json={"video_id": vid2_id, "knowledge_points": ["FlashAttention"], "count": 2},
+        )
+        assert gen_q2.status_code == 201
+        vid2_qids = set(gen_q2.json()["data"]["question_ids"])
+        for qid in vid2_qids:
+            client.patch(f"/api/v1/teacher/questions/{qid}", headers=tea_h, json={"review_status": "approved"})
+
+        ch_vid2_quiz = client.post(
+            f"/api/v1/courses/{course_id}/quiz-sessions",
+            headers=stu_h,
+            json={"session_type": "chapter_practice", "video_id": vid2_id, "count": 2},
+        )
+        assert ch_vid2_quiz.status_code == 201
+        returned_ids = {q["id"] for q in ch_vid2_quiz.json()["data"]["questions"]}
+        assert returned_ids == vid2_qids
 
         # 上报真实观看时长事件（验证仪表盘按真实学习日志累计时长）
         ev = client.post(
@@ -440,7 +530,14 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
 
         wb = client.get("/api/v1/users/me/wrong-questions", headers=stu_h)
         assert wb.status_code == 200
-        assert len(wb.json()["data"]["items"]) >= 2
+        wb_items = wb.json()["data"]["items"]
+        assert len(wb_items) >= 2
+
+        del_wb = client.delete(f"/api/v1/users/me/wrong-questions/{wb_items[0]['id']}", headers=stu_h)
+        assert del_wb.status_code == 200
+        assert del_wb.json()["data"]["deleted"] is True
+        wb_after_del = client.get("/api/v1/users/me/wrong-questions", headers=stu_h).json()["data"]["items"]
+        assert len(wb_after_del) == len(wb_items) - 1
 
         dash = client.get("/api/v1/users/me/dashboard", headers=stu_h)
         assert dash.status_code == 200
@@ -468,3 +565,225 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
         audits = client.get("/api/v1/admin/audit-logs", headers=adm_h)
         assert audits.status_code == 200
         assert len(audits.json()["data"]["items"]) >= 4
+
+
+def test_platform_surfaces_ai_api_not_configured_error_end_to_end(tmp_path: Path):
+    plat_app_strict, _ = _load_isolated_apps(tmp_path, allow_local_fallback=False)
+
+    with TestClient(plat_app_strict) as s_client:
+        s_adm_tok = s_client.post(
+            "/api/v1/auth/tokens", json={"username": "admin", "password": ADMIN_BOOTSTRAP_PWD}
+        ).json()["data"]["access_token"]
+        s_adm_h = {"Authorization": f"Bearer {s_adm_tok}"}
+        s_tea = s_client.post(
+            "/api/v1/auth/registrations",
+            json={"username": "strict_tea", "password": "TeaStrict#2026", "display_name": "严师", "role": "teacher"},
+        ).json()["data"]
+        s_client.patch(f"/api/v1/admin/users/{s_tea['user']['id']}", headers=s_adm_h, json={"teacher_approved": True})
+        s_tea_h = {"Authorization": f"Bearer {s_tea['access_token']}"}
+        s_stu = s_client.post(
+            "/api/v1/auth/registrations",
+            json={"username": "strict_stu", "password": "StuStrict#2026", "display_name": "严生", "role": "student"},
+        ).json()["data"]
+        s_stu_h = {"Authorization": f"Bearer {s_stu['access_token']}"}
+
+        s_crs = s_client.post(
+            "/api/v1/teacher/courses",
+            headers=s_tea_h,
+            json={"code": "STRICT-1", "title": "严格错误校验课程", "category": "人工智能", "submit_for_review": True},
+        ).json()["data"]
+        scid = s_crs["id"]
+        s_client.patch(f"/api/v1/admin/courses/{scid}/governance", headers=s_adm_h, json={"status": "published"})
+        s_client.post(f"/api/v1/courses/{scid}/enrollments", headers=s_stu_h, json={})
+
+        # 未配置 API Key 时，视频章节化直接标记 failed 且返回明确错误信息
+        v_resp = s_client.post(
+            f"/api/v1/teacher/courses/{scid}/videos",
+            headers=s_tea_h,
+            json={"title": "1727079157021", "duration_sec": 300, "run_inline": True},
+        )
+        assert v_resp.status_code == 202
+        v_data = v_resp.json()["data"]
+        assert v_data["outline_status"] == "failed"
+        assert "API Key" in (v_data.get("error_message") or "")
+
+        # 单章节智能重新生成直接返回 400 AI_API_NOT_CONFIGURED
+        regen_resp = s_client.post(
+            f"/api/v1/teacher/videos/{v_data['video_id']}/chapter-regenerations",
+            headers=s_tea_h,
+            json={"start_sec": 0, "end_sec": 120, "current_title": "第 1 节"},
+        )
+        assert regen_resp.status_code == 400
+        assert regen_resp.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+        # 教师端批量出题直接返回 400 AI_API_NOT_CONFIGURED
+        q_resp = s_client.post(
+            f"/api/v1/teacher/courses/{scid}/question-generations",
+            headers=s_tea_h,
+            json={"knowledge_points": ["注意力机制"], "count": 2},
+        )
+        assert q_resp.status_code == 400
+        assert q_resp.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+        # 学生端 AI 助教同步提问直接返回 400 AI_API_NOT_CONFIGURED
+        t_resp = s_client.post(
+            f"/api/v1/courses/{scid}/tutor-threads",
+            headers=s_stu_h,
+            json={"question": "什么是梯度下降？"},
+        )
+        assert t_resp.status_code == 400
+        assert t_resp.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+        # 学生端 AI 助教流式提问返回 error 事件且不残留空会话
+        st_resp = s_client.post(
+            f"/api/v1/courses/{scid}/tutor-threads/stream",
+            headers=s_stu_h,
+            json={"question": "什么是梯度下降？"},
+        )
+        assert "event: error" in st_resp.text
+        assert "AI_API_NOT_CONFIGURED" in st_resp.text
+        threads_after = s_client.get(f"/api/v1/courses/{scid}/tutor-threads", headers=s_stu_h).json()["data"]["items"]
+        assert len(threads_after) == 0
+
+
+def test_v1_crud_permissions_and_governance_workflows(tmp_path: Path):
+    plat_app, _ = _load_isolated_apps(tmp_path, allow_local_fallback=True)
+    with TestClient(plat_app) as client:
+        adm_h, _ = _login(client, "admin", ADMIN_BOOTSTRAP_PWD)
+
+        tea_reg = client.post(
+            "/api/v1/auth/registrations",
+            json={"username": "tea_crud", "password": "TeaCrud!2026", "display_name": "宋老师", "role": "teacher"},
+        ).json()["data"]
+        client.patch(f"/api/v1/admin/users/{tea_reg['user']['id']}", headers=adm_h, json={"teacher_approved": True})
+        tea_h, _ = _login(client, "tea_crud", "TeaCrud!2026")
+
+        stu_reg = client.post(
+            "/api/v1/auth/registrations",
+            json={"username": "stu_crud", "password": "StuCrud!2026", "display_name": "许同学", "role": "student"},
+        ).json()["data"]
+        stu_h = {"Authorization": f"Bearer {stu_reg['access_token']}"}
+
+        # 1. 创建课程 -> 获取教师单课详情 -> 上架 -> 选课 -> 上传讲义
+        crs = client.post(
+            "/api/v1/teacher/courses",
+            headers=tea_h,
+            json={"title": "编译原理实战", "category": "计算机科学", "submit_for_review": True},
+        )
+        assert crs.status_code == 201
+        cid = crs.json()["data"]["id"]
+
+        detail = client.get(f"/api/v1/teacher/courses/{cid}", headers=tea_h)
+        assert detail.status_code == 200
+        assert detail.json()["data"]["title"] == "编译原理实战"
+
+        assert client.patch(f"/api/v1/admin/courses/{cid}/governance", headers=adm_h, json={"status": "published"}).status_code == 200
+        assert client.post(f"/api/v1/courses/{cid}/enrollments", headers=stu_h, json={}).status_code in (200, 201)
+        doc_up = client.post(
+            f"/api/v1/teacher/courses/{cid}/documents",
+            headers=tea_h,
+            json={"title": "词法分析与有限自动机", "file_format": "markdown", "content_text": "确定有限自动机 DFA 没有 epsilon 转移，状态转移确定唯一。"},
+        )
+        assert doc_up.status_code in (200, 201)
+
+        # 2. 班级增删改 & 组卷更新
+        cls_create = client.post(f"/api/v1/teacher/courses/{cid}/classes", headers=tea_h, json={"name": "计科 1 班", "term": "2026秋"})
+        assert cls_create.status_code == 201
+        class_id = cls_create.json()["data"]["id"]
+
+        cls_patch = client.patch(f"/api/v1/teacher/classes/{class_id}", headers=tea_h, json={"name": "计科卓越 1 班"})
+        assert cls_patch.status_code == 200
+        assert cls_patch.json()["data"]["name"] == "计科卓越 1 班"
+
+        q_add = client.post(
+            f"/api/v1/teacher/courses/{cid}/questions",
+            headers=tea_h,
+            json={
+                "question_type": "single_choice",
+                "knowledge_point": "DFA",
+                "difficulty": "easy",
+                "stem": "关于确定有限自动机 DFA 的描述正确的是？",
+                "options": [{"key": "A", "text": "无 epsilon 转移"}, {"key": "B", "text": "必须非确定"}],
+                "answer": ["A"],
+                "explanation": "DFA 状态转移确定唯一。",
+                "review_status": "approved",
+            },
+        )
+        assert q_add.status_code == 201
+        qid = q_add.json()["data"]["id"]
+
+        assert client.delete(f"/api/v1/teacher/classes/{class_id}", headers=tea_h).status_code == 200
+
+        # 3. 助教对话 -> 收藏回复校验 thread_title + question -> 重命名与删除会话
+        ask = client.post(
+            f"/api/v1/courses/{cid}/tutor-threads",
+            headers=stu_h,
+            json={"question": "什么是确定有限自动机 DFA？"},
+        )
+        assert ask.status_code == 201
+        ask_data = ask.json()["data"]
+        thread_id = ask_data["thread_id"]
+        assistant_msg_id = ask_data["assistant_message"]["id"]
+
+        fb = client.post(
+            f"/api/v1/tutor-messages/{assistant_msg_id}/feedback",
+            headers=stu_h,
+            json={"bookmarked": True},
+        )
+        assert fb.status_code == 200
+
+        bookmarks = client.get("/api/v1/users/me/bookmarked-messages", headers=stu_h)
+        assert bookmarks.status_code == 200
+        bm_items = bookmarks.json()["data"]["items"]
+        assert len(bm_items) >= 1
+        assert bm_items[0]["thread_title"]
+        assert "DFA" in bm_items[0]["question"]
+
+        ren_thread = client.patch(f"/api/v1/tutor-threads/{thread_id}", headers=stu_h, json={"title": "DFA 专项整理"})
+        assert ren_thread.status_code == 200
+        assert ren_thread.json()["data"]["title"] == "DFA 专项整理"
+
+        del_thread = client.delete(f"/api/v1/tutor-threads/{thread_id}", headers=stu_h)
+        assert del_thread.status_code == 200
+
+        # 4. 权限矩阵动态拦截验证
+        matrix = client.get("/api/v1/admin/permissions-matrix", headers=adm_h).json()["data"]
+        student_perms = dict(matrix["roles"]["student"])
+        assert student_perms.get("tutor:ask") is True
+        disabled_student_perms = {**student_perms, "tutor:ask": False}
+        assert client.put("/api/v1/admin/permissions-matrix", headers=adm_h, json={"roles": {"student": disabled_student_perms}}).status_code == 200
+        blocked_ask = client.post(
+            f"/api/v1/courses/{cid}/tutor-threads",
+            headers=stu_h,
+            json={"question": "关闭权限后还能提问吗？"},
+        )
+        assert blocked_ask.status_code == 403
+
+        assert client.put("/api/v1/admin/permissions-matrix", headers=adm_h, json={"roles": {"student": student_perms}}).status_code == 200
+
+        # 5. 学业预警 + 公告编辑 + 课程删除
+        warn = client.get("/api/v1/admin/dropout-warnings", headers=adm_h)
+        assert warn.status_code == 200
+        assert isinstance(warn.json()["data"]["items"], list)
+
+        ann_create = client.post(
+            "/api/v1/admin/announcements",
+            headers=adm_h,
+            json={"title": "期中系统维护", "content": "周六凌晨例行升级", "target_role": "all"},
+        )
+        assert ann_create.status_code == 201
+        ann_id = ann_create.json()["data"]["id"]
+
+        ann_patch = client.patch(
+            f"/api/v1/admin/announcements/{ann_id}",
+            headers=adm_h,
+            json={"title": "期中系统维护（已改期）", "target_role": "student", "is_active": False},
+        )
+        assert ann_patch.status_code == 200
+        assert ann_patch.json()["data"]["title"] == "期中系统维护（已改期）"
+        assert ann_patch.json()["data"]["target_role"] == "student"
+        assert ann_patch.json()["data"]["is_active"] is False
+
+        del_crs = client.delete(f"/api/v1/teacher/courses/{cid}", headers=tea_h)
+        assert del_crs.status_code == 200
+        assert client.get(f"/api/v1/teacher/courses/{cid}", headers=tea_h).status_code == 404

@@ -7,20 +7,14 @@ import logging
 import secrets
 from typing import Any
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.enums import TeacherApprovalStatus, UserRole
 from app.core.security import hash_password
-from app.models.entities import CourseCategory, Organization, RolePermissionConfig, User
+from app.models.entities import Organization, RolePermissionConfig, User
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_COURSE_CATEGORIES: list[tuple[str, str, int]] = [
-    ("人工智能与系统", "ai-systems", 1),
-    ("计算机基础", "cs-fundamentals", 2),
-    ("数学与统计", "math-stats", 3),
-    ("交叉学科", "interdisciplinary", 4),
-]
 
 DEFAULT_ROLE_PERMISSIONS: dict[str, dict[str, Any]] = {
     UserRole.STUDENT: {
@@ -44,25 +38,33 @@ DEFAULT_ROLE_PERMISSIONS: dict[str, dict[str, Any]] = {
         "note:manage": True,
         "tutor:ask": True,
         "quiz:participate": True,
+        "wrong_book:manage": True,
         "ticket:submit": True,
         "course:manage": True,
         "class:manage": True,
         "outline:calibrate": True,
         "question:review": True,
-        "exam:publish": True,
         "analytics:view": True,
         "admin:governance": False,
+        "admin:users": False,
+        "admin:ai_ops": False,
+        "admin:quality": False,
+        "admin:reports": False,
+        "admin:audit": False,
     },
     UserRole.ADMIN: {
         "course:browse": True,
         "course:enroll": True,
         "video:watch": True,
+        "note:manage": True,
         "tutor:ask": True,
+        "quiz:participate": True,
+        "wrong_book:manage": True,
+        "ticket:submit": True,
         "course:manage": True,
         "class:manage": True,
         "outline:calibrate": True,
         "question:review": True,
-        "exam:publish": True,
         "analytics:view": True,
         "admin:governance": True,
         "admin:users": True,
@@ -119,12 +121,6 @@ def ensure_production_bootstrap(db: Session) -> None:
         else:
             logger.info("Initialized bootstrap admin '%s'.", admin.username)
 
-    cat_count = db.scalar(select(func.count()).select_from(CourseCategory)) or 0
-    if cat_count == 0:
-        for name, slug, sort_order in DEFAULT_COURSE_CATEGORIES:
-            db.add(CourseCategory(name=name, slug=slug, sort_order=sort_order, is_visible=True))
-        dirty = True
-
     perm_count = db.scalar(select(func.count()).select_from(RolePermissionConfig)) or 0
     if perm_count == 0:
         for role_key, perm_dict in DEFAULT_ROLE_PERMISSIONS.items():
@@ -132,4 +128,8 @@ def ensure_production_bootstrap(db: Session) -> None:
         dirty = True
 
     if dirty:
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            logger.info("Bootstrap skipped due to concurrent worker initialization.")

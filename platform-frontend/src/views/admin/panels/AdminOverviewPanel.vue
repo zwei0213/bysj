@@ -18,6 +18,26 @@ const reportFilters = ref({
   courseId: '',
   classId: '',
 })
+const showDropoutList = ref(false)
+const loadingDropouts = ref(false)
+const dropoutStudents = ref([])
+
+async function toggleDropoutDetails(courseId = '') {
+  if (!courseId && showDropoutList.value) {
+    showDropoutList.value = false
+    return
+  }
+  showDropoutList.value = true
+  loadingDropouts.value = true
+  try {
+    const res = await adminApi.fetchDropoutWarnings({ courseId })
+    dropoutStudents.value = res?.items || []
+  } catch (err) {
+    emit('notify', `加载弃学预警明细失败：${err.message}`)
+  } finally {
+    loadingDropouts.value = false
+  }
+}
 
 const classOrgs = computed(() => {
   return (props.orgs || []).filter((o) => o.org_type === 'class')
@@ -60,7 +80,6 @@ async function handleExport(type) {
     <section class="doc-section">
       <div class="section-header">
         <h2 class="section-title">核心运行指标</h2>
-        <span class="label-text">全站实时聚合学情与智能服务遥测概览</span>
       </div>
 
       <div class="prop-grid">
@@ -103,10 +122,7 @@ async function handleExport(type) {
     <!-- 2. 多维条件过滤运营报表导出 -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">条件筛选运营报表导出</h2>
-          <div class="label-text">支持按时间区间、指定课程或行政教学班导出电子表格与纯文本报表</div>
-        </div>
+        <h2 class="section-title">条件筛选运营报表导出</h2>
       </div>
 
       <div class="card export-card">
@@ -187,42 +203,91 @@ async function handleExport(type) {
 
       <div v-if="sortedRankings.length" class="table-scroll">
         <table class="data-table">
-          <thead>
-            <tr>
-              <th>课程名称</th>
-              <th>状态</th>
-              <th>选课人数</th>
-              <th>智能提问</th>
-              <th>弃学预警（进度低于20%）</th>
-              <th>存储用量</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="r in sortedRankings" :key="r.course_id">
-              <td><strong>{{ r.title }}</strong></td>
-              <td><span class="badge">{{ formatStatus(r.status) }}</span></td>
-              <td><strong>{{ r.enrolled_count }}</strong></td>
-              <td>{{ r.ai_qa_count }}</td>
-              <td>
-                <span class="badge" :class="{ 'badge-danger': r.dropout_risk_count > 0 }">
-                  {{ r.dropout_risk_count }} 人
-                </span>
-              </td>
-              <td>{{ r.storage_used_mb }} / {{ r.storage_quota_mb }} 兆</td>
-            </tr>
-          </tbody>
-        </table>
+            <thead>
+              <tr>
+                <th>课程名称</th>
+                <th>状态</th>
+                <th class="num-col">选课人数</th>
+                <th class="num-col">智能提问</th>
+                <th class="num-col">弃学预警</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in sortedRankings" :key="r.course_id">
+                <td><strong>{{ r.title }}</strong></td>
+                <td><span class="badge">{{ formatStatus(r.status) }}</span></td>
+                <td class="num-col"><strong>{{ r.enrolled_count }}</strong></td>
+                <td class="num-col">{{ r.ai_qa_count }}</td>
+                <td class="num-col">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="!r.dropout_risk_count"
+                    @click="toggleDropoutDetails(r.course_id)"
+                  >
+                    <span class="badge" :class="{ 'badge-danger': r.dropout_risk_count > 0 }">
+                      {{ r.dropout_risk_count }} 人
+                    </span>
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty-state empty-state-compact">
+          <div class="empty-state-title">当前暂无课程运行记录</div>
+          <p class="empty-state-desc">课程上架并产生选课与学习行为后，将在此自动生成排行与预警统计。</p>
+        </div>
+
+      <div style="margin-top: 12px;">
+        <button type="button" class="btn btn-outline btn-sm" @click="toggleDropoutDetails('')">
+          {{ showDropoutList ? '收起全校弃学预警名单' : '查看全校低进度弃学预警学生明细（进度 < 20%）' }}
+        </button>
       </div>
-      <p v-else class="muted-text">当前暂无课程运行记录。</p>
+
+      <div v-if="showDropoutList" class="card" style="margin-top: 12px;">
+        <p v-if="loadingDropouts" class="muted-text">正在检索低进度学生名单...</p>
+        <div v-else-if="dropoutStudents.length" class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>学生姓名 / 账号</th>
+                <th>所属课程</th>
+                <th>教学班级</th>
+                <th class="num-col">学习进度</th>
+                <th>最近学习日期</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="stu in dropoutStudents" :key="stu.enrollment_id">
+                <td><strong>{{ stu.display_name }}</strong> <span class="label-text">({{ stu.username }})</span></td>
+                <td>{{ stu.course_title }}</td>
+                <td>{{ stu.class_name }}</td>
+                <td class="num-col"><span class="badge badge-danger">{{ Math.round(stu.progress_pct || 0) }}%</span></td>
+                <td>{{ stu.last_study_date || '暂无学习记录' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty-state empty-state-compact">
+          <div class="empty-state-title">暂无低进度弃学预警学生</div>
+          <p class="empty-state-desc">当前所有在修学员进度均保持在 20% 及以上。</p>
+        </div>
+      </div>
     </section>
   </div>
 </template>
 
 <style scoped>
 .prop-val {
-  margin-top: var(--spacing-4);
-  font-size: var(--text-subheading);
+  margin-top: var(--spacing-8);
+  display: flex;
+  align-items: baseline; /* Mixed font sizes baseline-aligned (§4.4) */
+  gap: var(--spacing-4);
+  flex-wrap: wrap;
+  font-size: var(--text-xl);
   font-weight: var(--font-weight-semibold);
+  line-height: 1.2;
 }
 
 .prop-val small {
@@ -235,20 +300,20 @@ async function handleExport(type) {
   display: flex;
   gap: var(--spacing-8);
   flex-wrap: wrap;
-  margin-top: var(--spacing-12);
+  margin-top: var(--spacing-16);
 }
 
 .export-card {
   background-color: var(--surface-white-page);
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-12);
+  gap: var(--spacing-16);
 }
 
 .export-filters {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--spacing-8);
+  gap: var(--spacing-16);
 }
 
 @media (max-width: 680px) {
@@ -260,19 +325,20 @@ async function handleExport(type) {
 .field {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--spacing-4);
 }
 
 .export-actions,
 .sort-pills {
   display: flex;
   align-items: center;
-  gap: var(--spacing-4);
+  gap: var(--spacing-8);
   flex-wrap: wrap;
 }
 
 .is-sort-active {
-  background-color: var(--color-hover-grey);
+  background-color: var(--brand-100);
+  color: var(--brand-700);
   font-weight: var(--font-weight-semibold);
 }
 </style>

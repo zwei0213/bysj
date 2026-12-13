@@ -6,9 +6,11 @@ AI 服务防腐调用层 (Anti-Corruption Layer HTTP Client)。
 3. 全链路透传 `X-Request-ID`、`X-Caller-Role`、`X-Caller-ID`，并在网络抖动或超时时记录告警并返回明确降级结构，绝不阻断主站正常教学流程。
 """
 from collections.abc import AsyncIterator
+import asyncio
 import json
 import logging
 from typing import Any, Literal
+from urllib.parse import urlparse
 import uuid
 import httpx
 from app.core.config import settings
@@ -17,12 +19,74 @@ from app.core.errors import PlatformError
 logger = logging.getLogger(__name__)
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 class AiServiceClient:
     def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+        self._client_base_url: str = ""
+
+    def _schedule_close_client(self, client: httpx.AsyncClient | None, loop: asyncio.AbstractEventLoop | None) -> None:
+        if client is None or client.is_closed:
+            return
+        try:
+            running = asyncio.get_running_loop()
+            if loop is None or loop is running:
+                running.create_task(client.aclose())
+                return
+        except RuntimeError:
+            pass
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            loop.call_soon_threadsafe(lambda: loop.create_task(client.aclose()))
+
+    async def aclose(self) -> None:
+        old_client = self._client
+        self._client = None
+        self._client_loop = None
+        self._client_base_url = ""
+        if old_client is not None and not old_client.is_closed:
+            try:
+                await old_client.aclose()
+            except Exception as exc:
+                logger.warning("Failed to close AI httpx AsyncClient: %s", exc)
 
     def set_transport(self, transport: httpx.AsyncBaseTransport | None) -> None:
+        old_client, old_loop = self._client, self._client_loop
         self._transport = transport
+        self._client = None
+        self._client_loop = None
+        self._client_base_url = ""
+        self._schedule_close_client(old_client, old_loop)
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """复用长连接池；本机回环调用禁用 trust_env，避免 Windows 系统代理/注册表探测拖慢跨服务通信。"""
+        base_url = settings.ai_service_base_url.rstrip("/")
+        loop = asyncio.get_running_loop()
+        if (
+            self._client is not None
+            and not self._client.is_closed
+            and self._client_loop is loop
+            and self._client_base_url == base_url
+        ):
+            return self._client
+
+        old_client, old_loop = self._client, self._client_loop
+        self._client = httpx.AsyncClient(
+            base_url=base_url,
+            timeout=settings.ai_http_timeout_seconds,
+            transport=self._transport,
+            trust_env=not _is_loopback_url(base_url),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+        self._client_loop = loop
+        self._client_base_url = base_url
+        self._schedule_close_client(old_client, old_loop)
+        return self._client
 
     async def _request(
         self,
@@ -36,6 +100,7 @@ class AiServiceClient:
         idempotency_key: str | None = None,
         caller_role: str | None = None,
         caller_id: str | None = None,
+        timeout_override: float | None = None,
     ) -> dict[str, Any]:
         headers = {
             "X-Request-ID": request_id or f"req_{uuid.uuid4().hex[:12]}",
@@ -52,22 +117,37 @@ class AiServiceClient:
         if caller_id:
             headers["X-Caller-ID"] = str(caller_id)
 
-        async with httpx.AsyncClient(
-            base_url=settings.ai_service_base_url.rstrip("/"),
-            timeout=settings.ai_http_timeout_seconds,
-            transport=self._transport,
-        ) as client:
-            resp = await client.request(
-                method,
-                path,
-                headers=headers,
-                json=json_body,
-                params=params,
-            )
-            if resp.status_code == 429:
-                raise PlatformError("RATE_LIMIT_EXCEEDED", "AI 服务角色调用配额已达每分钟上限，请稍后再试", status_code=429)
-            resp.raise_for_status()
-            return resp.json()["data"]
+        client = self._get_client()
+        req_timeout = timeout_override
+        if req_timeout is None and plane == "ops" and method.upper() == "GET":
+            req_timeout = min(settings.ai_http_timeout_seconds, 6.0)
+
+        resp = await client.request(
+            method,
+            path,
+            headers=headers,
+            json=json_body,
+            params=params,
+            timeout=req_timeout if req_timeout is not None else settings.ai_http_timeout_seconds,
+        )
+        if resp.status_code == 429:
+            raise PlatformError("RATE_LIMIT_EXCEEDED", "AI 服务角色调用配额已达每分钟上限，请稍后再试", status_code=429)
+        if resp.status_code >= 400:
+            err_payload = None
+            try:
+                err_payload = resp.json()
+            except ValueError:
+                err_payload = None
+            if isinstance(err_payload, dict) and isinstance(err_payload.get("error"), dict):
+                err = err_payload["error"]
+                raise PlatformError(
+                    str(err.get("code") or "AI_SERVICE_ERROR"),
+                    str(err.get("message") or f"AI 服务调用失败 (HTTP {resp.status_code})"),
+                    status_code=resp.status_code,
+                    details=err.get("details") if isinstance(err.get("details"), list) else [],
+                )
+        resp.raise_for_status()
+        return resp.json()["data"]
 
     # ==========================
     # 业务平面 (/v1/*)
@@ -255,23 +335,48 @@ class AiServiceClient:
             headers["X-Caller-ID"] = str(caller_id)
 
         try:
-            async with httpx.AsyncClient(
-                base_url=settings.ai_service_base_url.rstrip("/"),
+            client = self._get_client()
+            async with client.stream(
+                "POST",
+                "/v1/tutor/replies/stream",
+                headers=headers,
+                json=payload,
                 timeout=max(settings.ai_http_timeout_seconds, 90.0),
-                transport=self._transport,
-            ) as client:
-                async with client.stream("POST", "/v1/tutor/replies/stream", headers=headers, json=payload) as resp:
-                    if resp.status_code == 429:
-                        raise PlatformError("RATE_LIMIT_EXCEEDED", "AI 服务角色调用配额已达每分钟上限，请稍后再试", status_code=429)
-                    resp.raise_for_status()
-                    async for raw_line in resp.aiter_lines():
-                        line = raw_line.strip()
-                        if not line.startswith("data:"):
-                            continue
-                        try:
-                            yield json.loads(line[5:].strip())
-                        except ValueError:
-                            continue
+            ) as resp:
+                if resp.status_code == 429:
+                    raise PlatformError("RATE_LIMIT_EXCEEDED", "AI 服务角色调用配额已达每分钟上限，请稍后再试", status_code=429)
+                if resp.status_code >= 400:
+                    raw_err = await resp.aread()
+                    err_payload = None
+                    try:
+                        err_payload = json.loads(raw_err.decode("utf-8"))
+                    except ValueError:
+                        err_payload = None
+                    if isinstance(err_payload, dict) and isinstance(err_payload.get("error"), dict):
+                        err = err_payload["error"]
+                        raise PlatformError(
+                            str(err.get("code") or "AI_SERVICE_ERROR"),
+                            str(err.get("message") or f"AI 流式服务调用失败 (HTTP {resp.status_code})"),
+                            status_code=resp.status_code,
+                            details=err.get("details") if isinstance(err.get("details"), list) else [],
+                        )
+                resp.raise_for_status()
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:].strip())
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("event") == "error":
+                        err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+                        raise PlatformError(
+                            str(err.get("code") or "AI_SERVICE_ERROR"),
+                            str(err.get("message") or "AI 助教生成失败"),
+                            status_code=400,
+                        )
+                    yield ev
         except PlatformError:
             raise
         except Exception as exc:
@@ -401,13 +506,19 @@ class AiServiceClient:
         run_inline: bool = False,
         request_id: str | None = None,
     ) -> dict[str, Any]:
-        return await self._request(
-            "ops",
-            "POST",
-            f"/v1/ops/jobs/{job_id}/retries",
-            json_body={"run_inline": run_inline},
-            request_id=request_id,
-        )
+        try:
+            return await self._request(
+                "ops",
+                "POST",
+                f"/v1/ops/jobs/{job_id}/retries",
+                json_body={"run_inline": run_inline},
+                request_id=request_id,
+            )
+        except PlatformError:
+            raise
+        except Exception as exc:
+            logger.warning("AI ops retry job failed (%s): %s", job_id, exc)
+            raise PlatformError("AI_SERVICE_UNAVAILABLE", f"AI 治理服务重试任务失败: {exc}", status_code=502) from exc
 
     async def ops_list_indexes(self, *, request_id: str | None = None) -> dict[str, Any]:
         try:
@@ -423,13 +534,19 @@ class AiServiceClient:
         run_inline: bool = False,
         request_id: str | None = None,
     ) -> dict[str, Any]:
-        return await self._request(
-            "ops",
-            "POST",
-            f"/v1/ops/knowledge-bases/{course_id}/rebuilds",
-            json_body={"callback_url": settings.platform_callback_url, "run_inline": run_inline},
-            request_id=request_id,
-        )
+        try:
+            return await self._request(
+                "ops",
+                "POST",
+                f"/v1/ops/knowledge-bases/{course_id}/rebuilds",
+                json_body={"callback_url": settings.platform_callback_url, "run_inline": run_inline},
+                request_id=request_id,
+            )
+        except PlatformError:
+            raise
+        except Exception as exc:
+            logger.warning("AI ops rebuild index failed (%s): %s", course_id, exc)
+            raise PlatformError("AI_SERVICE_UNAVAILABLE", f"AI 治理服务重建索引失败: {exc}", status_code=502) from exc
 
     async def ops_usage_metrics(self, *, request_id: str | None = None) -> dict[str, Any]:
         try:
@@ -456,6 +573,18 @@ class AiServiceClient:
             logger.warning("AI ops submit feedback sample degraded: %s", exc)
             return {"degraded": True, "error": str(exc)}
 
+    async def ops_delete_feedback_sample(
+        self,
+        sample_id: str,
+        *,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return await self._request("ops", "DELETE", f"/v1/ops/feedback-samples/{sample_id}", request_id=request_id)
+        except Exception as exc:
+            logger.warning("AI ops delete feedback sample degraded: %s", exc)
+            return {"degraded": True, "error": str(exc)}
+
     async def ops_get_runtime_config(self, *, request_id: str | None = None) -> dict[str, Any]:
         try:
             return await self._request("ops", "GET", "/v1/ops/runtime-config", request_id=request_id)
@@ -471,9 +600,41 @@ class AiServiceClient:
     ) -> dict[str, Any]:
         try:
             return await self._request("ops", "PATCH", "/v1/ops/runtime-config", json_body=patch, request_id=request_id)
+        except PlatformError:
+            raise
         except Exception as exc:
             logger.warning("AI ops patch runtime config degraded: %s", exc)
-            return {**patch, "degraded": True}
+            return {**patch, "degraded": True, "error": str(exc)}
+
+    async def extract_ocr_pages(
+        self,
+        *,
+        course_id: str,
+        images: list[str],
+        request_id: str | None = None,
+        caller_role: str | None = None,
+        caller_id: str | None = None,
+    ) -> list[str] | None:
+        if not images:
+            return []
+        try:
+            res = await self._request(
+                "service",
+                "POST",
+                "/v1/ocr/extractions",
+                json_body={"course_id": course_id, "images": images},
+                request_id=request_id,
+                caller_role=caller_role,
+                caller_id=caller_id,
+                timeout_override=120.0,
+            )
+            pages = res.get("pages") if isinstance(res, dict) else None
+            if not isinstance(pages, list):
+                return None
+            return [str(p.get("text") or "") for p in pages]
+        except Exception as exc:
+            logger.warning("Cloud PDF OCR degraded to local RapidOCR: %s", exc)
+            return None
 
 
 ai_client = AiServiceClient()

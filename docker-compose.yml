@@ -27,21 +27,34 @@ services:
       AI_SERVICE_KEY: ${AI_SERVICE_KEY:?请先运行 python scripts/init-prod-env.py 生成 AI_SERVICE_KEY}
       AI_OPS_KEY: ${AI_OPS_KEY:?请先运行 python scripts/init-prod-env.py 生成 AI_OPS_KEY}
       WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:?请先运行 python scripts/init-prod-env.py 生成 WEBHOOK_SIGNING_SECRET}
-      AI_PROVIDER: ${AI_PROVIDER:-local}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      AI_PROVIDER: ${AI_PROVIDER:-openai}
+      ALLOW_LOCAL_FALLBACK: ${ALLOW_LOCAL_FALLBACK:-false}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
-      OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
-      OPENAI_ASR_MODEL: ${OPENAI_ASR_MODEL:-whisper-1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-qwen-plus}
+      OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-text-embedding-v4}
+      OPENAI_ASR_MODEL: ${OPENAI_ASR_MODEL:-paraformer-v2}
+      OPENAI_OCR_MODEL: ${OPENAI_OCR_MODEL:-qwen-vl-ocr}
+      DASHSCOPE_API_BASE: ${DASHSCOPE_API_BASE:-https://dashscope.aliyuncs.com}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
       GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-text-embedding-004}
-      ASR_PROVIDER: ${ASR_PROVIDER:-auto}
-      WHISPER_MODEL_SIZE: ${WHISPER_MODEL_SIZE:-base}
+      ASR_PROVIDER: ${ASR_PROVIDER:-dashscope}
+      WHISPER_MODEL_SIZE: ${WHISPER_MODEL_SIZE:-small}
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
       HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
       MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
+      MAX_MEDIA_DOWNLOAD_MB: ${MAX_MEDIA_DOWNLOAD_MB:-10240}
+      QDRANT_URL: ${QDRANT_URL:-}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION_PREFIX: ${QDRANT_COLLECTION_PREFIX:-slp_kb}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30.0}
+      DASHSCOPE_ASR_TIMEOUT_SECONDS: ${DASHSCOPE_ASR_TIMEOUT_SECONDS:-300.0}
+      ENABLE_V2_HARNESS: ${ENABLE_V2_HARNESS:-false}
+      ENABLE_V2_PERSONALIZATION: ${ENABLE_V2_PERSONALIZATION:-false}
+      ENABLE_V2_RSI: ${ENABLE_V2_RSI:-false}
     volumes:
       - ai_runtime_data:/srv/ai-tutor-service/.ai_runtime_data
     networks:
@@ -67,15 +80,22 @@ services:
         condition: service_healthy
     environment:
       APP_ENV: production
-      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+      # 默认 1 worker：SlidingWindowLimiter 限流窗口与热更新 AI 配额当前存放在进程内内存，
+      # 在接入共享 Redis 存储前保持单 worker 以确保跨请求限流与配额控制一致生效。
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-slp_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-smart_learning}
       DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-20}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost}
       STORAGE_DIR: /srv/storage
       PUBLIC_BACKEND_ORIGIN: http://platform-backend:8000
-      MAX_VIDEO_UPLOAD_MB: ${MAX_VIDEO_UPLOAD_MB:-2048}
+      MAX_VIDEO_UPLOAD_MB: ${MAX_VIDEO_UPLOAD_MB:-10240}
       MAX_DOCUMENT_UPLOAD_MB: ${MAX_DOCUMENT_UPLOAD_MB:-100}
+      ENFORCE_COURSE_STORAGE_QUOTA: ${ENFORCE_COURSE_STORAGE_QUOTA:-false}
+      MEDIA_URL_TTL_SECONDS: ${MEDIA_URL_TTL_SECONDS:-604800}
+      METRICS_REQUIRE_AUTH: ${METRICS_REQUIRE_AUTH:-false}
+      AI_HTTP_TIMEOUT_SECONDS: ${AI_HTTP_TIMEOUT_SECONDS:-65.0}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       JWT_SECRET: ${JWT_SECRET:?请先运行 python scripts/init-prod-env.py 生成 JWT_SECRET}
       JWT_EXPIRE_HOURS: ${JWT_EXPIRE_HOURS:-12}
       JWT_REFRESH_EXPIRE_DAYS: ${JWT_REFRESH_EXPIRE_DAYS:-14}

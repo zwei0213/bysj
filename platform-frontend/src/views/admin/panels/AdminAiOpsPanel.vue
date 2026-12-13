@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
-import { formatStatus, formatJobType, formatCapability } from '../../../utils/labels'
+import { formatStatus, formatJobType, formatCapability, formatLocalDateTime } from '../../../utils/labels'
 
 const props = defineProps({
   aiJobs: { type: Array, required: true },
@@ -109,6 +109,8 @@ async function applyJobFilter() {
       courseId: matchedCourse ? matchedCourse.id : (/^[\x00-\x7F]*$/.test(rawCourseKw) ? rawCourseKw : ''),
     })
     localJobs.value = res.items || []
+  } catch (err) {
+    emit('notify', `查询任务队列失败：${err.message}`)
   } finally {
     queryingJobs.value = false
   }
@@ -120,15 +122,25 @@ function resetJobFilter() {
 }
 
 async function handleRetry(jobId) {
-  await adminApi.retryAiJob(jobId)
-  emit('notify', `异步任务（编号：${jobId}）已触发重试。`)
-  emit('refresh')
+  try {
+    await adminApi.retryAiJob(jobId)
+    emit('notify', `异步任务（编号：${jobId}）已进入后台重试队列，稍后可点击「刷新队列」查看进度。`)
+    emit('refresh')
+    setTimeout(() => applyJobFilter(), 2500)
+  } catch (err) {
+    emit('notify', `任务重试失败：${err.message}`)
+  }
 }
 
 async function handleRebuild(courseId) {
-  await adminApi.rebuildAiIndex(courseId)
-  emit('notify', `课程「${courseTitleMap.value[courseId] || courseId}」知识库索引已触发全量重建。`)
-  emit('refresh')
+  try {
+    await adminApi.rebuildAiIndex(courseId)
+    emit('notify', `课程「${courseTitleMap.value[courseId] || courseId}」知识库索引已在后台异步重建中，稍后刷新查看进度。`)
+    emit('refresh')
+    setTimeout(() => applyJobFilter(), 2500)
+  } catch (err) {
+    emit('notify', `重建知识库索引失败：${err.message}`)
+  }
 }
 </script>
 
@@ -183,123 +195,127 @@ async function handleRebuild(courseId) {
 
       <div v-if="displayedJobs.length" class="table-scroll" style="margin-top: 12px;">
         <table class="data-table">
-          <thead>
-            <tr>
-              <th>任务编号 / 创建时间</th>
-              <th>任务类型 / 关联课程</th>
-              <th>执行状态</th>
-              <th>执行耗时 / 重试</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="j in displayedJobs" :key="j.job_id">
-              <td>
-                <code>{{ j.job_id }}</code>
-                <div v-if="j.created_at" class="label-text">{{ String(j.created_at).replace('T', ' ').slice(0, 16) }}</div>
-              </td>
-              <td>
-                <div>{{ formatJobType(j.job_type) }}</div>
-                <div class="label-text">{{ courseTitleMap[j.course_id] || (j.course_id === 'global' ? '全站全局' : j.course_id) }}</div>
-              </td>
-              <td>
-                <span class="badge" :class="{ 'badge-danger': j.status === 'failed', 'badge-link': j.status === 'running' }">
-                  {{ formatStatus(j.status) }}
-                </span>
-                <div v-if="j.error_message" class="err-msg">{{ j.error_message }}</div>
-              </td>
-              <td>{{ j.duration_ms || 0 }} 毫秒 · {{ j.retry_count ?? 0 }} 次</td>
-              <td>
-                <button
-                  v-if="j.status === 'failed'"
-                  type="button"
-                  class="btn btn-primary btn-sm"
-                  @click="handleRetry(j.job_id)"
-                >
-                  一键重试
-                </button>
-                <span v-else class="label-text">正常</span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="muted-text" style="margin-top: 12px;">未查询到符合筛选条件的异步任务记录。</p>
+            <thead>
+              <tr>
+                <th>任务编号 / 创建时间</th>
+                <th>任务类型 / 关联课程</th>
+                <th>执行状态</th>
+                <th class="num-col">执行耗时 / 重试</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="j in displayedJobs" :key="j.job_id">
+                <td>
+                  <code>{{ j.job_id }}</code>
+                  <div v-if="j.created_at" class="label-text">{{ formatLocalDateTime(j.created_at) }}</div>
+                </td>
+                <td>
+                  <div>{{ formatJobType(j.job_type) }}</div>
+                  <div class="label-text">{{ courseTitleMap[j.course_id] || (j.course_id === 'global' ? '全站全局' : j.course_id) }}</div>
+                </td>
+                <td>
+                  <span class="badge" :class="{ 'badge-danger': j.status === 'failed', 'badge-link': j.status === 'running', 'badge-success': j.status === 'succeeded' }">
+                    {{ formatStatus(j.status) }}
+                  </span>
+                  <div v-if="j.error_message" class="err-msg">{{ j.error_message }}</div>
+                </td>
+                <td class="num-col">{{ j.duration_ms || 0 }} 毫秒 · {{ j.retry_count ?? 0 }} 次</td>
+                <td>
+                  <button
+                    v-if="j.status === 'failed'"
+                    type="button"
+                    class="btn btn-outline btn-sm"
+                    @click="handleRetry(j.job_id)"
+                  >
+                    一键重试
+                  </button>
+                  <span v-else class="label-text">正常</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty-state empty-state-compact" style="margin-top: 12px;">
+          <div class="empty-state-title">未查询到异步任务记录</div>
+          <p class="empty-state-desc">调整状态、课程或时间范围，或点击「重置」查看全部任务队列。</p>
+        </div>
     </section>
 
     <!-- 2. 课程知识库索引健康度 -->
     <section class="doc-section">
       <div class="section-header">
-        <div>
-          <h2 class="section-title">课程知识库索引健康度</h2>
-          <div class="label-text">覆盖 尚未建立索引 · 正在构建 · 索引就绪 · 待重建更新</div>
-        </div>
+        <h2 class="section-title">课程知识库索引健康度</h2>
       </div>
 
       <div v-if="mergedIndexRows.length" class="table-scroll">
         <table class="data-table">
-          <thead>
-            <tr>
-              <th>课程名称 / 课程编号</th>
-              <th>索引健康状态</th>
-              <th>文档数 / 切片数</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="ix in mergedIndexRows" :key="ix.course_id">
-              <td>
-                <div v-if="ix.course_title"><strong>{{ ix.course_title }}</strong></div>
-                <code>{{ ix.course_id }}</code>
-              </td>
-              <td>
-                <span class="badge" :class="indexStatusMeta(ix.status).cls">
-                  {{ indexStatusMeta(ix.status).label }}
-                </span>
-              </td>
-              <td>{{ ix.document_count }} 篇 / {{ ix.chunk_count }} 块</td>
-              <td>
-                <button type="button" class="btn btn-sm btn-outline" @click="handleRebuild(ix.course_id)">
-                  {{ ix.status === 'unindexed' ? '初始化索引' : '重建索引' }}
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="muted-text">暂无课程与检索索引记录。</p>
-    </section>
+            <thead>
+              <tr>
+                <th>课程名称</th>
+                <th>索引健康状态</th>
+                <th class="num-col">文档数 / 切片数</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="ix in mergedIndexRows" :key="ix.course_id">
+                <td>
+                  <div v-if="ix.course_title"><strong>{{ ix.course_title }}</strong></div>
+                  <code v-else>{{ ix.course_id }}</code>
+                </td>
+                <td>
+                  <span class="badge" :class="indexStatusMeta(ix.status).cls">
+                    {{ indexStatusMeta(ix.status).label }}
+                  </span>
+                </td>
+                <td class="num-col">{{ ix.document_count }} 篇 / {{ ix.chunk_count }} 块</td>
+                <td>
+                  <button type="button" class="btn btn-sm btn-outline" @click="handleRebuild(ix.course_id)">
+                    {{ ix.status === 'unindexed' ? '初始化索引' : '重建索引' }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty-state empty-state-compact">
+          <div class="empty-state-title">暂无课程与检索索引记录</div>
+        </div>
+      </section>
 
-    <!-- 3. 模型算力遥测统计 -->
-    <section class="doc-section" v-if="telemetry">
-      <div class="section-header">
-        <h2 class="section-title">模型调用耗时与用量拆解</h2>
-      </div>
+      <!-- 3. 模型算力遥测统计 -->
+      <section class="doc-section" v-if="telemetry">
+        <div class="section-header">
+          <h2 class="section-title">模型调用耗时与用量拆解</h2>
+        </div>
 
-      <div v-if="telemetry.by_capability?.length" class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>能力模块</th>
-              <th>调用次数</th>
-              <th>平均耗时</th>
-              <th>累计词元消耗</th>
-              <th>算力估算费用（美元）</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="cap in telemetry.by_capability" :key="cap.capability">
-              <td>{{ formatCapability(cap.capability) }}</td>
-              <td>{{ cap.call_count }} 次</td>
-              <td>{{ cap.avg_latency_ms }} 毫秒</td>
-              <td>{{ cap.total_tokens }}</td>
-              <td>{{ cap.estimated_cost_usd }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="muted-text">暂无模型调用遥测记录。</p>
-    </section>
+        <div v-if="telemetry.by_capability?.length" class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>能力模块</th>
+                <th class="num-col">调用次数</th>
+                <th class="num-col">平均耗时</th>
+                <th class="num-col">累计词元消耗</th>
+                <th class="num-col">算力估算费用（美元）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="cap in telemetry.by_capability" :key="cap.capability">
+                <td>{{ formatCapability(cap.capability) }}</td>
+                <td class="num-col">{{ cap.call_count }} 次</td>
+                <td class="num-col">{{ cap.avg_latency_ms }} 毫秒</td>
+                <td class="num-col">{{ cap.total_tokens }}</td>
+                <td class="num-col">{{ cap.estimated_cost_usd }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty-state empty-state-compact">
+          <div class="empty-state-title">暂无模型调用遥测记录</div>
+        </div>
+      </section>
   </div>
 </template>
 
@@ -307,7 +323,7 @@ async function handleRebuild(courseId) {
 .filter-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
-  gap: var(--spacing-8);
+  gap: var(--spacing-16);
   align-items: end;
   background-color: var(--surface-white-page);
 }
@@ -321,12 +337,12 @@ async function handleRebuild(courseId) {
 .field {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--spacing-4);
 }
 
 .filter-btns {
   display: flex;
-  gap: 4px;
+  gap: var(--spacing-8);
 }
 
 .badge-unindexed {

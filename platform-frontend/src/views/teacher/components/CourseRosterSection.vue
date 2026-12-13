@@ -47,15 +47,59 @@ watch(
   { immediate: true }
 )
 
+const editingClassId = ref('')
+const editingClassName = ref('')
+const editingClassTerm = ref('')
+
 async function addClassGroup() {
   if (!newClassName.value.trim()) return
-  await teacherApi.createClassGroup(props.course.id, {
-    name: newClassName.value.trim(),
-    term: newClassTerm.value.trim() || '2026秋季学期',
-  })
-  newClassName.value = ''
-  emit('notify', '教学班级已创建。')
-  emit('refresh-courses')
+  try {
+    await teacherApi.createClassGroup(props.course.id, {
+      name: newClassName.value.trim(),
+      term: newClassTerm.value.trim() || '2026秋季学期',
+    })
+    newClassName.value = ''
+    emit('notify', '教学班级已创建。')
+    emit('refresh-courses')
+  } catch (err) {
+    emit('error', err.message || '创建教学班级失败')
+  }
+}
+
+function startEditClass(cl) {
+  editingClassId.value = cl.id
+  editingClassName.value = cl.name || ''
+  editingClassTerm.value = cl.term || ''
+}
+
+async function saveEditClass(cl) {
+  const name = editingClassName.value.trim()
+  if (!name) {
+    emit('error', '班级名称不能为空')
+    return
+  }
+  try {
+    await teacherApi.updateClassGroup(cl.id, {
+      name,
+      term: editingClassTerm.value.trim() || cl.term || '2026秋季学期',
+    })
+    editingClassId.value = ''
+    emit('notify', `教学班级已更新为《${name}》。`)
+    emit('refresh-courses')
+  } catch (err) {
+    emit('error', err.message || '更新教学班级失败')
+  }
+}
+
+async function removeClassGroup(cl) {
+  if (typeof window !== 'undefined' && !window.confirm(`确认删除教学班级「${cl.name}」吗？原班级学生将转为未分班状态。`)) return
+  try {
+    await teacherApi.deleteClassGroup(cl.id)
+    emit('notify', `教学班级「${cl.name}」已删除。`)
+    emit('refresh-courses')
+  } catch (err) {
+    emit('error', err.message || '删除教学班级失败')
+  }
 }
 
 function onPickRosterFile(e) {
@@ -84,9 +128,7 @@ async function handleImportRoster() {
         emit('error', '请输入学生账号列表（每行输入一个学生账号或学号，也可用逗号分隔）')
         return
       }
-      const usernames = raw.split(/[\r\n,;，；]+/).map((s) => s.trim()).filter(Boolean)
       await teacherApi.batchAddCourseStudents(props.course.id, {
-        usernames,
         csv_text: raw,
         class_id: importClassId.value || null,
         group_name: importGroupName.value.trim() || null,
@@ -105,7 +147,7 @@ async function handleImportRoster() {
 async function saveStudentEnrollment(stu) {
   try {
     await teacherApi.updateEnrollment(stu._enrollmentId, {
-      class_id: stu._classId || null,
+      class_id: stu._classId || '',
       group_name: stu._groupName.trim(),
     })
     emit('notify', `已更新学员「${stu.display_name || stu.username}」的班级与学习小组。`)
@@ -136,7 +178,19 @@ async function removeStudentEnrollment(stu) {
     </div>
 
     <div class="class-tags" v-if="course.classes?.length">
-      <span v-for="cl in course.classes" :key="cl.id" class="badge">{{ cl.name }} ({{ cl.term }})</span>
+      <div v-for="cl in course.classes" :key="cl.id" class="badge" style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;">
+        <template v-if="editingClassId === cl.id">
+          <input v-model="editingClassName" class="inline-input" style="width: 110px;" placeholder="班级名" @keyup.enter="saveEditClass(cl)" />
+          <input v-model="editingClassTerm" class="inline-input" style="width: 100px;" placeholder="学期" @keyup.enter="saveEditClass(cl)" />
+          <button type="button" class="btn btn-xs btn-primary" @click="saveEditClass(cl)">保存</button>
+          <button type="button" class="btn btn-xs" @click="editingClassId = ''">取消</button>
+        </template>
+        <template v-else>
+          <span>{{ cl.name }} ({{ cl.term }})</span>
+          <button type="button" class="btn btn-xs" title="重命名班级" @click="startEditClass(cl)">改</button>
+          <button type="button" class="btn btn-xs btn-danger" title="删除班级" @click="removeClassGroup(cl)">删</button>
+        </template>
+      </div>
     </div>
 
     <div class="inline-bar" style="margin-bottom: 16px;">
@@ -163,7 +217,7 @@ async function removeStudentEnrollment(stu) {
           <option value="">归入默认班级</option>
           <option v-for="cl in (course.classes || [])" :key="cl.id" :value="cl.id">{{ cl.name }}</option>
         </select>
-        <input v-model="importGroupName" class="input" placeholder="可选：统一指定学习小组（如：第一研讨组）" />
+        <input v-model="importGroupName" class="input" placeholder="可选：统一指定学习小组" />
       </div>
 
       <div v-if="rosterImportMode === 'file'" class="file-row">
@@ -175,7 +229,7 @@ async function removeStudentEnrollment(stu) {
         v-model="rosterBatchText"
         class="textarea"
         rows="2"
-        placeholder="每行输入一个学生账号或学号（也可用逗号分隔）"
+        placeholder="每行输入一个学生账号或学号"
       ></textarea>
 
       <div>
@@ -231,7 +285,7 @@ async function removeStudentEnrollment(stu) {
         </tbody>
       </table>
     </div>
-    <p v-else class="muted-text">当前班级暂无选课学员，可通过上方电子表格导入或等待学生自主选课。</p>
+    <p v-else class="muted-text">当前班级暂无选课学员。</p>
   </section>
 </template>
 

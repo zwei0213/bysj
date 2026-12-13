@@ -11,6 +11,7 @@ const STATUS_LABELS = {
   disconnected: '连接中断',
   unreachable: '暂不可达',
   degraded: '降级保护中',
+  unhealthy: '服务异常',
 
   // 课程与大纲生命周期状态
   published: '已发布上架',
@@ -42,10 +43,10 @@ const STATUS_LABELS = {
   failed: '执行失败',
 
   // 问题样本与质检状态
-  corrected: '已人工修正',
+  corrected: '已修正生效',
   blocked: '已合规屏蔽',
-  synced_eval: '已回流评测集',
-  queued_for_harness_eval: '已纳入回归评测池',
+  synced_eval: '已修正生效',
+  queued_for_harness_eval: '已纳入纠偏池',
 
   // 工单与收件箱状态
   open: '待受理',
@@ -96,6 +97,7 @@ const CAPABILITY_LABELS = {
   assessment_personalized_diagnostic: '薄弱知识点靶向命题',
   recommendation_generation: '个性化学习内容推荐',
   question_clustering: '高频提问盲区聚类',
+  pdf_ocr: 'PDF 视觉 OCR 识别',
 }
 
 const SAMPLE_TYPE_LABELS = {
@@ -108,6 +110,7 @@ const SAMPLE_TYPE_LABELS = {
 const SOURCE_REASON_LABELS = {
   student_downvote: '学生评价需改进',
   student_report: '学生内容举报',
+  reported: '学生内容举报',
   teacher_feedback: '授课教师质量上报',
   admin_spot_check: '管理员随机抽检',
 }
@@ -164,7 +167,9 @@ const AUDIT_ACTION_LABELS = {
   RETRY_AI_JOB: '重试异步智能任务',
   REBUILD_COURSE_INDEX: '重建课程知识库索引',
   CREATE_SPOT_CHECK: '登记质量抽检样本',
+  FLAG_SPOT_CHECK_SAMPLE: '抽检标记问题样本',
   RESOLVE_QUALITY_SAMPLE: '处置质量问题样本',
+  DELETE_QUALITY_SAMPLE: '删除问题样本',
   PATCH_AI_RUNTIME_CONFIG: '更新智能服务运行策略',
   PUBLISH_ANNOUNCEMENT: '发布全站系统公告',
   DELETE_ANNOUNCEMENT: '撤回删除系统公告',
@@ -180,6 +185,7 @@ const AUDIT_ACTION_LABELS = {
   UPLOAD_VIDEO_TASK: '登记视频并启动章节化',
   UPLOAD_REAL_VIDEO_FILE: '上传视频文件并启动章节化',
   COMPLETE_CHUNK_VIDEO_UPLOAD: '完成大视频分片合并上传',
+  UPDATE_COURSE_VIDEO: '修改授课视频名称',
   SAVE_CALIBRATED_OUTLINE: '保存人工校准章节提纲',
   PUBLISH_OUTLINE_VERSION: '审核发布视频章节提纲',
   REGENERATE_SINGLE_CHAPTER: '单章节智能重新生成',
@@ -190,8 +196,6 @@ const AUDIT_ACTION_LABELS = {
   AI_GENERATE_QUESTIONS: '批量生成候选试题',
   REVIEW_QUESTION: '审核与校对题库试题',
   DELETE_QUESTION: '删除题库试题',
-  CREATE_EXAM_PAPER: '组卷发布正式测验',
-  DELETE_EXAM_PAPER: '删除已发布试卷',
   RESOLVE_UNANSWERED_QUESTION: '解答疑问并回流知识库',
   UPDATE_TUTOR_CONFIG: '更新课程助教行为策略',
   CREATE_COURSE_FAQ: '新增课程精选问答',
@@ -213,7 +217,6 @@ const TARGET_TYPE_LABELS = {
   outline_version: '章节提纲版本',
   course_document: '课程讲义',
   question_bank_item: '题库试题',
-  exam_paper: '测验试卷',
   unanswered_question: '待解答疑问',
   course_faq: '精选问答',
   ai_job: '智能异步任务',
@@ -231,6 +234,7 @@ const SOURCE_TYPE_LABELS = {
   ai: '智能辅助生成',
   ai_generated: '智能自动生成',
   teacher_calibrated: '教师人工精修',
+  correction: '人工纠偏标准',
 }
 
 export function formatStatus(val) {
@@ -328,7 +332,6 @@ const PERMISSION_KEY_LABELS = {
   'outline:calibrate': '人工校准与发布视频章节提纲',
   'studio:calibrate_outline': '校准发布视频提纲与审阅题库组卷',
   'question:review': '智能批量命题与题库审校',
-  'exam:publish': '选题组卷与发布测验试卷',
   'analytics:view': '查看班级学情与提问热点看板',
   'admin:governance': '课程上架审核与违规内容下架',
   'admin:govern_platform': '全站账号审批、智能监控抽检与合规下架',
@@ -347,4 +350,25 @@ export function formatPermissionKey(val) {
 export function formatSourceType(val) {
   if (!val) return '课程资料'
   return SOURCE_TYPE_LABELS[val] || val
+}
+
+export function formatQuizTitle(title) {
+  const s = String(title || '').trim()
+  if (!s) return '章节随堂测验'
+  return s.replace(/\s*\((?:ch|vid|crs|ex)_[a-zA-Z0-9_]+\)\s*/g, '').trim() || '章节随堂测验'
+}
+
+export function formatLocalDateTime(ts, withSeconds = false) {
+  if (!ts) return ''
+  let raw = String(ts).trim()
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(raw)) {
+    raw = raw.replace(' ', 'T') + 'Z'
+  }
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) {
+    return String(ts).replace('T', ' ').slice(0, withSeconds ? 19 : 16)
+  }
+  const pad = (n) => String(n).padStart(2, '0')
+  const base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return withSeconds ? `${base}:${pad(d.getSeconds())}` : base
 }

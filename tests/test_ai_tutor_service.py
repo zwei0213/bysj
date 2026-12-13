@@ -15,7 +15,7 @@ SERVICE_HEADERS = {"X-Service-Key": PROD_SVC_KEY, "X-Request-ID": "req_test_ai_0
 OPS_HEADERS = {"X-Ops-Key": PROD_OPS_KEY, "X-Request-ID": "req_test_ops_001"}
 
 
-def _build_prod_ai_app(tmp_path: Path):
+def _build_prod_ai_app(tmp_path: Path, *, allow_local_fallback: bool = True):
     from app.core.config import settings
     from app.main import create_app
     from app.services.vector_store import CourseKnowledgeStore
@@ -24,6 +24,12 @@ def _build_prod_ai_app(tmp_path: Path):
     settings.ai_service_key = PROD_SVC_KEY
     settings.ai_ops_key = PROD_OPS_KEY
     settings.webhook_signing_secret = PROD_WH_SECRET
+    settings.ai_provider = "local"
+    settings.openai_api_key = ""
+    settings.dashscope_api_key = ""
+    settings.gemini_api_key = ""
+    settings.asr_provider = "local_whisper"
+    settings.allow_local_fallback = allow_local_fallback
     settings.data_dir = str(tmp_path / "ai_prod_runtime")
 
     return create_app(), CourseKnowledgeStore
@@ -209,7 +215,7 @@ def test_full_ai_capabilities_sqlite_persistence_and_ops_governance(tmp_path: Pa
         assert retried.json()["data"]["status"] == "succeeded"
         assert retried.json()["data"]["retry_count"] == 1
 
-        # 7. 运营指标、问题样本回传与 SQLite 遥测统计
+        # 7. 运营指标、问题样本回传、方案 A 助教实时纠偏生效与删除清理
         smp = client.post(
             "/v1/ops/feedback-samples",
             headers=OPS_HEADERS,
@@ -219,10 +225,297 @@ def test_full_ai_capabilities_sqlite_persistence_and_ops_governance(tmp_path: Pa
                 "source_reason": "student_downvote",
                 "input_text": "注意力复杂度是多少？",
                 "model_output": "回答不够精确",
+                "expected_correction": "自注意力机制的时间与空间复杂度为 O(n^2·d)，其中 n 为序列长度。",
+                "status": "synced_eval",
             },
         )
         assert smp.status_code == 201
+        smp_id = smp.json()["data"]["sample_id"]
+
+        corrected_qa = client.post(
+            "/v1/tutor/replies",
+            headers=SERVICE_HEADERS,
+            json={"course_id": course_id, "question": "请问注意力复杂度是多少？"},
+        )
+        assert corrected_qa.status_code == 200
+        qa_data = corrected_qa.json()["data"]
+        assert qa_data["needs_teacher_review"] is False
+        assert "O(n^2" in qa_data["answer"]
+        assert any(c.get("source_type") == "correction" for c in qa_data["citations"])
+
+        del_smp = client.delete(f"/v1/ops/feedback-samples/{smp_id}", headers=OPS_HEADERS)
+        assert del_smp.status_code == 200
+        assert del_smp.json()["data"]["deleted"] is True
 
         usage = client.get("/v1/ops/metrics/usage", headers=OPS_HEADERS)
         assert usage.status_code == 200
         assert usage.json()["data"]["total_calls"] >= 3
+
+
+def test_missing_api_key_returns_explicit_error_without_fake_content(tmp_path: Path):
+    ai_app, _ = _build_prod_ai_app(tmp_path, allow_local_fallback=False)
+    with TestClient(ai_app) as client:
+        # 1. AI 助教问答同步/流式接口直接返回 AI_API_NOT_CONFIGURED
+        qa = client.post(
+            "/v1/tutor/replies",
+            headers=SERVICE_HEADERS,
+            json={"course_id": "c_no_key", "question": "什么是注意力机制？"},
+        )
+        assert qa.status_code == 400
+        assert qa.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+        stream_qa = client.post(
+            "/v1/tutor/replies/stream",
+            headers=SERVICE_HEADERS,
+            json={"course_id": "c_no_key", "question": "什么是注意力机制？"},
+        )
+        assert stream_qa.status_code == 400
+        assert stream_qa.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+        # 2. 单章节重生成直接报错而非合成模板
+        regen = client.post(
+            "/v1/chapters/regenerations",
+            headers=SERVICE_HEADERS,
+            json={"course_id": "c_no_key", "video_id": "v1", "start_sec": 0, "end_sec": 60},
+        )
+        assert regen.status_code == 400
+        assert regen.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+        # 3. 智能出题直接报错
+        quiz = client.post(
+            "/v1/assessments/generations",
+            headers=SERVICE_HEADERS,
+            json={"course_id": "c_no_key", "mode": "chapter_practice", "scope": {"count": 2}},
+        )
+        assert quiz.status_code == 400
+        assert quiz.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+        # 4. 视频章节化任务直接失败并记录明确错误，不伪造“背景与问题定义”等无关内容
+        job = client.post(
+            "/v1/jobs",
+            headers=SERVICE_HEADERS,
+            json={
+                "job_type": "video_chapterization",
+                "course_id": "c_no_key",
+                "run_inline": True,
+                "payload": {"video_id": "v_no_key", "video_title": "1727079157021", "duration_sec": 120},
+            },
+        )
+        assert job.status_code == 202
+        job_data = job.json()["data"]
+        assert job_data["status"] == "failed"
+        assert "API Key" in (job_data.get("error_message") or "")
+        assert job_data.get("result") is None
+
+
+def test_dashscope_paraformer_v2_asr_pipeline(tmp_path: Path):
+    import asyncio
+    import io
+    import wave
+    import httpx
+    from app.core.config import settings
+    from app.core.errors import AppError
+    from app.providers.asr_provider import CascadingAsrClient
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x01\x00" * 16000)
+    wav_bytes = buf.getvalue()
+
+    seen_calls: list[tuple[str, str, dict[str, str]]] = []
+    poll_count = 0
+
+    def media_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=wav_bytes)
+
+    def dashscope_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        url = str(request.url)
+        seen_calls.append((request.method, url, dict(request.headers)))
+
+        if request.method == "GET" and "/api/v1/uploads" in url:
+            assert "model=paraformer-v2" in url
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "upload_host": "https://dashscope-instant.oss-cn-beijing.aliyuncs.com",
+                        "file_dir": "temp/test_dir",
+                        "oss_access_key_id": "ak_test",
+                        "policy": "policy_test",
+                        "signature": "sig_test",
+                    }
+                },
+            )
+        if request.method == "POST" and "dashscope-instant.oss-cn-beijing.aliyuncs.com" in url:
+            return httpx.Response(200)
+        if request.method == "POST" and "/api/v1/services/audio/asr/transcription" in url:
+            assert request.headers.get("x-dashscope-async") == "enable"
+            assert request.headers.get("x-dashscope-ossresolveresource") is None
+            assert request.headers.get("x-dashscope-ossresourceresolve") == "enable"
+            body = request.read().decode("utf-8")
+            assert '"model": "paraformer-v2"' in body or '"model":"paraformer-v2"' in body
+            assert "oss://dashscope-instant/temp/test_dir/" in body
+            return httpx.Response(200, json={"output": {"task_id": "ds_task_001"}})
+        if request.method == "GET" and "/api/v1/tasks/ds_task_001" in url:
+            poll_count += 1
+            if poll_count == 1:
+                return httpx.Response(200, json={"output": {"task_status": "RUNNING"}})
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "task_status": "SUCCEEDED",
+                        "results": [
+                            {
+                                "subtask_status": "SUCCEEDED",
+                                "transcription_url": "https://dashscope-result.example.com/result.json",
+                            }
+                        ],
+                    }
+                },
+            )
+        if request.method == "GET" and "dashscope-result.example.com" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "transcripts": [
+                        {
+                            "channel_id": 0,
+                            "text": "欢迎来到智能学习平台。本节讲解注意力机制。",
+                            "sentences": [
+                                {"begin_time": 200, "end_time": 3400, "text": "欢迎来到智能学习平台。"},
+                                {"begin_time": 3500, "end_time": 8200, "text": "本节讲解注意力机制。"},
+                            ],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, text=f"unexpected call: {request.method} {url}")
+
+    old_vals = (
+        settings.data_dir,
+        settings.asr_provider,
+        settings.openai_api_key,
+        settings.dashscope_api_key,
+        settings.openai_asr_model,
+        settings.allow_local_fallback,
+    )
+    try:
+        settings.data_dir = str(tmp_path / "ai_ds_test")
+        settings.asr_provider = "dashscope"
+        settings.openai_api_key = ""
+        settings.dashscope_api_key = ""
+        settings.openai_asr_model = "whisper-1"
+        settings.allow_local_fallback = False
+
+        client = CascadingAsrClient()
+        client.set_media_transport(httpx.MockTransport(media_handler))
+        client.set_dashscope_transport(httpx.MockTransport(dashscope_handler))
+
+        with pytest.raises(AppError) as missing_exc:
+            asyncio.run(client.transcribe_from_url("http://mock.local/audio.wav"))
+        assert missing_exc.value.code == "AI_API_NOT_CONFIGURED"
+
+        settings.openai_api_key = "sk-dashscope-test-key"
+        res = asyncio.run(client.transcribe_from_url("http://mock.local/audio.wav"))
+        assert res.provider_used == "dashscope_paraformer-v2"
+        assert res.degraded is False
+        assert res.segments == [
+            {"start_sec": 0, "end_sec": 3, "text": "欢迎来到智能学习平台。"},
+            {"start_sec": 3, "end_sec": 8, "text": "本节讲解注意力机制。"},
+        ]
+        assert poll_count == 2
+        assert len(seen_calls) == 6
+    finally:
+        (
+            settings.data_dir,
+            settings.asr_provider,
+            settings.openai_api_key,
+            settings.dashscope_api_key,
+            settings.openai_asr_model,
+            settings.allow_local_fallback,
+        ) = old_vals
+
+
+def test_v1_dashscope_config_streaming_metadata_and_diagnostic_profile(tmp_path: Path):
+    import json
+
+    ai_app, CourseKnowledgeStore = _build_prod_ai_app(tmp_path, allow_local_fallback=True)
+    with TestClient(ai_app) as client:
+        # 1. 热配置持久化并脱敏返回 dashscope_api_base 与 dashscope_api_key
+        patch_cfg = client.patch(
+            "/v1/ops/runtime-config",
+            headers=OPS_HEADERS,
+            json={
+                "model_gateway": {
+                    "asr_provider": "gemini",
+                    "dashscope_api_base": "https://dashscope.aliyuncs.com/api/v1",
+                    "dashscope_api_key": "sk-dashscope-secret-9876",
+                }
+            },
+        )
+        assert patch_cfg.status_code == 200
+        cfg_data = client.get("/v1/ops/runtime-config", headers=OPS_HEADERS).json()["data"]
+        gw = cfg_data["model_gateway"]
+        assert gw["asr_provider"] == "dashscope"
+        assert gw["dashscope_api_base"] == "https://dashscope.aliyuncs.com/api/v1"
+        assert gw["has_dashscope_api_key"] is True
+        assert "9876" in gw["dashscope_api_key_masked"] and "sk-dashscope-secret" not in gw["dashscope_api_key_masked"]
+
+        # 2. 长讲义多切片入库与流式问答 degraded/citations 元数据检查
+        course_id = "c_v1_extra_01"
+        long_paragraphs = "\n\n".join(
+            [
+                f"第 {i} 节：反向传播算法通过链式法则逐层计算损失函数对各层权重的梯度，其中第 {i} 层梯度需要保留中间激活值。"
+                for i in range(1, 28)
+            ]
+        )
+        ing = client.put(
+            f"/v1/knowledge-bases/{course_id}/documents/doc_bp_long",
+            headers=SERVICE_HEADERS,
+            json={
+                "title": "反向传播与链式法则长讲义",
+                "content": long_paragraphs,
+                "source_type": "document",
+                "metadata": {"file_format": "markdown"},
+            },
+        )
+        assert ing.status_code == 200
+        assert ing.json()["data"]["status"] == "ready"
+        assert len(CourseKnowledgeStore().list_course_chunks(course_id)) >= 5
+
+        stream_resp = client.post(
+            "/v1/tutor/replies/stream",
+            headers=SERVICE_HEADERS,
+            json={"course_id": course_id, "question": "反向传播为什么需要链式法则？"},
+        )
+        assert stream_resp.status_code == 200
+        assert "event: done" in stream_resp.text
+        done_lines = [line[6:] for line in stream_resp.text.splitlines() if line.startswith("data: ") and '"degraded"' in line]
+        assert len(done_lines) >= 1
+        done_payload = json.loads(done_lines[-1])
+        done_data = done_payload.get("data", done_payload)
+        assert done_data["degraded"] is False
+        assert len(done_data["citations"]) >= 1
+
+        # 3. 个性化薄弱点测验注入 mastery_by_topic (<0.7) 与 recent_asked_questions
+        diag = client.post(
+            "/v1/assessments/generations",
+            headers=SERVICE_HEADERS,
+            json={
+                "course_id": course_id,
+                "mode": "personalized_diagnostic",
+                "scope": {"count": 2, "difficulty": "medium"},
+                "learner_profile": {
+                    "weak_knowledge_points": [],
+                    "mastery_by_topic": {"反向传播": 0.42, "梯度消失": 0.91},
+                    "recent_asked_questions": ["如何推导链式法则？"],
+                },
+            },
+        )
+        assert diag.status_code == 200
+        assert len(diag.json()["data"]["questions"]) == 2

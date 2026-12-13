@@ -39,6 +39,10 @@ def _setup_dual_apps(tmp_path: Path):
     ai_cfg.settings.ai_service_key = PROD_SVC_KEY
     ai_cfg.settings.ai_ops_key = PROD_OPS_KEY
     ai_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
+    ai_cfg.settings.ai_provider = "local"
+    ai_cfg.settings.openai_api_key = ""
+    ai_cfg.settings.gemini_api_key = ""
+    ai_cfg.settings.allow_local_fallback = True
     ai_cfg.settings.data_dir = str(tmp_path / "ai_runtime")
 
     ai_asr_mod = importlib.import_module("app.providers.asr_provider")
@@ -191,27 +195,36 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         ).json()["data"]
         course_id = crs["id"]
 
-        # 管理员将配额设为 1MB 测试超配额拦截，再调回 512MB 并上架
+        # 即使 storage_quota_mb 设为 1MB，也已解除课程存储空间限制，上传 2MB 讲义仍可成功；且通知使用中文状态名
         client.patch(
             f"/api/v1/admin/courses/{course_id}/governance",
             headers=adm_h,
             json={"status": "published", "storage_quota_mb": 1},
         )
-        big_bytes = b"A" * (2 * 1024 * 1024)
-        over_quota = client.post(
-            f"/api/v1/teacher/courses/{course_id}/document-uploads",
+        crs_unlim = client.post(
+            "/api/v1/teacher/courses",
             headers=tea_h,
-            data={"title": "超配额大讲义.md"},
+            json={"code": "CS-402", "title": "存储无限制验证课程", "category": "人工智能与系统"},
+        ).json()["data"]
+        client.patch(
+            f"/api/v1/admin/courses/{crs_unlim['id']}/governance",
+            headers=adm_h,
+            json={"status": "published", "storage_quota_mb": 1},
+        )
+        big_bytes = b"# Large Lecture\n" + (b"Attention mechanism notes. " * 80000)
+        over_quota = client.post(
+            f"/api/v1/teacher/courses/{crs_unlim['id']}/document-uploads",
+            headers=tea_h,
+            data={"title": "无空间限制大讲义.md"},
             files={"document_file": ("huge.md", big_bytes, "text/markdown")},
         )
-        assert over_quota.status_code == 400
-        assert over_quota.json()["error"]["code"] == "STORAGE_QUOTA_EXCEEDED"
+        assert over_quota.status_code == 201, over_quota.text
 
-        client.patch(
-            f"/api/v1/admin/courses/{course_id}/governance",
-            headers=adm_h,
-            json={"storage_quota_mb": 512},
-        )
+        tea_notifs = client.get("/api/v1/users/me/notifications", headers=tea_h).json()["data"]["items"]
+        gov_notif = next((n for n in tea_notifs if "课程审核与状态变更" in (n.get("title") or "")), None)
+        assert gov_notif is not None
+        assert "已发布上架" in gov_notif["content"]
+        assert "published" not in gov_notif["content"]
 
         # 4. P0 验证：开启 allow_out_of_syllabus=True 且知识库为空时绝不触发 IndexError 500
         client.put(
@@ -303,6 +316,15 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         assert comp.status_code == 202, comp.text
         vid_id = comp.json()["data"]["video_id"]
 
+        # 模拟网络抖动后重发 complete：应幂等返回同一视频 ID 而非报错
+        comp_retry = client.post(
+            f"/api/v1/teacher/video-uploads/{upload_id}/complete",
+            headers=tea_h,
+            json={"title": "投机采样分片合并视频", "knowledge_points": ["Draft Model", "Rejection Sampling"], "run_inline": True},
+        )
+        assert comp_retry.status_code == 202, comp_retry.text
+        assert comp_retry.json()["data"]["video_id"] == vid_id
+
         # 验证未点击发布前，视频字幕未混入课程 RAG 索引库
         kb_chunks_before_pub = ai_kb_store.list_course_chunks(course_id)
         assert not any(c["source_type"] == "video_transcript" and vid_id in c["source_id"] for c in kb_chunks_before_pub)
@@ -321,6 +343,29 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         client.post(f"/api/v1/teacher/videos/{vid_id}/outline-versions/{vers[0]['id']}/publications", headers=tea_h)
         kb_chunks_after_pub = ai_kb_store.list_course_chunks(course_id)
         assert any(c["source_type"] == "video_transcript" for c in kb_chunks_after_pub)
+
+        # 教师删除已上传视频（含发布后清理向量索引与提纲版本）
+        del_vid = client.post(
+            f"/api/v1/teacher/courses/{course_id}/videos",
+            headers=tea_h,
+            json={
+                "title": "待删除测试视频",
+                "duration_sec": 90,
+                "raw_transcript_text": "第一段测试删除视频语音内容。第二段补充说明。",
+                "run_inline": True,
+            },
+        )
+        assert del_vid.status_code == 202
+        del_vid_id = del_vid.json()["data"]["video_id"]
+        del_vers = client.get(f"/api/v1/teacher/videos/{del_vid_id}/outline-versions", headers=tea_h).json()["data"]["versions"]
+        client.post(f"/api/v1/teacher/videos/{del_vid_id}/outline-versions/{del_vers[0]['id']}/publications", headers=tea_h)
+        assert any(c["source_type"] == "video_transcript" and del_vid_id in c["source_id"] for c in ai_kb_store.list_course_chunks(course_id))
+
+        del_res = client.delete(f"/api/v1/teacher/videos/{del_vid_id}", headers=tea_h)
+        assert del_res.status_code == 200, del_res.text
+        assert del_res.json()["data"]["deleted"] is True
+        assert client.get(f"/api/v1/teacher/videos/{del_vid_id}/outline-versions", headers=tea_h).status_code == 404
+        assert not any(c["source_type"] == "video_transcript" and del_vid_id in c["source_id"] for c in ai_kb_store.list_course_chunks(course_id))
 
         # 6. 班级分班分组、手动出题/编辑选项答案、组卷班级与次数限制校验
         cls_a = client.post(
@@ -377,50 +422,21 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         assert patched_q.status_code == 200
         assert patched_q.json()["data"]["answer"] == ["B"]
 
-        # 发布仅面向“实验卓越班”、最多允许作答 1 次的正式试卷
-        exam = client.post(
-            f"/api/v1/teacher/courses/{course_id}/exams",
-            headers=tea_h,
-            json={
-                "title": "实验卓越班随堂小测",
-                "question_ids": [mq["id"]],
-                "time_limit_min": 15,
-                "max_attempts": 1,
-                "target_class_id": cls_a["id"],
-            },
-        ).json()["data"]
-
-        # 普通平行班 stu_xlsx_2 尝试参加应被拦截 (403 EXAM_CLASS_MISMATCH)
-        wrong_cls_try = client.post(
-            f"/api/v1/courses/{course_id}/quiz-sessions",
-            headers=stu2_h,
-            json={"session_type": "exam", "exam_id": exam["id"]},
-        )
-        assert wrong_cls_try.status_code == 403
-        assert wrong_cls_try.json()["error"]["code"] == "EXAM_CLASS_MISMATCH"
-
-        # 实验卓越班 stu_xlsx_1 第 1 次参加成功（故意答错以进入错题本），第 2 次重考被 max_attempts=1 拦截！
-        attempt1 = client.post(
+        # 学生参加章节自测（故意答错以进入错题本），验证随后错题重做闭环
+        practice = client.post(
             f"/api/v1/courses/{course_id}/quiz-sessions",
             headers=stu1_h,
-            json={"session_type": "exam", "exam_id": exam["id"]},
+            json={"session_type": "chapter_practice", "count": 1},
         )
-        assert attempt1.status_code == 201
-        sess1 = attempt1.json()["data"]
-        assert sess1["time_limit_min"] == 15
-        client.post(
+        assert practice.status_code == 201
+        sess1 = practice.json()["data"]
+        sub1 = client.post(
             f"/api/v1/quiz-sessions/{sess1['session_id']}/submissions",
             headers=stu1_h,
             json={"answers": {mq["id"]: ["A"]}},
         )
-
-        attempt2 = client.post(
-            f"/api/v1/courses/{course_id}/quiz-sessions",
-            headers=stu1_h,
-            json={"session_type": "exam", "exam_id": exam["id"]},
-        )
-        assert attempt2.status_code == 400
-        assert attempt2.json()["error"]["code"] == "EXAM_MAX_ATTEMPTS_REACHED"
+        assert sub1.status_code == 201
+        assert sub1.json()["data"]["score"] == 0
 
         # 7. 学生端：原错题重做 (wrong_retry)、笔记编辑与书签过滤、收藏回答夹、连续学习天数 >= 1
         wrs = client.get(f"/api/v1/users/me/wrong-questions?course_id={course_id}", headers=stu1_h).json()["data"]["items"]
@@ -453,8 +469,13 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         assert any(m["id"] == first_msg["id"] for m in bms)
 
         client.post(f"/api/v1/tutor-messages/{first_msg['id']}/feedback", headers=stu1_h, json={"vote": "down", "reason": "表述需屏蔽复核"})
-        samples = client.get("/api/v1/admin/feedback-samples", headers=adm_h).json()["data"]["items"]
+        samples_res = client.get("/api/v1/admin/feedback-samples", headers=adm_h).json()["data"]
+        samples = samples_res["items"]
+        assert samples_res["summary"]["pending"] >= 1
         target_sample = next(s for s in samples if s.get("message_id") == first_msg["id"])
+        assert target_sample["status"] == "pending"
+        assert target_sample["synced_to_ai_eval"] is False
+
         client.patch(
             f"/api/v1/admin/feedback-samples/{target_sample['id']}",
             headers=adm_h,
@@ -468,6 +489,36 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
 
         bms_after = client.get(f"/api/v1/users/me/bookmarked-messages?course_id={course_id}", headers=stu1_h).json()["data"]["items"]
         assert not any(m["id"] == first_msg["id"] for m in bms_after)
+
+        # 解除屏蔽 -> 修正并启用纠偏 -> 创建并删除临时抽检样本
+        unblocked_res = client.patch(
+            f"/api/v1/admin/feedback-samples/{target_sample['id']}",
+            headers=adm_h,
+            json={"status": "synced_eval", "corrected_output": "PagedAttention 通过块表映射消除显存碎片。", "admin_note": "已人工纠偏"},
+        )
+        assert unblocked_res.status_code == 200
+        assert unblocked_res.json()["data"]["message_blocked"] is False
+
+        extra_smp = client.post(
+            "/api/v1/admin/feedback-samples",
+            headers=adm_h,
+            json={
+                "course_id": course_id,
+                "sample_type": "question",
+                "input_text": "[核心概念] 测试题干是否包含完整选项？",
+                "model_output": "选项: [{'key': 'A', 'text': '正确'}, {'key': 'B', 'text': '错误'}] | 标准答案: ['A'] | 解析: 题干应附带完整选项",
+            },
+        )
+        assert extra_smp.status_code == 201
+        assert extra_smp.json()["data"]["status"] == "pending"
+        listed_extra = next(
+            s for s in client.get("/api/v1/admin/feedback-samples", headers=adm_h).json()["data"]["items"]
+            if s["id"] == extra_smp.json()["data"]["id"]
+        )
+        assert "A. 正确" in listed_extra["input_text"] and "B. 错误" in listed_extra["input_text"]
+        assert "{'key'" not in listed_extra["model_output"] and "标准答案：A" in listed_extra["model_output"]
+        del_extra = client.delete(f"/api/v1/admin/feedback-samples/{extra_smp.json()['data']['id']}", headers=adm_h)
+        assert del_extra.status_code == 200 and del_extra.json()["data"]["deleted"] is True
 
         dash = client.get("/api/v1/users/me/dashboard", headers=stu1_h).json()["data"]
         assert dash["streak_days"] >= 1

@@ -1,47 +1,142 @@
 :root {
-  /* Notion Core Palette */
-  --color-ink: #37352f;
-  --color-ink-secondary: rgba(55, 53, 47, 0.72);
-  --color-ink-muted: rgba(55, 53, 47, 0.6);
-  --color-ink-subtle: rgba(55, 53, 47, 0.42);
-  --color-paper: #f7f6f3;
-  --color-hover-grey: #efedea;
-  --color-active-grey: #e3e1db;
-  --color-hairline: #e9e7e4;
-  --color-link-blue: #2eaadc;
-  --color-marker-red: #eb5757;
+  /* =========================================================================
+   * 1. Primitive Palette — HSL-generated ramps (§5.1–§5.5)
+   *    Warm stone neutrals + Cobalt brand + Forest / Amber / Crimson semantics
+   *    Every ramp uses saturation compensation (§5.4) & capped hue shift (§5.4.2)
+   * ========================================================================= */
+  --neutral-50: #fcfcfb;
+  --neutral-100: #f8f8f6;
+  --neutral-150: #f1f0ec;
+  --neutral-200: #e5e4df;
+  --neutral-300: #c8c5be;
+  --neutral-400: #a4a097;
+  --neutral-500: #878178;
+  --neutral-600: #716a64;
+  --neutral-700: #5b5550;
+  --neutral-800: #45403c;
+  --neutral-900: #2f2b28;
+  --neutral-950: #1a1816;
 
-  /* Typography — System UI Sans Stack */
-  --font-sans: 'ui-sans-serif', ui-sans-serif, 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
+  --brand-50: #f6fcff;
+  --brand-100: #ebf9ff;
+  --brand-200: #b1e8ff;
+  --brand-300: #7cd6fc;
+  --brand-400: #4eb2f0;
+  --brand-500: #2383e2;
+  --brand-600: #1764c9;
+  --brand-700: #0e47ac;
+  --brand-800: #06308f;
+  --brand-900: #002270;
+
+  --success-50: #f6fffc;
+  --success-100: #ebfff9;
+  --success-200: #b1ebda;
+  --success-500: #2f855a;
+  --success-600: #28784c;
+  --success-700: #226b3f;
+  --success-800: #1b5e32;
+
+  --warning-50: #fffdf6;
+  --warning-100: #fffaeb;
+  --warning-200: #ffeba8;
+  --warning-500: #d97706;
+  --warning-600: #c25c01;
+  --warning-700: #a84300;
+  --warning-800: #8c2f00;
+
+  --danger-50: #fff8f6;
+  --danger-100: #ffefeb;
+  --danger-200: #fcc7ba;
+  --danger-500: #d44c47;
+  --danger-600: #c1332f;
+  --danger-700: #a32622;
+  --danger-800: #841916;
+
+  /* =========================================================================
+   * 2. Semantic Layer — Components reference these only (§2.2.a, §5.2.3)
+   *    Strictly 3 readable text tiers, all verified >= 4.5:1 WCAG AA (§5.6)
+   * ========================================================================= */
+  --color-ink: var(--neutral-900);            /* 14.03:1 on white */
+  --color-ink-secondary: var(--neutral-700);  /*  7.34:1 on white, 6.91:1 on sidebar */
+  --color-ink-muted: var(--neutral-600);      /*  5.32:1 on white, 5.00:1 on sidebar */
+  --color-ink-subtle: var(--neutral-500);     /* Decorative icons/placeholders only (§2.7.1) */
+  --color-icon: var(--neutral-500);
+  --color-icon-active: var(--neutral-800);
+
+  --color-paper: #ffffff;
+  --surface-paper: #ffffff;
+  --surface-white-page: #ffffff;
+  --surface-sidebar: var(--neutral-100);
+  --surface-subtle: var(--neutral-50);
+  --surface-hover-grey: var(--neutral-150);
+
+  --color-hover-grey: var(--neutral-150);
+  --color-active-grey: var(--neutral-200);
+  --color-hairline: var(--neutral-200);
+  --color-border-strong: var(--neutral-300);
+
+  /* Semantic Action & State Tokens — all verified >= 4.5:1 on white & soft tints */
+  --color-brand: var(--brand-600);            /* 5.67:1 on white */
+  --color-brand-hover: var(--brand-700);
+  --color-brand-active: var(--brand-800);
+  --color-brand-soft: var(--brand-100);
+  --color-brand-ink: var(--brand-700);        /* 7.76:1 on brand-100 */
+  --color-brand-border: var(--brand-200);
+
+  --color-link-blue: var(--brand-600);
+  --color-success: var(--success-700);        /* 6.23:1 on success-100, 6.48:1 on white */
+  --color-success-soft: var(--success-100);
+  --color-success-border: var(--success-200);
+  --color-warning: var(--warning-800);        /* 7.98:1 on warning-100 */
+  --color-warning-soft: var(--warning-100);
+  --color-warning-border: var(--warning-200);
+  --color-marker-red: var(--danger-600);      /* 5.55:1 on white & with white text */
+  --color-danger-ink: var(--danger-700);      /* 6.58:1 on danger-100 */
+  --color-danger-soft: var(--danger-100);
+  --color-danger-border: var(--danger-200);
+
+  /* =========================================================================
+   * 3. Typography Scale — Discrete steps, zero half-pixels (§4.1, §4.5, §4.8)
+   * ========================================================================= */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Typography — Scale */
-  --text-display: 32px;
-  --leading-display: 1.2;
-  --tracking-display: -0.01em;
-  --text-heading: 24px;
-  --leading-heading: 1.3;
-  --text-subheading: 20px;
-  --leading-subheading: 1.4;
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-base: 15px;
+  --text-lg: 19px;
+  --text-xl: 24px;
+  --text-2xl: 32px;
+
+  --text-display: var(--text-2xl);
+  --leading-display: 1.18;                    /* Tight leading for large headlines (§4.5.2) */
+  --tracking-display: -0.025em;               /* Tighter tracking for display (§4.8.1) */
+  --text-heading: var(--text-xl);
+  --leading-heading: 1.28;
+  --text-subheading: var(--text-lg);
+  --leading-subheading: 1.35;
   --text-body-lg: 16px;
-  --leading-body-lg: 1.6;
-  --text-body: 14px;
-  --leading-body: 1.6;
-  --text-label: 12px;
+  --leading-body-lg: 1.65;
+  --text-body: var(--text-base);
+  --leading-body: 1.62;
+  --text-label: 13px;
   --leading-label: 1.4;
   --tracking-label: 0.02em;
 
-  /* Typography — Weights */
+  /* Two-weight UI hierarchy (§2.2.b): 400/500 normal tier + 600 emphasis tier */
   --font-weight-regular: 400;
   --font-weight-medium: 500;
   --font-weight-semibold: 600;
 
-  /* Spacing (4px base unit, compact density) */
+  /* =========================================================================
+   * 4. Spacing Scale — Strict 4px base system (§3.2, §3.6)
+   * ========================================================================= */
   --spacing-unit: 4px;
   --spacing-4: 4px;
   --spacing-8: 8px;
   --spacing-12: 12px;
   --spacing-16: 16px;
+  --spacing-20: 20px;
   --spacing-24: 24px;
   --spacing-32: 32px;
   --spacing-48: 48px;
@@ -49,24 +144,45 @@
   --spacing-96: 96px;
 
   /* Layout */
-  --sidebar-width: 240px;
-  --page-max-width: 708px;
-  --section-gap: 48px;
-  --card-padding: 16px;
-  --element-gap: 8px;
-  --density: compact;
+  --sidebar-width: 248px;
+  --page-max-width: 1080px;
+  --section-gap: 40px;                        /* Outer section gap > inner card/item gaps (§3.6) */
+  --card-padding: 20px;
+  --element-gap: 12px;
 
-  /* Border Radius (Strictly <= 4px, except 999px pills) */
-  --radius-cards: 4px;
-  --radius-buttons: 4px;
-  --radius-inputs: 4px;
+  /* Consistent Geometry (§1.4.3) */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-cards: var(--radius-lg);
+  --radius-buttons: var(--radius-md);
+  --radius-inputs: var(--radius-md);
   --radius-pills: 999px;
 
-  /* Surfaces & Elevation */
-  --surface-paper: #f7f6f3;
-  --surface-white-page: #ffffff;
-  --surface-hover-grey: #efedea;
-  --shadow-popover: 0 8px 24px rgba(15, 15, 15, 0.12);
+  /* =========================================================================
+   * 5. Five-Level Elevation System — Light from above (§6.1, §6.2.1, §6.3)
+   *    Positive Y only, X=0; contact shadow fades at modal elevation (§6.3.1)
+   * ========================================================================= */
+  --shadow-inset: inset 0 1px 2px rgba(26, 24, 22, 0.07), 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-xs: 0 1px 2px rgba(26, 24, 22, 0.06), 0 1px 1px rgba(26, 24, 22, 0.04);
+  --shadow-sm: 0 1px 3px rgba(26, 24, 22, 0.06), 0 1px 2px rgba(26, 24, 22, 0.04);
+  --shadow-md: 0 4px 12px -2px rgba(26, 24, 22, 0.09), 0 2px 4px -2px rgba(26, 24, 22, 0.04);
+  --shadow-lg: 0 12px 24px -4px rgba(26, 24, 22, 0.12), 0 4px 8px -4px rgba(26, 24, 22, 0.05);
+  --shadow-xl: 0 24px 48px -12px rgba(26, 24, 22, 0.24);
+
+  --shadow-card: var(--shadow-sm);
+  --shadow-card-hover: var(--shadow-md);
+  --shadow-popover: var(--shadow-lg);
+  --shadow-modal: var(--shadow-xl);
+
+  /* Named Z-Index Scale (aligned with elevation) */
+  --z-base: 0;
+  --z-dropdown: 10;
+  --z-sticky: 20;
+  --z-overlay: 30;
+  --z-modal: 40;
+  --z-popover: 50;
+  --z-toast: 60;
 }
 
 *,
@@ -97,11 +213,18 @@ h1, h2, h3, h4, p {
 a {
   color: var(--color-link-blue);
   text-decoration: none;
-  transition: background-color 150ms ease, color 150ms ease;
+  transition: color 150ms ease, opacity 150ms ease;
 }
 
 a:hover {
   text-decoration: underline;
+}
+
+/* Custom form control accent (§8.1) */
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"] {
+  accent-color: var(--brand-600);
 }
 
 code, pre {
@@ -109,11 +232,11 @@ code, pre {
 }
 
 code {
-  font-size: 12.5px;
-  background: var(--color-hover-grey);
-  color: var(--color-ink);
-  padding: 1px 5px;
-  border-radius: var(--radius-cards);
+  font-size: var(--text-label);
+  background: var(--neutral-100);
+  color: var(--color-danger-ink); /* 6.91:1 WCAG AA on neutral-100 */
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
 }
 
 hr,
@@ -131,24 +254,29 @@ textarea {
   color: inherit;
 }
 
-/* Keyboard Focus Visibility */
+/* Accessible keyboard focus indicator (3:1+ contrast with offset) */
 :focus-visible {
-  outline: 1px solid var(--color-ink-muted);
-  outline-offset: 1px;
+  outline: 2px solid var(--brand-500);
+  outline-offset: 2px;
 }
 
-/* Notion Document Page Container (708px Max Width, Left Aligned) */
-.container,
+/* =========================================================================
+ * Page Containers & Section Hierarchy (§2.1, §3.6, §4.3)
+ * ========================================================================= */
 .doc-page {
   width: 100%;
   max-width: var(--page-max-width);
   margin: 0 auto;
-  padding: var(--spacing-48) 0 var(--spacing-96);
+  padding: var(--spacing-32) 0 var(--spacing-64);
+}
+
+.doc-page.doc-page-wide {
+  max-width: 1320px;
 }
 
 .doc-header {
   margin-bottom: var(--spacing-32);
-  padding-bottom: var(--spacing-16);
+  padding-bottom: var(--spacing-20);
   border-bottom: 1px solid var(--color-hairline);
 }
 
@@ -164,8 +292,8 @@ textarea {
   margin-top: var(--spacing-8);
   font-size: var(--text-body);
   line-height: var(--leading-body);
-  color: var(--color-ink-muted);
-  max-width: 76ch;
+  color: var(--color-ink-secondary);
+  max-width: 65ch; /* Constrained measure 45–75ch (§4.3) */
 }
 
 .doc-section {
@@ -178,32 +306,34 @@ textarea {
 
 .section-header {
   display: flex;
-  align-items: baseline;
+  align-items: baseline; /* Baseline alignment for mixed sizes (§4.4) */
   justify-content: space-between;
   gap: var(--spacing-12);
   flex-wrap: wrap;
-  margin-bottom: var(--spacing-12);
+  margin-bottom: var(--spacing-16);
 }
 
 .section-title {
   font-size: var(--text-subheading);
-  font-weight: var(--font-weight-medium);
+  font-weight: var(--font-weight-semibold);
   line-height: var(--leading-subheading);
+  letter-spacing: -0.015em;
   color: var(--color-ink);
 }
 
 .section-label {
-  font-size: var(--text-label);
-  font-weight: var(--font-weight-medium);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
   line-height: var(--leading-label);
-  letter-spacing: var(--tracking-label);
+  letter-spacing: 0.06em; /* Uppercase + wide tracking always travel together (§4.8.2) */
   text-transform: uppercase;
   color: var(--color-ink-muted);
 }
 
 .muted-text {
   color: var(--color-ink-muted);
-  font-size: var(--text-body);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
 }
 
 .label-text {
@@ -213,71 +343,72 @@ textarea {
   color: var(--color-ink-muted);
 }
 
-/* Flat Notion Card / Document Group (1px Hairline, 4px Radius, Zero Shadow) */
+/* =========================================================================
+ * Surfaces & Cards — Clean separation without stacked border+shadow+bg (§8.5)
+ * ========================================================================= */
 .card {
-  background-color: transparent;
+  background-color: var(--surface-white-page);
   border: 1px solid var(--color-hairline);
   border-radius: var(--radius-cards);
   padding: var(--card-padding);
-  box-shadow: none;
+  box-shadow: var(--shadow-card);
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
 }
 
 .surface-white {
   background-color: var(--surface-white-page);
 }
 
-/* Component 1: Block Row with 16px Drag Handle */
+/* Interactive Block Rows */
 .block-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--spacing-8);
 }
 
 .block-row {
   display: flex;
   align-items: flex-start;
   gap: var(--spacing-8);
-  background-color: transparent;
-  border: none;
+  background-color: var(--surface-white-page);
+  border: 1px solid var(--color-hairline);
   border-radius: var(--radius-cards);
-  padding: var(--spacing-4) var(--spacing-8);
-  margin-left: -24px;
-  padding-left: var(--spacing-4);
+  padding: var(--spacing-12) var(--spacing-16);
   font-size: var(--text-body);
   line-height: var(--leading-body);
   color: var(--color-ink);
-  transition: background-color 150ms ease;
-}
-
-@media (max-width: 860px) {
-  .block-row {
-    margin-left: 0;
-  }
+  transition: background-color 150ms ease, border-color 150ms ease;
 }
 
 .block-row:hover,
 .block-row:focus-within,
 .block-row.is-selected {
-  background-color: var(--color-hover-grey);
+  background-color: var(--surface-subtle);
+  border-color: var(--color-border-strong);
+}
+
+.block-row.is-selected {
+  border-left: 3px solid var(--brand-600);
+  padding-left: calc(var(--spacing-16) - 2px);
 }
 
 .block-handle {
-  width: 16px;
-  height: 22px;
+  width: 14px;
+  height: 24px;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--color-ink-subtle);
-  opacity: 0;
-  cursor: grab;
+  color: var(--color-icon);
+  opacity: 0.4;
   user-select: none;
-  transition: opacity 150ms ease;
+  transition: opacity 150ms ease, color 150ms ease;
 }
 
 .block-row:hover .block-handle,
 .block-row:focus-within .block-handle {
-  opacity: 1;
+  opacity: 0.9;
+  color: var(--color-ink-secondary);
 }
 
 .block-body {
@@ -285,32 +416,44 @@ textarea {
   min-width: 0;
 }
 
-/* Component 2: Ghost Button & Quiet Solid Ink Submit */
+/* =========================================================================
+ * Action Pyramid — Primary / Secondary / Tertiary (§2.8, §3.5.1, §6.1.2)
+ * ========================================================================= */
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: var(--spacing-4) var(--spacing-8);
+  gap: var(--spacing-8);
+  min-height: 36px;
+  padding: 8px 16px;
   border-radius: var(--radius-buttons);
-  border: none;
+  border: 1px solid transparent;
   background-color: transparent;
-  color: var(--color-ink);
-  font-size: 13px;
+  color: var(--color-ink-secondary);
+  font-size: var(--text-sm);
   font-weight: var(--font-weight-medium);
-  line-height: 1.4;
+  line-height: 1.35;
   cursor: pointer;
   white-space: nowrap;
-  box-shadow: none;
-  transition: background-color 150ms ease, color 150ms ease;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, transform 100ms ease;
+}
+
+.btn .icon-16 {
+  color: var(--color-icon); /* Icons 1-2 steps softer than adjacent text (§2.7.1) */
+  transition: color 150ms ease;
 }
 
 .btn:hover:not(:disabled) {
   background-color: var(--color-hover-grey);
+  color: var(--color-ink);
+}
+
+.btn:hover:not(:disabled) .icon-16 {
+  color: var(--color-ink-secondary);
 }
 
 .btn:active:not(:disabled) {
-  background-color: var(--color-active-grey);
+  transform: translateY(0.5px);
 }
 
 .btn:disabled {
@@ -318,200 +461,310 @@ textarea {
   cursor: not-allowed;
 }
 
+/* Secondary Action — Outlined with subtle raised depth (§2.8.a, §6.1.2) */
 .btn-outline {
-  border: 1px solid var(--color-hairline);
+  background-color: var(--surface-white-page);
+  color: var(--color-ink);
+  border: 1px solid var(--color-border-strong);
+  box-shadow: var(--shadow-xs);
 }
 
+.btn-outline:hover:not(:disabled) {
+  background-color: var(--surface-subtle);
+  border-color: var(--neutral-400);
+}
+
+.btn-outline:active:not(:disabled) {
+  box-shadow: none; /* Pressed state flattens shadow (§6.2.2) */
+}
+
+/* Primary Action — Solid high-contrast fill, top-edge highlight (§2.8.a, §6.1.2) */
 .btn-primary {
-  background-color: var(--color-ink);
-  color: var(--surface-white-page);
-  padding: 5px 12px;
+  background-color: var(--neutral-900);
+  color: #ffffff;
+  border: 1px solid var(--neutral-900);
+  border-top-color: var(--neutral-700); /* Hand-picked lighter top edge (§6.1.2) */
+  box-shadow: var(--shadow-xs);
+  font-weight: var(--font-weight-semibold);
+}
+
+.btn-primary .icon-16 {
+  color: var(--neutral-300);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background-color: #2b2925;
+  background-color: var(--neutral-950);
+  border-color: var(--neutral-950);
+  border-top-color: var(--neutral-800);
+  color: #ffffff;
 }
 
 .btn-primary:active:not(:disabled) {
-  background-color: #1f1e1b;
+  box-shadow: none;
 }
 
+/* Tertiary Link Action (§2.8.a) */
 .btn-link {
-  color: var(--color-link-blue);
+  color: var(--color-brand);
+  font-weight: var(--font-weight-medium);
+  padding-left: var(--spacing-8);
+  padding-right: var(--spacing-8);
 }
 
+.btn-link:hover:not(:disabled) {
+  background-color: var(--color-brand-soft);
+  color: var(--color-brand-hover);
+}
+
+/* Destructive Tertiary Action — Demoted by rank on normal screens (§2.8.1) */
 .btn-danger {
   color: var(--color-marker-red);
 }
 
+.btn-danger:hover:not(:disabled) {
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger-ink);
+}
+
+/* Destructive Primary Action — For confirmation dialogs only (§2.8.1) */
+.btn-danger-solid {
+  background-color: var(--danger-600);
+  color: #ffffff;
+  border: 1px solid var(--danger-600);
+  border-top-color: var(--danger-500);
+  box-shadow: var(--shadow-xs);
+  font-weight: var(--font-weight-semibold);
+}
+
+.btn-danger-solid:hover:not(:disabled) {
+  background-color: var(--danger-700);
+  border-color: var(--danger-700);
+  color: #ffffff;
+}
+
+/* Small Variant — Padding shrinks faster than font size (§3.5.1), >= 30px hit target */
 .btn-sm {
-  padding: 3px 8px;
+  min-height: 30px;
+  padding: 5px 12px;
   font-size: var(--text-label);
 }
 
-/* Component 3: Inline Input & Hairline Form Controls */
+/* =========================================================================
+ * Recessed Form Controls — Inset shadow from light-above (§6.1.3, §3.6)
+ * ========================================================================= */
 .input,
-.inline-input {
+.inline-input,
+.select,
+.textarea {
   width: 100%;
-  background-color: transparent;
-  border: none;
-  border-bottom: 1px solid var(--color-hairline);
-  border-radius: 0;
-  padding: var(--spacing-4) var(--spacing-8);
-  font-size: var(--text-body);
-  line-height: var(--leading-body);
+  background-color: var(--surface-white-page);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-inputs);
+  font-size: var(--text-sm);
+  line-height: 1.5;
   color: var(--color-ink);
-  box-shadow: none;
-  transition: border-color 150ms ease, background-color 150ms ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+.input {
+  min-height: 38px;
+  padding: 8px 12px;
+  box-shadow: var(--shadow-inset);
+}
+
+.select {
+  min-height: 38px;
+  padding: 8px 12px;
+  box-shadow: var(--shadow-xs);
+}
+
+.textarea {
+  padding: 10px 12px;
+  line-height: 1.6;
+  resize: vertical;
+  box-shadow: var(--shadow-inset);
 }
 
 .inline-input {
-  border-bottom-color: transparent;
+  background-color: transparent;
+  border-color: transparent;
+  padding: 6px 8px;
+  box-shadow: none;
 }
 
 .input::placeholder,
 .inline-input::placeholder,
 .textarea::placeholder {
-  color: var(--color-ink-muted);
+  color: var(--color-ink-subtle);
 }
 
 .input:focus,
-.inline-input:focus {
-  outline: none;
-  border-bottom-color: var(--color-hairline);
-  background-color: transparent;
-  box-shadow: none;
-}
-
-.input:focus-visible,
-.inline-input:focus-visible {
-  outline: none;
-  border-bottom: 1px solid var(--color-ink-muted);
-}
-
-.select {
-  width: 100%;
-  background-color: transparent;
-  border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-inputs);
-  padding: var(--spacing-4) var(--spacing-8);
-  font-size: var(--text-body);
-  line-height: var(--leading-body);
-  color: var(--color-ink);
-  transition: background-color 150ms ease, border-color 150ms ease;
-}
-
-.select:hover:not(:disabled) {
-  background-color: var(--color-hover-grey);
-}
-
-.select:focus {
-  outline: none;
-  border-color: var(--color-ink-muted);
-  box-shadow: none;
-}
-
-.textarea {
-  width: 100%;
-  background-color: transparent;
-  border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-inputs);
-  padding: var(--spacing-8) var(--spacing-12);
-  font-size: var(--text-body);
-  line-height: var(--leading-body);
-  color: var(--color-ink);
-  resize: vertical;
-  transition: border-color 150ms ease;
-}
-
+.select:focus,
 .textarea:focus {
   outline: none;
-  border-color: var(--color-ink-muted);
-  box-shadow: none;
+  border-color: var(--brand-500);
+  box-shadow: var(--shadow-inset), 0 0 0 3px rgba(35, 131, 226, 0.16);
 }
 
-/* Component 4: Callout Block */
+.inline-input:focus {
+  outline: none;
+  background-color: var(--surface-white-page);
+  border-color: var(--brand-500);
+}
+
+/* Form Grouping Utility — Outer > Inner strictly enforced (§3.6.a) */
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-4);
+}
+
+.field-group label {
+  font-size: var(--text-label);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-ink-secondary);
+}
+
+.field-hint {
+  font-size: var(--text-xs);
+  color: var(--color-ink-muted);
+  margin-top: 2px;
+}
+
+/* =========================================================================
+ * Callouts & Alerts — Accent left border + flipped contrast (§5.6.1, §8.2, §2.3)
+ * ========================================================================= */
 .callout {
   display: flex;
   align-items: flex-start;
-  gap: var(--spacing-8);
-  background-color: var(--color-hover-grey);
+  gap: var(--spacing-12);
+  background-color: var(--neutral-100);
+  border: 1px solid var(--color-hairline);
+  border-left: 3px solid var(--neutral-500);
   border-radius: var(--radius-cards);
   padding: var(--spacing-12) var(--spacing-16);
-  font-size: var(--text-body);
+  font-size: var(--text-sm);
   line-height: var(--leading-body);
   color: var(--color-ink);
 }
 
 .callout-icon {
-  width: 16px;
+  width: 18px;
   height: 22px;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--color-ink-secondary);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-ink-muted);
 }
 
 .callout-danger {
-  color: var(--color-marker-red);
+  background-color: var(--danger-100);
+  border-color: var(--danger-200);
+  border-left: 3px solid var(--danger-600);
+  color: var(--danger-800);
 }
 
 .callout-danger .callout-icon {
-  color: var(--color-marker-red);
+  color: var(--danger-600);
+}
+
+.callout-danger .muted-text,
+.callout-danger .label-text {
+  color: var(--danger-700); /* Same-hue secondary text, never grey on color (§2.3) */
 }
 
 .callout-accent-blue {
-  background-color: rgba(46, 170, 220, 0.09);
+  background-color: var(--brand-100);
+  border-color: var(--brand-200);
+  border-left: 3px solid var(--brand-600);
+  color: var(--brand-900);
 }
 
-/* Pills / Badges (999px radius, muted paper tones) */
+.callout-accent-blue .callout-icon {
+  color: var(--brand-600);
+}
+
+.callout-accent-blue .muted-text,
+.callout-accent-blue .label-text {
+  color: var(--brand-700); /* Same-hue secondary text (§2.3) */
+}
+
+.callout-success {
+  background-color: var(--success-100);
+  border-color: var(--success-200);
+  border-left: 3px solid var(--success-600);
+  color: var(--success-800);
+}
+
+.callout-success .callout-icon {
+  color: var(--success-700);
+}
+
+/* =========================================================================
+ * Semantic Badges — Flipped contrast, dark ink on soft tint (§5.6.1)
+ * ========================================================================= */
 .badge {
   display: inline-flex;
   align-items: center;
-  padding: 1px 8px;
-  border-radius: var(--radius-pills);
-  font-size: var(--text-label);
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
-  line-height: var(--leading-label);
-  letter-spacing: var(--tracking-label);
-  background-color: var(--color-hover-grey);
-  color: var(--color-ink-secondary);
+  line-height: 1.45;
+  background-color: var(--neutral-150);
+  color: var(--neutral-700);
   white-space: nowrap;
 }
 
 .badge-link {
-  color: var(--color-link-blue);
+  background-color: var(--brand-100);
+  color: var(--brand-700);
+}
+
+.badge-success {
+  background-color: var(--success-100);
+  color: var(--success-700);
+}
+
+.badge-warning {
+  background-color: var(--warning-100);
+  color: var(--warning-800);
 }
 
 .badge-danger {
-  color: var(--color-marker-red);
+  background-color: var(--danger-100);
+  color: var(--danger-700);
 }
 
-/* Notion Database Tabs */
+/* =========================================================================
+ * Tabs — Emphasize active by de-emphasizing inactive (§2.4)
+ * ========================================================================= */
 .tabs-bar {
   display: flex;
   flex-wrap: wrap;
   gap: var(--spacing-4);
   border-bottom: 1px solid var(--color-hairline);
-  margin-bottom: var(--spacing-24);
+  margin-bottom: var(--spacing-20);
 }
 
 .tab-pill {
   position: relative;
-  padding: 6px 10px;
+  padding: 8px 14px;
   border: none;
-  border-radius: var(--radius-buttons) var(--radius-buttons) 0 0;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
   background-color: transparent;
   color: var(--color-ink-muted);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: var(--font-weight-medium);
   cursor: pointer;
   transition: background-color 150ms ease, color 150ms ease;
 }
 
 .tab-pill:hover {
-  background-color: var(--color-hover-grey);
+  background-color: var(--neutral-100);
   color: var(--color-ink);
 }
 
@@ -523,104 +776,179 @@ textarea {
 .tab-pill.active::after {
   content: '';
   position: absolute;
-  left: 6px;
-  right: 6px;
+  left: 8px;
+  right: 8px;
   bottom: -1px;
   height: 2px;
-  background-color: var(--color-ink);
+  border-radius: 2px 2px 0 0;
+  background-color: var(--brand-600); /* Subtle brand accent (§8.2) */
 }
 
-/* Notion Hairline Data Table */
+/* =========================================================================
+ * Data Tables — Right-aligned tabular numerals & supporting headers (§4.7.2, §4.8.2)
+ * ========================================================================= */
 .table-scroll {
   width: 100%;
   overflow-x: auto;
-  border-top: 1px solid var(--color-hairline);
+  background-color: var(--surface-white-page);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-cards);
 }
 
 .data-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: var(--text-body);
-  line-height: var(--leading-body);
+  font-size: var(--text-sm);
+  line-height: 1.5;
 }
 
 .data-table th,
 .data-table td {
   text-align: left;
-  padding: var(--spacing-8) var(--spacing-12);
-  border-bottom: 1px solid var(--color-hairline);
-  border-right: 1px solid var(--color-hairline);
-  vertical-align: top;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--neutral-150);
+  vertical-align: middle;
 }
 
-.data-table th:last-child,
-.data-table td:last-child {
-  border-right: none;
+.data-table tbody tr:last-child td {
+  border-bottom: none;
 }
 
 .data-table th {
-  font-size: var(--text-label);
-  font-weight: var(--font-weight-medium);
-  line-height: var(--leading-label);
-  letter-spacing: var(--tracking-label);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: var(--color-ink-muted);
-  background-color: transparent;
+  background-color: var(--neutral-100);
+  border-bottom: 1px solid var(--color-hairline);
   white-space: nowrap;
 }
 
+.data-table th.num-col,
+.data-table td.num-col {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .data-table tbody tr {
-  transition: background-color 150ms ease;
+  transition: background-color 120ms ease;
 }
 
 .data-table tbody tr:hover {
-  background-color: var(--color-hover-grey);
+  background-color: var(--neutral-50);
 }
 
-/* Compact Property Grids inside 708px Document */
+/* =========================================================================
+ * Metric / Property KPI Grid — Label demoted, value elevated (§2.5.3, §4.4)
+ * ========================================================================= */
 .prop-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  border-top: 1px solid var(--color-hairline);
-  border-bottom: 1px solid var(--color-hairline);
+  gap: var(--spacing-12);
 }
 
 .prop-cell {
-  padding: var(--spacing-12) var(--spacing-12);
-  border-right: 1px solid var(--color-hairline);
+  background-color: var(--neutral-100); /* Separation via background alone, no redundant border+shadow (§8.5.2) */
+  border-radius: var(--radius-cards);
+  padding: var(--spacing-16) var(--spacing-20);
+  font-variant-numeric: tabular-nums;
 }
 
-.prop-cell:last-child {
-  border-right: none;
-}
-
-@media (max-width: 640px) {
+@media (max-width: 720px) {
   .prop-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .prop-cell:nth-child(2n) {
-    border-right: none;
-  }
-  .prop-cell:nth-child(-n+2) {
-    border-bottom: 1px solid var(--color-hairline);
-  }
 }
 
-/* Popover / Modal Surface (Only place in system with shadow) */
+/* =========================================================================
+ * Designed Empty States — P0 component (§8.4, §7.3.1, §4.7.1)
+ * ========================================================================= */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: var(--spacing-48) var(--spacing-24);
+  background-color: var(--neutral-50);
+  border: 1px dashed var(--neutral-300);
+  border-radius: var(--radius-cards);
+}
+
+.empty-state-compact {
+  padding: var(--spacing-32) var(--spacing-20);
+}
+
+.empty-state-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-pills);
+  background-color: var(--brand-100);
+  color: var(--brand-600);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: var(--spacing-16);
+}
+
+.empty-state-icon svg {
+  width: 22px; /* Displayed near drawn size, never scaled 3-4x (§7.3.1) */
+  height: 22px;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  fill: none;
+}
+
+.empty-state-title {
+  font-size: 16px;
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-ink);
+  text-align: center;
+}
+
+.empty-state-desc {
+  margin-top: var(--spacing-4);
+  font-size: var(--text-sm);
+  color: var(--color-ink-muted);
+  max-width: 42ch;
+  text-align: center;
+}
+
+.empty-state-actions {
+  margin-top: var(--spacing-20);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-8);
+  flex-wrap: wrap;
+}
+
+/* =========================================================================
+ * Modal & Popover Surfaces — Distinct elevation levels (§6.2.a, §6.3.1)
+ * ========================================================================= */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background-color: rgba(15, 15, 15, 0.24);
+  background-color: rgba(26, 24, 22, 0.42);
+  backdrop-filter: blur(2px);
   display: grid;
   place-items: center;
   padding: var(--spacing-24);
-  z-index: 120;
+  z-index: var(--z-modal);
 }
 
 .popover-surface {
   background-color: var(--surface-white-page);
   border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-cards);
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-popover);
+  padding: var(--spacing-20);
+}
+
+.modal-backdrop .popover-surface {
+  border-color: transparent;
+  box-shadow: var(--shadow-modal); /* High elevation without sticky contact shadow (§6.3.1) */
   padding: var(--spacing-24);
 }
 
@@ -628,12 +956,24 @@ textarea {
   width: 16px;
   height: 16px;
   stroke: currentColor;
-  stroke-width: 1.6;
+  stroke-width: 1.65;
   fill: none;
   flex-shrink: 0;
 }
 
-/* Reduced Motion Accessibility */
+/* Skeleton Shimmer Loader */
+.skeleton-box {
+  border-radius: var(--radius-cards);
+  background: linear-gradient(90deg, var(--neutral-150) 25%, var(--neutral-50) 50%, var(--neutral-150) 75%);
+  background-size: 200% 100%;
+  animation: shimmer-slide 1.3s ease-in-out infinite;
+}
+
+@keyframes shimmer-slide {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -36,8 +36,11 @@ class PlatformSettings(BaseSettings):
     # 对象存储目录与上传配额上限
     storage_dir: str = str(Path(__file__).resolve().parents[2] / ".storage")
     public_backend_origin: str = "http://127.0.0.1:8000"
-    max_video_upload_mb: int = 2048
+    max_video_upload_mb: int = 10240
     max_document_upload_mb: int = 100
+    enforce_course_storage_quota: bool = False
+    media_url_ttl_seconds: int = 86400 * 7
+    metrics_require_auth: bool = False
 
     # JWT 访问令牌与刷新令牌配置
     jwt_secret: str = "dev-platform-jwt-secret-change-in-prod"
@@ -51,7 +54,7 @@ class PlatformSettings(BaseSettings):
     webhook_signing_secret: str = "dev-webhook-hmac-secret-change-in-prod"
     webhook_tolerance_seconds: int = 300
     platform_callback_url: str = "http://127.0.0.1:8000/internal/v1/webhooks/ai-jobs"
-    ai_http_timeout_seconds: float = 30.0
+    ai_http_timeout_seconds: float = 65.0
 
     # 可选：在业务后端集中配置大模型与接口密钥（非空项将在启动时经 /v1/ops/runtime-config 自动下发至 AI 服务）
     ai_provider: str = ""  # 可选 local | openai | gemini
@@ -60,6 +63,9 @@ class PlatformSettings(BaseSettings):
     openai_model: str = ""
     openai_embedding_model: str = ""
     openai_asr_model: str = ""
+    openai_ocr_model: str = ""
+    dashscope_api_base: str = ""
+    dashscope_api_key: str = ""
     gemini_api_key: str = ""
     gemini_model: str = ""
     gemini_embedding_model: str = ""

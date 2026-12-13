@@ -26,5 +26,5 @@ async def upsert_knowledge_document(
 
 @router.delete("/knowledge-bases/{course_id}/documents/{document_id}")
 async def delete_knowledge_document(course_id: str, document_id: str, request: Request):
-    res = knowledge_store.delete_document(course_id, document_id)
+    res = await knowledge_store.delete_document_async(course_id, document_id)
     return ok_response(res, request)
