@@ -132,7 +132,7 @@ async function handleBatchAssignClass() {
     .split(/[\r\n,;，；]+/)
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean)
-  const matchedIds = (props.users || [])
+  const matchedIds = studentUsers.value
     .filter((u) => extraUsernames.includes(String(u.username || '').toLowerCase()))
     .map((u) => u.id)
   const mergedStudentIds = Array.from(new Set([...assignForm.value.selectedStudentIds, ...matchedIds]))

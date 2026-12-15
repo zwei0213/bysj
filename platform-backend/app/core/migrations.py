@@ -3,7 +3,7 @@
 基于 SQLAlchemy `inspect(engine)` 自动探测既有表列结构，在 SQLite 与 PostgreSQL 上无损补齐新增字段。
 """
 import logging
-from sqlalchemy import Engine, inspect, text
+from sqlalchemy import Connection, Engine, inspect, text
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +40,25 @@ _INCREMENTAL_COLUMNS: list[tuple[str, str, str, str]] = [
 ]
 
 
-def run_incremental_migrations(bind_engine: Engine) -> list[str]:
-    """检查当前数据库表结构并幂等补齐缺失列，返回本次实际新增的 `table.column` 列表。"""
+def _apply_statements_on_conn(conn: Connection, statements: list[tuple[str, str]]) -> list[str]:
     applied: list[str] = []
-    insp = inspect(bind_engine)
+    for label, sql_str in statements:
+        try:
+            with conn.begin_nested():
+                conn.execute(text(sql_str))
+            applied.append(label)
+            logger.info("Applied incremental column migration: %s", label)
+        except Exception as exc:
+            # 兼容多 Worker 并发启动时另一进程已完成同列迁移的幂等场景
+            logger.warning("Skipped migration '%s' (likely already applied): %s", label, exc)
+    return applied
+
+
+def run_incremental_migrations(bind_target: Engine | Connection) -> list[str]:
+    """检查当前数据库表结构并幂等补齐缺失列，返回本次实际新增的 `table.column` 列表。"""
+    insp = inspect(bind_target)
     existing_tables = set(insp.get_table_names())
-    is_postgres = bind_engine.dialect.name == "postgresql"
+    is_postgres = bind_target.dialect.name == "postgresql"
 
     cols_cache: dict[str, set[str]] = {}
     statements: list[tuple[str, str]] = []
@@ -73,15 +86,9 @@ def run_incremental_migrations(bind_engine: Engine) -> list[str]:
                 )
                 break
 
-    if statements:
-        with bind_engine.begin() as conn:
-            for label, sql_str in statements:
-                try:
-                    conn.execute(text(sql_str))
-                    applied.append(label)
-                    logger.info("Applied incremental column migration: %s", label)
-                except Exception as exc:
-                    # 兼容多 Worker 并发启动时另一进程已完成同列迁移的幂等场景
-                    logger.warning("Skipped migration '%s' (likely already applied): %s", label, exc)
-
-    return applied
+    if not statements:
+        return []
+    if isinstance(bind_target, Connection):
+        return _apply_statements_on_conn(bind_target, statements)
+    with bind_target.begin() as conn:
+        return _apply_statements_on_conn(conn, statements)

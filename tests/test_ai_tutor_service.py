@@ -336,28 +336,38 @@ def test_dashscope_paraformer_v2_asr_pipeline(tmp_path: Path):
         seen_calls.append((request.method, url, dict(request.headers)))
 
         if request.method == "GET" and "/api/v1/uploads" in url:
+            assert "/api/v1/api/v1" not in url
             assert "model=paraformer-v2" in url
             return httpx.Response(
                 200,
                 json={
                     "data": {
-                        "upload_host": "https://dashscope-instant.oss-cn-beijing.aliyuncs.com",
-                        "file_dir": "temp/test_dir",
+                        "upload_host": "https://dashscope-file-mgr.oss-cn-beijing.aliyuncs.com",
+                        "upload_dir": "dashscope-instant/uid_test/2026-12-15/01",
                         "oss_access_key_id": "ak_test",
                         "policy": "policy_test",
                         "signature": "sig_test",
+                        "x_oss_object_acl": "private",
+                        "x_oss_forbid_overwrite": "true",
                     }
                 },
             )
-        if request.method == "POST" and "dashscope-instant.oss-cn-beijing.aliyuncs.com" in url:
+        if request.method == "POST" and "oss-cn-beijing.aliyuncs.com" in url:
+            form_body = request.read().decode("utf-8", errors="ignore")
+            assert 'name="x-oss-object-acl"' in form_body
+            assert 'name="x-oss-forbid-overwrite"' in form_body
+            assert "dashscope-instant/uid_test/2026-12-15/01/" in form_body
             return httpx.Response(200)
         if request.method == "POST" and "/api/v1/services/audio/asr/transcription" in url:
+            assert "/api/v1/api/v1" not in url
             assert request.headers.get("x-dashscope-async") == "enable"
             assert request.headers.get("x-dashscope-ossresolveresource") is None
             assert request.headers.get("x-dashscope-ossresourceresolve") == "enable"
             body = request.read().decode("utf-8")
             assert '"model": "paraformer-v2"' in body or '"model":"paraformer-v2"' in body
-            assert "oss://dashscope-instant/temp/test_dir/" in body
+            assert "oss://dashscope-instant/uid_test/2026-12-15/01/" in body
+            assert "oss://dashscope-file-mgr/" not in body
+            assert "oss://dashscope-instant/dashscope-instant/" not in body
             return httpx.Response(200, json={"output": {"task_id": "ds_task_001"}})
         if request.method == "GET" and "/api/v1/tasks/ds_task_001" in url:
             poll_count += 1
@@ -400,6 +410,7 @@ def test_dashscope_paraformer_v2_asr_pipeline(tmp_path: Path):
         settings.asr_provider,
         settings.openai_api_key,
         settings.dashscope_api_key,
+        settings.dashscope_api_base,
         settings.openai_asr_model,
     )
     try:
@@ -407,6 +418,7 @@ def test_dashscope_paraformer_v2_asr_pipeline(tmp_path: Path):
         settings.asr_provider = "dashscope"
         settings.openai_api_key = ""
         settings.dashscope_api_key = ""
+        settings.dashscope_api_base = "https://dashscope.aliyuncs.com/api/v1"
         settings.openai_asr_model = "whisper-1"
 
         client = CascadingAsrClient()
@@ -433,6 +445,7 @@ def test_dashscope_paraformer_v2_asr_pipeline(tmp_path: Path):
             settings.asr_provider,
             settings.openai_api_key,
             settings.dashscope_api_key,
+            settings.dashscope_api_base,
             settings.openai_asr_model,
         ) = old_vals
 
@@ -515,3 +528,36 @@ def test_v1_dashscope_config_streaming_metadata_and_diagnostic_profile(tmp_path:
         )
         assert diag.status_code == 200
         assert len(diag.json()["data"]["questions"]) == 2
+
+
+def test_llm_complete_json_uses_extended_timeout_without_retry(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    import litellm
+    from app.core.config import settings
+    from app.providers.llm_provider import LlmProviderClient
+
+    seen_calls: list[dict] = []
+
+    async def fake_acompletion(**kwargs):
+        seen_calls.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='[{"ok": true}]'))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    old_vals = (settings.ai_provider, settings.openai_api_key, settings.llm_timeout_seconds)
+    try:
+        settings.ai_provider = "openai"
+        settings.openai_api_key = "sk-test-timeout-check"
+        settings.llm_timeout_seconds = 30.0
+
+        client = LlmProviderClient()
+        parsed, _res = asyncio.run(client.complete_json("sys", "usr"))
+        assert parsed == [{"ok": True}]
+        assert len(seen_calls) == 1
+        assert seen_calls[0]["timeout"] >= 300.0
+        assert seen_calls[0]["num_retries"] == 0
+    finally:
+        settings.ai_provider, settings.openai_api_key, settings.llm_timeout_seconds = old_vals

@@ -8,6 +8,7 @@ import shutil
 import threading
 from typing import Any
 import uuid
+import weakref
 from fastapi import UploadFile
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -44,21 +45,30 @@ MAX_SINGLE_CHUNK_BYTES = 64 * 1024 * 1024
 MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
 
 _UPLOAD_LOCKS_GUARD = threading.Lock()
-_UPLOAD_LOCKS: dict[str, threading.Lock] = {}
+_UPLOAD_LOCKS: weakref.WeakValueDictionary[str, "_UploadLock"] = weakref.WeakValueDictionary()
 
 
-def _get_upload_lock(upload_id: str) -> threading.Lock:
+class _UploadLock:
+    """支持弱引用回收的线程锁包装器，确保异常/中止上传不会泄漏内存。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._lock.release()
+
+
+def _get_upload_lock(upload_id: str) -> _UploadLock:
     with _UPLOAD_LOCKS_GUARD:
         lock = _UPLOAD_LOCKS.get(upload_id)
         if lock is None:
-            lock = threading.Lock()
+            lock = _UploadLock()
             _UPLOAD_LOCKS[upload_id] = lock
         return lock
-
-
-def _release_upload_lock(upload_id: str) -> None:
-    with _UPLOAD_LOCKS_GUARD:
-        _UPLOAD_LOCKS.pop(upload_id, None)
 
 
 def _check_course_storage_quota(course: Course, additional_mb: float) -> None:
@@ -640,7 +650,6 @@ async def complete_chunk_video_upload(
         detail=f"分片合并上传视频《{resolved_title}》({sess_total_chunks} 片, {size_mb}MB) 并启动 AI 章节化 ({video.ai_job_id})",
     )
     db.commit()
-    _release_upload_lock(upload_id)
     return {
         "video_id": video.id,
         "title": video.title,

@@ -57,7 +57,7 @@ class PlatformSettings(BaseSettings):
     webhook_signing_secret: str = "dev-webhook-hmac-secret-change-in-prod"
     webhook_tolerance_seconds: int = 300
     platform_callback_url: str = "http://127.0.0.1:8000/internal/v1/webhooks/ai-jobs"
-    ai_http_timeout_seconds: float = 65.0
+    ai_http_timeout_seconds: float = 300.0
 
     # 可选：在业务后端集中配置大模型与接口密钥（非空项将在启动时经 /v1/ops/runtime-config 自动下发至 AI 服务）
     ai_provider: str = ""  # 可选 openai | gemini

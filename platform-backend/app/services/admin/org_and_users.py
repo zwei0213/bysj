@@ -141,6 +141,13 @@ def query_users(
     ]
 
 
+def _normalize_and_validate_org_id(db: Session, org_id: str | None) -> str | None:
+    clean_org_id = (org_id or "").strip() or None
+    if clean_org_id and not db.get(Organization, clean_org_id):
+        raise PlatformError("ORG_NOT_FOUND", "指定的组织节点不存在", status_code=404)
+    return clean_org_id
+
+
 def create_managed_user(
     db: Session,
     *,
@@ -156,7 +163,7 @@ def create_managed_user(
     clean_username = username.strip()
     if db.scalar(select(User).where(User.username == clean_username)):
         raise PlatformError("USERNAME_CONFLICT", "该用户名已存在", status_code=409)
-    clean_org_id = (org_id or "").strip() or None
+    clean_org_id = _normalize_and_validate_org_id(db, org_id)
     user = User(
         username=clean_username,
         display_name=display_name.strip(),
@@ -217,7 +224,7 @@ def batch_import_users_from_csv(
         return row[idx].strip()
 
     seen_usernames: set[str] = set()
-    clean_org_id = (org_id or "").strip() or None
+    clean_org_id = _normalize_and_validate_org_id(db, org_id)
     for row in rows[start_row:]:
         uname = _cell(row, "username")
         if not uname:
@@ -288,7 +295,7 @@ def batch_import_users_from_tabular(
     created_usernames: list[str] = []
     skipped_usernames: list[str] = []
     seen_usernames: set[str] = set()
-    clean_org_id = (org_id or "").strip() or None
+    clean_org_id = _normalize_and_validate_org_id(db, org_id)
 
     for row in parsed:
         uname = pick_dict_field(row, ("username", "用户名", "账号", "学号", "工号"))
@@ -382,10 +389,7 @@ def update_managed_user(
     if email is not None:
         target.email = email.strip()
     if org_id is not None:
-        clean_org = org_id.strip() or None
-        if clean_org and not db.get(Organization, clean_org):
-            raise PlatformError("ORG_NOT_FOUND", "指定的组织节点不存在", status_code=404)
-        target.org_id = clean_org
+        target.org_id = _normalize_and_validate_org_id(db, org_id)
     if role is not None:
         target.role = role
     if is_active is not None:
@@ -632,7 +636,9 @@ def batch_assign_students_to_class(
         target_stu_ids.update(org_students)
 
     valid_students = list(
-        db.scalars(select(User).where(User.id.in_(target_stu_ids))).all()
+        db.scalars(
+            select(User).where(User.id.in_(target_stu_ids), User.role == UserRole.STUDENT)
+        ).all()
     ) if target_stu_ids else []
 
     assigned_count = 0

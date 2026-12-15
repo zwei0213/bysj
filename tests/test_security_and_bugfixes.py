@@ -912,3 +912,99 @@ def test_outline_publish_atomicity_and_published_video_rename_when_ai_unavailabl
         finally:
             plat_ai_client.upsert_document = orig_upsert
 
+
+def test_batch_assign_role_filter_org_validation_migration_conn_and_upload_lock_gc(tmp_path: Path):
+    import gc
+    from sqlalchemy import create_engine, inspect, text
+
+    plat_app, _ = _boot_dual_apps(tmp_path)
+
+    with TestClient(plat_app) as client:
+        adm_h = _login(client, "admin", ADMIN_PWD)
+
+        tea = client.post(
+            "/api/v1/admin/users",
+            headers=adm_h,
+            json={"username": "assign_tea", "password": "TeaAssign#2026", "display_name": "分班教师", "role": "teacher"},
+        ).json()["data"]
+        stu = client.post(
+            "/api/v1/admin/users",
+            headers=adm_h,
+            json={"username": "assign_stu", "password": "StuAssign#2026", "display_name": "分班学生", "role": "student"},
+        ).json()["data"]
+
+        tea_h = _login(client, "assign_tea", "TeaAssign#2026")
+        crs = client.post(
+            "/api/v1/teacher/courses",
+            headers=tea_h,
+            json={"code": "SEC-202", "title": "分班与导入校验课", "category": "计算机"},
+        ).json()["data"]
+        crs_detail = client.get(f"/api/v1/teacher/courses/{crs['id']}", headers=tea_h).json()["data"]
+        class_id = crs_detail["classes"][0]["id"]
+
+        # 1. 批量分班必须忽略非学生账号，不能把教师/管理员写入选课记录
+        assign_res = client.post(
+            "/api/v1/admin/classes/batch-assign",
+            headers=adm_h,
+            json={
+                "course_id": crs["id"],
+                "class_id": class_id,
+                "student_ids": [stu["id"], tea["id"]],
+                "group_name": "第1组",
+            },
+        )
+        assert assign_res.status_code == 200, assign_res.text
+        assert assign_res.json()["data"]["assigned_count"] == 1
+        roster = client.get(f"/api/v1/teacher/courses/{crs['id']}/students", headers=tea_h).json()["data"]["items"]
+        assert [r["student_id"] for r in roster] == [stu["id"]]
+
+        # 2. 批量导入用户传入不存在的 org_id 应明确返回 404 ORG_NOT_FOUND，而非误报 USERNAME_CONFLICT
+        csv_bad_org = client.post(
+            "/api/v1/admin/users/import",
+            headers=adm_h,
+            json={"csv_text": "bad_org_stu,张三,student,,StuImport#2026", "org_id": "org_nonexistent"},
+        )
+        assert csv_bad_org.status_code == 404
+        assert csv_bad_org.json()["error"]["code"] == "ORG_NOT_FOUND"
+
+        xlsx_bad_org = client.post(
+            "/api/v1/admin/users/xlsx-import",
+            headers=adm_h,
+            data={"org_id": "org_nonexistent"},
+            files={"file": ("users.csv", "username,display_name,role\nbad_org_csv,李四,student\n".encode("utf-8"), "text/csv")},
+        )
+        assert xlsx_bad_org.status_code == 404
+        assert xlsx_bad_org.json()["error"]["code"] == "ORG_NOT_FOUND"
+
+        # 3. 分片上传合并失败（缺少分片）后，弱引用锁应可被垃圾回收释放
+        init_res = client.post(
+            f"/api/v1/teacher/courses/{crs['id']}/video-uploads/init",
+            headers=tea_h,
+            json={"filename": "broken.mp4", "title": "残缺分片视频", "total_size": 128, "total_chunks": 2},
+        )
+        assert init_res.status_code == 201, init_res.text
+        upload_id = init_res.json()["data"]["upload_id"]
+        fail_complete = client.post(f"/api/v1/teacher/video-uploads/{upload_id}/complete", headers=tea_h)
+        assert fail_complete.status_code == 400
+        assert fail_complete.json()["error"]["code"] == "CHUNKS_INCOMPLETE"
+
+        from app.services.teacher.media_and_outlines import _UPLOAD_LOCKS
+
+        gc.collect()
+        assert upload_id not in _UPLOAD_LOCKS
+
+    # 4. run_incremental_migrations 支持直接复用 Alembic 活动 Connection（不另开写连接避免 SQLite 锁冲突）
+    from app.core.migrations import run_incremental_migrations
+
+    mig_db = tmp_path / "mig_conn_test.db"
+    mig_engine = create_engine(f"sqlite:///{mig_db.as_posix()}", future=True)
+    with mig_engine.begin() as conn:
+        conn.execute(text("CREATE TABLE users (id VARCHAR(40) PRIMARY KEY, username VARCHAR(80))"))
+        applied = run_incremental_migrations(conn)
+        assert "users.teacher_status" in applied
+        cols = {c["name"] for c in inspect(conn).get_columns("users")}
+        assert "teacher_status" in cols
+        assert run_incremental_migrations(conn) == []
+    mig_engine.dispose()
+
+

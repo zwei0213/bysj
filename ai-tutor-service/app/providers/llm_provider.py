@@ -29,7 +29,8 @@ class LlmCallResult:
 
 
 class LlmProviderClient:
-    def _resolve_litellm_params(self) -> tuple[str, dict[str, Any]] | None:
+    def _resolve_litellm_params(self, *, timeout_seconds: float | None = None) -> tuple[str, dict[str, Any]] | None:
+        effective_timeout = float(timeout_seconds if timeout_seconds is not None else settings.llm_timeout_seconds)
         provider = settings.ai_provider.lower().strip()
         if provider == "openai" and settings.openai_api_key.strip():
             model = settings.openai_model.strip() or "qwen-plus"
@@ -38,7 +39,7 @@ class LlmProviderClient:
             kwargs: dict[str, Any] = {
                 "api_key": settings.openai_api_key.strip(),
                 "custom_llm_provider": "openai",
-                "timeout": settings.llm_timeout_seconds,
+                "timeout": effective_timeout,
             }
             if settings.openai_base_url:
                 kwargs["api_base"] = settings.openai_base_url.rstrip("/")
@@ -52,7 +53,7 @@ class LlmProviderClient:
                 {
                     "model": model_id,
                     "api_key": settings.gemini_api_key.strip(),
-                    "timeout": settings.llm_timeout_seconds,
+                    "timeout": effective_timeout,
                 },
             )
         return None
@@ -74,12 +75,15 @@ class LlmProviderClient:
         user_prompt: str,
         *,
         temperature: float = 0.3,
+        timeout_seconds: float | None = None,
+        num_retries: int | None = None,
     ) -> LlmCallResult:
         est_prompt_tokens = max(12, (len(system_prompt) + len(user_prompt)) // 2)
         self.ensure_api_configured()
-        resolved = self._resolve_litellm_params()
+        resolved = self._resolve_litellm_params(timeout_seconds=timeout_seconds)
         assert resolved is not None
         provider_name, call_kwargs = resolved
+        retries = (0 if call_kwargs["timeout"] >= 90.0 else 1) if num_retries is None else num_retries
         try:
             import litellm
 
@@ -89,7 +93,7 @@ class LlmProviderClient:
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=temperature,
-                num_retries=1,
+                num_retries=retries,
                 **call_kwargs,
             )
             if not getattr(resp, "choices", None):
@@ -177,8 +181,21 @@ class LlmProviderClient:
         self,
         system_prompt: str,
         user_prompt: str,
+        *,
+        timeout_seconds: float | None = None,
     ) -> tuple[Any, LlmCallResult]:
-        res = await self.complete_text(system_prompt, user_prompt)
+        # 结构化 JSON 批量生成（智能命题/视频章节切分）耗时较长，上限设为 5 分钟 (300s) 并避免超时后重复卡顿
+        effective_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else max(300.0, float(settings.llm_timeout_seconds))
+        )
+        res = await self.complete_text(
+            system_prompt,
+            user_prompt,
+            timeout_seconds=effective_timeout,
+            num_retries=0,
+        )
         try:
             cleaned = _CODE_FENCE_RE.sub("", res.content.strip()).strip()
             return json.loads(cleaned), res

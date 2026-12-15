@@ -338,13 +338,24 @@ class CascadingAsrClient:
 
     @staticmethod
     def _resolve_dashscope_oss_url(upload_host: str, object_key: str) -> str:
+        clean_key = object_key.lstrip("/")
         host = urlparse(upload_host).hostname or ""
-        bucket = host.split(".oss-", 1)[0] if ".oss-" in host else "dashscope-instant"
-        return f"oss://{bucket or 'dashscope-instant'}/{object_key.lstrip('/')}"
+        bucket = (host.split(".oss-", 1)[0] if ".oss-" in host else "") or "dashscope-instant"
+        # 百炼 getPolicy 返回的 upload_dir 通常已包含 `dashscope-instant/...` 前缀，避免重复拼接桶名
+        if clean_key.startswith(f"{bucket}/") or clean_key.startswith("dashscope-instant/"):
+            return f"oss://{clean_key}"
+        return f"oss://{bucket}/{clean_key}"
+
+    @staticmethod
+    def _raise_for_dashscope_status(resp: httpx.Response, step: str) -> None:
+        if resp.status_code >= 400:
+            raise RuntimeError(f"{step}失败 (HTTP {resp.status_code}): {resp.text[:300]}")
 
     async def _transcribe_via_dashscope(self, wav_path: Path, duration_sec: int) -> list[dict[str, Any]]:
         api_key = (settings.dashscope_api_key or settings.openai_api_key).strip()
         api_base = (settings.dashscope_api_base or "https://dashscope.aliyuncs.com").strip().rstrip("/")
+        if api_base.endswith("/api/v1"):
+            api_base = api_base[:-7]
         asr_model = self._resolve_dashscope_asr_model()
         if wav_path.stat().st_size > 950 * 1024 * 1024:
             raise ValueError("Extracted WAV exceeds DashScope 1GB temporary upload limit")
@@ -360,11 +371,19 @@ class CascadingAsrClient:
                 headers=auth_headers,
                 params={"action": "getPolicy", "model": asr_model},
             )
-            policy_resp.raise_for_status()
-            policy_data = (policy_resp.json() or {}).get("data") or {}
-            upload_host = str(policy_data["upload_host"])
-            file_dir = str(policy_data["file_dir"]).strip("/")
-            object_key = f"{file_dir}/{wav_path.name}" if file_dir else wav_path.name
+            self._raise_for_dashscope_status(policy_resp, "获取百炼临时上传凭证")
+            policy_body = policy_resp.json() or {}
+            policy_data = policy_body.get("data") or {}
+            upload_host = str(policy_data.get("upload_host") or "").strip()
+            if not upload_host:
+                raise RuntimeError(f"百炼 getPolicy 响应缺少 upload_host: {policy_body}")
+            raw_dir = policy_data.get("upload_dir")
+            if raw_dir is None:
+                raw_dir = policy_data.get("file_dir")
+            if raw_dir is None:
+                raise RuntimeError(f"百炼 getPolicy 响应缺少 upload_dir: {policy_data}")
+            upload_dir = str(raw_dir).strip("/")
+            object_key = f"{upload_dir}/{wav_path.name}" if upload_dir else wav_path.name
 
             # 2. 直传 16kHz 单声道 WAV 至百炼临时 OSS
             form_data: dict[str, str] = {
@@ -376,6 +395,11 @@ class CascadingAsrClient:
             }
             if policy_data.get("x_oss_object_acl"):
                 form_data["x-oss-object-acl"] = str(policy_data["x_oss_object_acl"])
+            if policy_data.get("x_oss_forbid_overwrite") is not None:
+                forbid_val = policy_data["x_oss_forbid_overwrite"]
+                form_data["x-oss-forbid-overwrite"] = (
+                    str(forbid_val).lower() if isinstance(forbid_val, bool) else str(forbid_val)
+                )
             if policy_data.get("callback"):
                 form_data["callback"] = str(policy_data["callback"])
 
@@ -386,7 +410,7 @@ class CascadingAsrClient:
                     files={"file": (wav_path.name, audio_file, "audio/wav")},
                 )
             if upload_resp.status_code not in (200, 204):
-                upload_resp.raise_for_status()
+                self._raise_for_dashscope_status(upload_resp, "上传音频至百炼临时 OSS")
 
             oss_url = self._resolve_dashscope_oss_url(upload_host, object_key)
 
@@ -407,7 +431,7 @@ class CascadingAsrClient:
                     },
                 },
             )
-            submit_resp.raise_for_status()
+            self._raise_for_dashscope_status(submit_resp, "提交百炼语音识别任务")
             task_id = str(((submit_resp.json() or {}).get("output") or {}).get("task_id") or "").strip()
             if not task_id:
                 raise RuntimeError(f"DashScope did not return task_id: {submit_resp.text[:300]}")

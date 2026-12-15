@@ -44,7 +44,7 @@ class AiServiceSettings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     gemini_embedding_model: str = "text-embedding-004"
-    llm_timeout_seconds: float = 30.0
+    llm_timeout_seconds: float = 300.0
 
     # 可选 Qdrant HTTP 向量检索后端配置（未配置时默认使用嵌入式本地 Qdrant 稠密向量 + 稀疏词法双路混合检索）
     qdrant_url: str = ""

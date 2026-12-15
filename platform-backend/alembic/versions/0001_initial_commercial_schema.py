@@ -5,7 +5,7 @@ Revises: None
 Create Date: 2026-11-18 12:00:00
 """
 from typing import Sequence, Union
-from alembic import op
+from alembic import context, op
 
 from app.core.database import Base
 from app.core.migrations import run_incremental_migrations
@@ -20,7 +20,8 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     bind = op.get_bind()
     Base.metadata.create_all(bind=bind)
-    run_incremental_migrations(bind.engine)
+    if not context.is_offline_mode():
+        run_incremental_migrations(bind)
 
 
 def downgrade() -> None:

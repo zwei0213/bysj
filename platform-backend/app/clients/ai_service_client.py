@@ -215,6 +215,7 @@ class AiServiceClient:
                 request_id=request_id,
                 caller_role=caller_role,
                 caller_id=caller_id,
+                timeout_override=max(settings.ai_http_timeout_seconds, 310.0),
             )
         except PlatformError:
             raise
@@ -291,6 +292,7 @@ class AiServiceClient:
                 request_id=request_id,
                 caller_role=caller_role,
                 caller_id=caller_id,
+                timeout_override=max(settings.ai_http_timeout_seconds, 310.0),
             )
         except PlatformError:
             raise
@@ -323,7 +325,7 @@ class AiServiceClient:
                 "/v1/tutor/replies/stream",
                 headers=headers,
                 json=payload,
-                timeout=max(settings.ai_http_timeout_seconds, 90.0),
+                timeout=max(settings.ai_http_timeout_seconds, 310.0),
             ) as resp:
                 if resp.status_code == 429:
                     raise PlatformError("RATE_LIMIT_EXCEEDED", "AI 服务角色调用配额已达每分钟上限，请稍后再试", status_code=429)
@@ -382,6 +384,7 @@ class AiServiceClient:
                 request_id=request_id,
                 caller_role=caller_role,
                 caller_id=caller_id,
+                timeout_override=max(settings.ai_http_timeout_seconds, 310.0),
             )
         except PlatformError:
             raise
