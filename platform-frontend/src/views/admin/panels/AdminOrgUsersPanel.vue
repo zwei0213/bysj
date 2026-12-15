@@ -23,6 +23,9 @@ const resetPwdTarget = ref(null)
 const resetPwdValue = ref('')
 const rejectTeacherTarget = ref(null)
 const rejectTeacherReason = ref('')
+const editUserError = ref('')
+const resetPwdError = ref('')
+const rejectTeacherError = ref('')
 
 const importMode = ref('xlsx')
 const importOrgId = ref('')
@@ -79,13 +82,14 @@ async function createUser() {
 }
 
 function openEditUser(u) {
+  editUserError.value = ''
   editingUser.value = u
   editForm.value = { display_name: u.display_name || '', email: u.email || '', role: u.role || 'student', org_id: u.org_id || '' }
 }
 
 async function saveEditUser() {
   if (!editingUser.value) return
-  errorTip.value = ''
+  editUserError.value = ''
   try {
     await adminApi.patchUser(editingUser.value.id, {
       display_name: editForm.value.display_name.trim(),
@@ -97,24 +101,24 @@ async function saveEditUser() {
     emit('notify', '用户资料与角色组织已更新。')
     emit('refresh')
   } catch (err) {
-    errorTip.value = err.message
+    editUserError.value = err.message || '更新用户信息失败'
   }
 }
 
 async function confirmResetPassword() {
   if (!resetPwdTarget.value) return
   if (resetPwdValue.value.length < 8) {
-    errorTip.value = '重置的新密码至少需要 8 位字符'
+    resetPwdError.value = '重置的新密码至少需要 8 位字符'
     return
   }
-  errorTip.value = ''
+  resetPwdError.value = ''
   try {
     await adminApi.patchUser(resetPwdTarget.value.id, { reset_password: resetPwdValue.value })
     emit('notify', `账号 ${resetPwdTarget.value.username} 的登录密码已重置。`)
     resetPwdTarget.value = null
     resetPwdValue.value = ''
   } catch (err) {
-    errorTip.value = err.message
+    resetPwdError.value = err.message || '重置密码失败'
   }
 }
 
@@ -143,6 +147,7 @@ async function approveTeacher(user) {
 async function confirmRejectTeacher() {
   if (!rejectTeacherTarget.value) return
   const reason = rejectTeacherReason.value.trim() || '请补充院系教工证明后重新申请'
+  rejectTeacherError.value = ''
   try {
     await adminApi.patchUser(rejectTeacherTarget.value.id, { teacher_approved: false, teacher_status: 'rejected', reject_reason: reason })
     emit('notify', `已驳回教师「${rejectTeacherTarget.value.display_name}」的资质申请。`)
@@ -150,7 +155,7 @@ async function confirmRejectTeacher() {
     rejectTeacherReason.value = ''
     emit('refresh')
   } catch (err) {
-    errorTip.value = err.message
+    rejectTeacherError.value = err.message || '驳回教师资质失败'
   }
 }
 
@@ -274,9 +279,9 @@ async function handleBatchImport() {
               <td>
                 <div class="row-actions">
                   <button v-if="u.role === 'teacher' && !u.teacher_approved" type="button" class="btn btn-primary btn-sm" @click="approveTeacher(u)">批准</button>
-                  <button v-if="u.role === 'teacher' && !u.teacher_approved" type="button" class="btn btn-sm btn-danger" @click="rejectTeacherTarget = u; rejectTeacherReason = ''">驳回</button>
+                  <button v-if="u.role === 'teacher' && !u.teacher_approved" type="button" class="btn btn-sm btn-danger" @click="rejectTeacherError = ''; rejectTeacherTarget = u; rejectTeacherReason = ''">驳回</button>
                   <button type="button" class="btn btn-sm" @click="openEditUser(u)">编辑</button>
-                  <button type="button" class="btn btn-sm" @click="resetPwdTarget = u; resetPwdValue = ''">重置密码</button>
+                  <button type="button" class="btn btn-sm" @click="resetPwdError = ''; resetPwdTarget = u; resetPwdValue = ''">重置密码</button>
                   <button v-if="u.role !== 'admin'" type="button" class="btn btn-sm" @click="toggleUserActive(u)">{{ u.is_active ? '停用' : '启用' }}</button>
                   <button v-if="u.role !== 'admin'" type="button" class="btn btn-sm btn-danger" @click="removeUser(u)">删除</button>
                 </div>
@@ -302,7 +307,7 @@ async function handleBatchImport() {
           <option value="">归属组织节点（选填）</option>
           <option v-for="o in orgs" :key="o.id" :value="o.id">{{ o.name }}（{{ formatOrgType(o.org_type) }}）</option>
         </select>
-        <div class="label-text">表头格式：账号,姓名,角色（学生/教师/管理员）,邮箱,初始密码</div>
+        <div class="label-text">表头格式：账号,姓名,角色（学生/教师/管理员）,邮箱,初始密码（学生未填初始密码时默认 12345678）</div>
         <div v-if="importMode === 'xlsx'" class="file-box">
           <label class="label-text">上传电子表格或文本文件</label>
           <input type="file" accept=".xlsx,.csv" @change="onPickXlsx" />
@@ -319,7 +324,7 @@ async function handleBatchImport() {
     <!-- 3 & 4. 组织树与学生批量分班 -->
     <AdminOrgTreeAndAssign
       :orgs="orgs"
-      :users="localUsers"
+      :users="props.users"
       @notify="(msg) => emit('notify', msg)"
       @error="(msg) => (errorTip = msg)"
       @refresh="emit('refresh')"
@@ -354,6 +359,10 @@ async function handleBatchImport() {
             <option value="">未绑定组织</option>
             <option v-for="o in orgs" :key="o.id" :value="o.id">{{ o.name }}</option>
           </select>
+          <div v-if="editUserError" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <span>{{ editUserError }}</span>
+          </div>
           <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px;">
             <button type="button" class="btn" @click="editingUser = null">取消</button>
             <button type="button" class="btn btn-primary" @click="saveEditUser">保存更改</button>
@@ -371,6 +380,10 @@ async function handleBatchImport() {
         <div class="form-col">
           <label class="label-text">输入新登录密码</label>
           <input v-model="resetPwdValue" type="password" class="input" placeholder="输入新登录密码..." />
+          <div v-if="resetPwdError" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <span>{{ resetPwdError }}</span>
+          </div>
           <div style="display: flex; justify-content: flex-end; gap: 8px;">
             <button type="button" class="btn" @click="resetPwdTarget = null">取消</button>
             <button type="button" class="btn btn-primary" @click="confirmResetPassword">确认重置</button>
@@ -388,6 +401,10 @@ async function handleBatchImport() {
         <div class="form-col">
           <label class="label-text">驳回原因（教师登录后将在顶栏看到此意见）</label>
           <textarea v-model="rejectTeacherReason" class="textarea" rows="3" placeholder="例如：请提供所属院系工号核验信息..."></textarea>
+          <div v-if="rejectTeacherError" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <span>{{ rejectTeacherError }}</span>
+          </div>
           <div style="display: flex; justify-content: flex-end; gap: 8px;">
             <button type="button" class="btn" @click="rejectTeacherTarget = null">取消</button>
             <button type="button" class="btn btn-primary" @click="confirmRejectTeacher">确认驳回</button>

@@ -18,6 +18,7 @@ const savingNoteId = ref('')
 const savedNoteId = ref('')
 const activeQuiz = ref(null)
 const activeQuizCourseId = ref('')
+const quizDirty = ref(false)
 let searchTimer = null
 let savedNoteTimer = null
 
@@ -113,7 +114,7 @@ async function toggleMastered(item) {
 }
 
 async function saveNote(item) {
-  if (!item?.id) return
+  if (!item?.id || savingNoteId.value === item.id) return
   savingNoteId.value = item.id
   try {
     await studentApi.patchWrongQuestion(item.id, { review_note: item.review_note })
@@ -422,8 +423,8 @@ onUnmounted(() => {
     <QuizRunnerModal
       v-if="activeQuiz"
       :session="activeQuiz"
-      @close="activeQuiz = null; loadWrongBook()"
-      @submitted="loadWrongBook"
+      @close="activeQuiz = null; if (quizDirty) { quizDirty = false; loadWrongBook() }"
+      @submitted="quizDirty = true"
       @jump-chapter="(chapterId) => jumpToChapter(activeQuizCourseId, chapterId)"
     />
   </article>

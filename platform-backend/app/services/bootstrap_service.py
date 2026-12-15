@@ -1,7 +1,7 @@
 """
 商业生产环境空库首次启动初始化服务 (Bootstrap Service)。
 - 仅在系统首次部署（`users` 表为空）时创建根组织节点与初始超级管理员账号，不写入任何虚拟演示业务课程；
-- 若 `course_categories` 或 `role_permissions` 元数据表为空，幂等初始化基础学科分类目录与三角色默认权限矩阵。
+- 若 `role_permissions` 元数据表为空，幂等初始化三角色默认权限矩阵。
 """
 import logging
 import secrets

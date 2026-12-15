@@ -216,6 +216,10 @@ async function submitPasswordChange() {
     pwdMsg.value = { type: 'err', text: '请输入新密码' }
     return
   }
+  if (pwdForm.value.new_password.trim() !== pwdForm.value.new_password || pwdForm.value.new_password.length < 8) {
+    pwdMsg.value = { type: 'err', text: '新密码长度不能少于 8 位，且首尾不能包含空白字符' }
+    return
+  }
   if (pwdForm.value.new_password !== pwdForm.value.confirm_password) {
     pwdMsg.value = { type: 'err', text: '两次输入的新密码不一致' }
     return
@@ -340,7 +344,7 @@ function formatNotifContent(text) {
                 :class="{ active: currentTeacherTab === 'questions' }"
                 @click="mobileNavOpen = false"
               >
-                <span>题库审阅与组卷</span>
+                <span>题库审阅与管理</span>
               </router-link>
               <router-link
                 :to="{ path: '/teacher', query: { tab: 'operations' } }"
@@ -640,7 +644,7 @@ function formatNotifContent(text) {
           </div>
           <div class="field-group">
             <label for="pwd-new">新密码</label>
-            <input id="pwd-new" v-model="pwdForm.new_password" type="password" class="input" placeholder="输入新密码" />
+            <input id="pwd-new" v-model="pwdForm.new_password" type="password" class="input" placeholder="输入新密码（至少 8 位）" />
           </div>
           <div class="field-group">
             <label for="pwd-confirm">确认新密码</label>

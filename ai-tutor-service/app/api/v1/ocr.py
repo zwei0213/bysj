@@ -55,7 +55,7 @@ async def create_ocr_extractions(body: OcrExtractionRequestDTO, request: Request
         latency_ms=latency_ms,
         prompt_tokens=total_prompt_tokens,
         completion_tokens=total_completion_tokens,
-        provider="openai" if any_success else "local-fallback",
+        provider=(settings.ai_provider or "openai").lower().strip(),
         degraded=not any_success,
     )
 

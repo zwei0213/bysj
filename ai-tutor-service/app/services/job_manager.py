@@ -309,6 +309,7 @@ class AsyncJobManager:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(10.0, connect=2.0),
                     follow_redirects=False,
+                    trust_env=False,
                 ) as client:
                     resp = await client.post(
                         pinned_url,
@@ -361,7 +362,7 @@ class AsyncJobManager:
             rows = conn.execute(f"SELECT * FROM ai_jobs {where_sql} ORDER BY created_at DESC", tuple(params)).fetchall()
 
         start_dt = parse_iso_timestamp(start_time)
-        end_dt = parse_iso_timestamp(end_time)
+        end_dt = parse_iso_timestamp(end_time, end_of_day=True)
         results: list[dict[str, Any]] = []
         for r in rows:
             if start_dt or end_dt:

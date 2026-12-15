@@ -31,6 +31,8 @@ const playerRef = ref(null)
 const tutorRef = ref(null)
 const tutorSectionEl = ref(null)
 const errorBanner = ref('')
+const needsEnrollment = ref(false)
+const enrolling = ref(false)
 const launchingQuiz = ref(false)
 
 let selectVideoSeq = 0
@@ -65,10 +67,15 @@ async function loadCourse() {
   const seq = ++loadCourseSeq
   loading.value = true
   errorBanner.value = ''
+  needsEnrollment.value = false
   try {
     const detail = await studentApi.fetchCourseDetail(cid)
     if (seq !== loadCourseSeq) return
     course.value = detail
+    if (detail.can_learn === false) {
+      needsEnrollment.value = true
+      return
+    }
     const queryChapterId = route.query.chapterId ? String(route.query.chapterId) : ''
     const initialVid = route.query.videoId ? String(route.query.videoId) : (course.value.videos?.[0]?.id || '')
     const initialSeek = Number(route.query.seek || 0)
@@ -109,6 +116,7 @@ watch(courseId, (newId, oldId) => {
   clearAllTimers()
   selectVideoSeq += 1
   course.value = null
+  needsEnrollment.value = false
   selectedVideoId.value = ''
   playback.value = null
   liveVideoCtx.value = null
@@ -131,6 +139,21 @@ watch(
 
 const mediaRefreshedVideos = new Set()
 
+async function handleEnrollNow() {
+  if (!courseId.value || enrolling.value) return
+  enrolling.value = true
+  errorBanner.value = ''
+  try {
+    await studentApi.enrollCourse(courseId.value)
+    needsEnrollment.value = false
+    await loadCourse()
+  } catch (err) {
+    errorBanner.value = err.message || '选修课程失败'
+  } finally {
+    enrolling.value = false
+  }
+}
+
 async function selectVideo(videoId, initialSeek = 0) {
   const seq = ++selectVideoSeq
   errorBanner.value = ''
@@ -146,6 +169,10 @@ async function selectVideo(videoId, initialSeek = 0) {
     }
   } catch (err) {
     if (seq !== selectVideoSeq) return
+    if (err?.code === 'COURSE_NOT_ENROLLED' || err?.status === 403) {
+      needsEnrollment.value = true
+      return
+    }
     errorBanner.value = err.message || '加载视频播放信息失败'
   }
 }
@@ -368,7 +395,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div class="header-actions">
+          <div v-if="!needsEnrollment" class="header-actions">
             <button
               type="button"
               class="btn btn-outline btn-sm"
@@ -380,11 +407,29 @@ onUnmounted(() => {
               发起个性化薄弱点测验
             </button>
           </div>
+          <div v-else class="header-actions">
+            <button type="button" class="btn btn-primary" :disabled="enrolling" @click="handleEnrollNow">
+              {{ enrolling ? '正在加入课程...' : '立即选修并开始学习 →' }}
+            </button>
+          </div>
         </div>
       </header>
 
+      <section v-if="needsEnrollment" class="card empty-state">
+        <div class="empty-state-title">您尚未选修《{{ course.title }}》</div>
+        <p class="empty-state-desc">选修加入课程后，即可解锁授课视频播放、章节导航、AI 溯源助教与随堂测验。</p>
+        <div class="empty-state-actions">
+          <button type="button" class="btn btn-primary" :disabled="enrolling" @click="handleEnrollNow">
+            {{ enrolling ? '正在加入课程...' : '立即选修并解锁学习 →' }}
+          </button>
+          <button type="button" class="btn btn-outline" @click="router.push('/student/catalog')">
+            返回选课中心
+          </button>
+        </div>
+      </section>
+
       <!-- 专注学习工作台：左侧用子标签切分学习材料，右侧 AI 助教可随时折叠 -->
-      <div class="study-workspace-grid" :class="{ 'tutor-collapsed': !tutorOpen }">
+      <div v-else class="study-workspace-grid" :class="{ 'tutor-collapsed': !tutorOpen }">
         <div class="study-main-col">
           <div class="tabs-bar study-tabs">
             <button

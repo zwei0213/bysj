@@ -11,6 +11,8 @@ const selectedCategory = ref('')
 const featuredOnly = ref(false)
 const keyword = ref('')
 const loading = ref(true)
+const filtering = ref(false)
+const enteringCourseId = ref('')
 const errorMsg = ref('')
 
 const page = ref(1)
@@ -43,6 +45,7 @@ async function loadCoursesOnly(resetPage = false) {
   if (resetPage === true) {
     page.value = 1
   }
+  filtering.value = true
   errorMsg.value = ''
   try {
     const courseRes = await studentApi.fetchCoursesWithMeta({
@@ -59,6 +62,8 @@ async function loadCoursesOnly(resetPage = false) {
     page.value = Math.min(Math.max(1, Number(pag.page || page.value)), totalPages.value)
   } catch (err) {
     errorMsg.value = err.message || '筛选课程目录失败'
+  } finally {
+    filtering.value = false
   }
 }
 
@@ -100,6 +105,8 @@ async function loadAll() {
 }
 
 async function enrollAndOpen(course) {
+  if (!course?.id || enteringCourseId.value) return
+  enteringCourseId.value = course.id
   errorMsg.value = ''
   try {
     if (!course.is_enrolled) {
@@ -108,6 +115,8 @@ async function enrollAndOpen(course) {
     router.push(`/student/courses/${course.id}`)
   } catch (err) {
     errorMsg.value = err.message || '选修或进入课程失败'
+  } finally {
+    enteringCourseId.value = ''
   }
 }
 
@@ -189,7 +198,7 @@ onMounted(loadAll)
         </button>
       </div>
 
-      <div class="course-card-grid" v-if="courses.length">
+      <div class="course-card-grid" v-if="courses.length" :style="{ opacity: filtering ? 0.65 : 1 }">
         <article
           v-for="c in courses"
           :key="c.id"
@@ -222,11 +231,22 @@ onMounted(loadAll)
             <div class="course-card-footer">
               <span class="label-text">教师：{{ c.teacher_name }}</span>
               <span class="course-cta" :class="{ enrolled: c.is_enrolled }">
-                {{ c.is_enrolled ? '进入学习 →' : '选修并打开 →' }}
+                {{ enteringCourseId === c.id ? '进入中...' : (c.is_enrolled ? '进入学习 →' : '选修并打开 →') }}
               </span>
             </div>
           </div>
         </article>
+      </div>
+
+      <div v-else class="empty-state">
+        <div class="empty-state-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5" stroke-linecap="round"/></svg>
+        </div>
+        <div class="empty-state-title">未匹配到符合条件的课程</div>
+        <p class="empty-state-desc">尝试更换搜索关键词、切换全部分类，或取消「仅看精品推荐课」筛选。</p>
+        <div v-if="keyword || selectedCategory || featuredOnly" class="empty-state-actions">
+          <button type="button" class="btn btn-outline" @click="resetFilters">清空筛选条件</button>
+        </div>
       </div>
 
       <div v-if="totalPages > 1" class="catalog-pagination">
@@ -237,17 +257,6 @@ onMounted(loadAll)
         <button type="button" class="btn btn-sm btn-outline" :disabled="page >= totalPages" @click="goPage(page + 1)">
           下一页
         </button>
-      </div>
-
-      <div v-else-if="!courses.length" class="empty-state">
-        <div class="empty-state-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5" stroke-linecap="round"/></svg>
-        </div>
-        <div class="empty-state-title">未匹配到符合条件的课程</div>
-        <p class="empty-state-desc">尝试更换搜索关键词、切换全部分类，或取消「仅看精品推荐课」筛选。</p>
-        <div v-if="keyword || selectedCategory || featuredOnly" class="empty-state-actions">
-          <button type="button" class="btn btn-outline" @click="resetFilters">清空筛选条件</button>
-        </div>
       </div>
     </section>
   </article>

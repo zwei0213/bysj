@@ -141,7 +141,6 @@ AI_OPS_KEY={ai_ops_key}
 WEBHOOK_SIGNING_SECRET={webhook_secret}
 
 AI_PROVIDER=openai
-ALLOW_LOCAL_FALLBACK=false
 OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 OPENAI_API_KEY=
 OPENAI_MODEL=qwen-plus
@@ -173,13 +172,13 @@ MAX_CONCURRENT_JOBS=2
         preserved_files.append(root_env)
 
     if args.local:
+        local_db_uri = f"sqlite:///{(ROOT / 'platform-backend' / 'platform_data.db').as_posix()}"
         ai_content = f"""APP_ENV=production
 AI_SERVICE_KEY={ai_service_key}
 AI_OPS_KEY={ai_ops_key}
 WEBHOOK_SIGNING_SECRET={webhook_secret}
 
 AI_PROVIDER=openai
-ALLOW_LOCAL_FALLBACK=false
 OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 OPENAI_API_KEY=
 OPENAI_MODEL=qwen-plus
@@ -201,7 +200,7 @@ HF_ENDPOINT=https://hf-mirror.com
 MAX_CONCURRENT_JOBS=2
 """
         plat_content = f"""APP_ENV=production
-DATABASE_URL=sqlite:///./platform_data.db
+DATABASE_URL={local_db_uri}
 CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 PUBLIC_BACKEND_ORIGIN=http://127.0.0.1:8000
 

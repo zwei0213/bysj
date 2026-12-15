@@ -22,7 +22,7 @@ tags:
   - name: StudentLearning
     description: 学习行为上报、时间戳笔记与书签、边看边问 AI 助教、章节自测/考试/个性化测验/错题重练、错题本、个人仪表盘与推荐
   - name: TeacherStudio
-    description: 课程与封面管理、班级学生名册与 Excel 导入分组、大文件分片断点续传、AI 提纲校准与单章重生成、题库手动/AI 出题审题组卷、未解答收件箱回流、FAQ 与学情看板
+    description: 课程与封面管理、班级学生名册与 Excel 导入分组、大文件分片断点续传、AI 提纲校准与单章重生成、题库手动/AI 出题审题与管理、未解答收件箱回流、FAQ 与学情看板
   - name: AdminGovernance
     description: 管理端六大域（组织账号与权限矩阵、课程审核分类与合规下架、AI 任务与索引监控、按比例随机抽检与样本闭环、多维 CSV/XLSX 报表、公告工单审计与系统全景状态）
   - name: InternalWebhooks
@@ -1429,6 +1429,18 @@ paths:
       responses:
         "200": { description: 返回同步后的视频提纲状态与任务进度 }
 
+  /api/v1/teacher/videos/{video_id}/job-retries:
+    post:
+      tags: [TeacherStudio]
+      summary: 重新提交指定视频的 AI 章节化异步任务（仅课程教师或管理员可用）
+      parameters:
+        - name: video_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "202": { description: 已重新入队异步章节化任务 }
+
   /api/v1/teacher/videos/{video_id}/outline-versions:
     get:
       tags: [TeacherStudio]
@@ -1539,6 +1551,18 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: 讲义已删除并释放配额 }
+
+  /api/v1/teacher/documents/{document_id}/reindexes:
+    post:
+      tags: [TeacherStudio]
+      summary: 重新触发指定课程讲义的 AI 向量知识库索引写入
+      parameters:
+        - name: document_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 讲义向量索引重建完成 }
 
   /api/v1/teacher/courses/{course_id}/questions:
     get:

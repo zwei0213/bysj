@@ -60,7 +60,6 @@ _FORBIDDEN_RUNTIME_FIELDS = frozenset(
         "max_media_download_mb",
         "host",
         "port",
-        "allow_local_fallback",
     }
 )
 
@@ -69,14 +68,17 @@ def _qa_similarity(query: str, candidate: str) -> float:
     return lexical_cosine_similarity(query, candidate, boost_substring=True)
 
 
-def parse_iso_timestamp(value: str | None) -> datetime | None:
+def parse_iso_timestamp(value: str | None, *, end_of_day: bool = False) -> datetime | None:
     if not value or not value.strip():
         return None
     cleaned = value.strip()
+    is_date_only = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned))
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(cleaned)
+        if is_date_only and end_of_day:
+            dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
@@ -95,8 +97,6 @@ def _mask_secret(secret: str | None) -> str:
 
 def _estimate_cloud_cost_usd(provider: str, total_tokens: int) -> float:
     prov = (provider or "").lower().strip()
-    if prov.startswith("local"):
-        return 0.0
     if any(cloud in prov for cloud in ("openai", "gemini", "anthropic", "deepseek", "qwen", "cloud")):
         return round(total_tokens * 0.0000006, 6)
     return 0.0
@@ -281,7 +281,7 @@ class TelemetryAndConfigStore:
             clauses.append("course_id = ?")
             params.append(course_id)
         start_dt = parse_iso_timestamp(start_time)
-        end_dt = parse_iso_timestamp(end_time)
+        end_dt = parse_iso_timestamp(end_time, end_of_day=True)
         if start_dt:
             clauses.append("created_at >= ?")
             params.append(start_dt.isoformat())
@@ -478,7 +478,7 @@ class TelemetryAndConfigStore:
                 gw_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'provider_gateway_secrets'").fetchone()
             if cfg_row:
                 cfg = json.loads(cfg_row["value_json"])
-                if cfg.get("active_provider") in ("local", "openai", "gemini"):
+                if cfg.get("active_provider") in ("openai", "gemini"):
                     settings.ai_provider = cfg["active_provider"]
             if gw_row:
                 gw = _decrypt_json(gw_row["value_json"])
@@ -495,8 +495,9 @@ class TelemetryAndConfigStore:
         cfg: dict[str, Any],
     ) -> tuple[bool, bool, tuple[str, ...], tuple[tuple[str, re.Pattern[str]], ...]]:
         sf = cfg.get("safety_filter") if isinstance(cfg.get("safety_filter"), dict) else {}
-        in_enabled = bool(sf.get("input_filter_enabled", True))
-        out_enabled = bool(sf.get("output_filter_enabled", True))
+        default_enabled = bool(sf.get("enabled", True)) if "enabled" in sf else True
+        in_enabled = bool(sf.get("input_filter_enabled", default_enabled))
+        out_enabled = bool(sf.get("output_filter_enabled", default_enabled))
         kws: list[str] = []
         patterns: list[tuple[str, re.Pattern[str]]] = []
         for raw_kw in sf.get("blocked_keywords") or []:
@@ -581,7 +582,16 @@ class TelemetryAndConfigStore:
                     raise AppError("INVALID_RUNTIME_CONFIG", "safety_filter 必须为对象", status_code=400)
                 validated_safety = {}
                 if "enabled" in raw_sf:
-                    validated_safety["enabled"] = bool(raw_sf["enabled"])
+                    en_val = bool(raw_sf["enabled"])
+                    validated_safety["enabled"] = en_val
+                    if "input_filter_enabled" not in raw_sf:
+                        validated_safety["input_filter_enabled"] = en_val
+                    if "output_filter_enabled" not in raw_sf:
+                        validated_safety["output_filter_enabled"] = en_val
+                if "input_filter_enabled" in raw_sf:
+                    validated_safety["input_filter_enabled"] = bool(raw_sf["input_filter_enabled"])
+                if "output_filter_enabled" in raw_sf:
+                    validated_safety["output_filter_enabled"] = bool(raw_sf["output_filter_enabled"])
                 if "blocked_keywords" in raw_sf:
                     kws = raw_sf["blocked_keywords"]
                     if not isinstance(kws, list) or not all(isinstance(item, str) for item in kws):
@@ -594,7 +604,7 @@ class TelemetryAndConfigStore:
                 cfg = json.loads(row["value_json"]) if row else self._default_runtime_config()
                 gw_persisted: dict[str, str] = _decrypt_json(gw_row["value_json"]) if gw_row else {}
 
-                if "active_provider" in patch and patch["active_provider"] in ("local", "openai", "gemini"):
+                if "active_provider" in patch and patch["active_provider"] in ("openai", "gemini"):
                     cfg["active_provider"] = patch["active_provider"]
                     pending_settings["ai_provider"] = patch["active_provider"]
 
@@ -607,27 +617,11 @@ class TelemetryAndConfigStore:
                     if k in patch and patch[k] is not None:
                         gw_in[k] = patch[k]
 
-                for url_field, paired_secret in (
-                    ("openai_base_url", "openai_api_key"),
-                    ("dashscope_api_base", "dashscope_api_key"),
-                ):
+                for url_field in ("openai_base_url", "dashscope_api_base"):
                     if url_field in gw_in and gw_in[url_field] is not None:
                         new_url = str(gw_in[url_field]).strip()
                         if new_url:
                             validate_outbound_url(new_url, allow_trusted_internal=True, skip_dns=True)
-                        old_url = (gw_persisted.get(url_field) or getattr(settings, url_field, "") or "").strip().rstrip("/")
-                        if new_url.rstrip("/") != old_url:
-                            raw_paired = str(gw_in.get(paired_secret) or "").strip()
-                            if not raw_paired or "****" in raw_paired:
-                                pending_settings[paired_secret] = ""
-                                gw_persisted[paired_secret] = ""
-                                gw_modified_force = True
-                            else:
-                                gw_modified_force = False
-                        else:
-                            gw_modified_force = False
-                        if gw_modified_force:
-                            gw_in.setdefault(paired_secret, "CLEAR")
 
                 gw_modified = False
                 for k, raw_v in gw_in.items():

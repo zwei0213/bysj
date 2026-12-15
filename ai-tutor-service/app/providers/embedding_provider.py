@@ -1,19 +1,16 @@
 """
-稠密向量嵌入适配层 (Dense Embedding Provider，基于 `litellm` 统一云端接口 + 本地 64 维有符号特征哈希兜底)。
-- 配置 OpenAI 兼容或 Gemini API Key 时，经 `litellm.embedding` / `litellm.aembedding` 生成高维语义向量；
-- `local` 离线模式或网络异常时，自动回退至确定性 64 维有符号特征哈希归一化向量 (Signed Feature Hashing)。
+稠密向量嵌入适配层 (Dense Embedding Provider，基于 `litellm` 统一云端接口)。
+- 通过 OpenAI 兼容或 Gemini API Key 经 `litellm.embedding` / `litellm.aembedding` 生成高维语义向量；
+- 未配置向量嵌入 Key 或上游调用失败时显式抛出 `AppError`，不做本地 64 维特征哈希兜底。
 """
-import hashlib
+import asyncio
 import logging
 import math
-import re
 from typing import Any
 from app.core.config import settings
-from app.core.text_utils import extract_weighted_features
+from app.core.errors import AppError
 
 logger = logging.getLogger(__name__)
-
-LOCAL_EMBEDDING_DIM = 64
 
 
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
@@ -25,24 +22,7 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     return max(0.0, dot / (norm_a * norm_b))
 
 
-def compute_local_feature_hash_vector(text: str, dim: int = LOCAL_EMBEDDING_DIM) -> list[float]:
-    """基于 Weinberger 有符号特征哈希生成确定性 64 维 L2 归一化向量。"""
-    vec = [0.0] * dim
-    for feat, weight in extract_weighted_features(text):
-        digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
-        bucket = int.from_bytes(digest[:4], "little") % dim
-        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
-        vec[bucket] += sign * weight
-
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm <= 1e-12:
-        return vec
-    return [round(v / norm, 6) for v in vec]
-
-
 class EmbeddingClient:
-    def embed_local_hash(self, texts: list[str], dim: int = LOCAL_EMBEDDING_DIM) -> list[list[float]]:
-        return [compute_local_feature_hash_vector(t, dim=dim) for t in texts]
 
     def _resolve_litellm_embedding_kwargs(self) -> dict[str, Any] | None:
         provider = settings.ai_provider.lower().strip()
@@ -78,7 +58,11 @@ class EmbeddingClient:
             return [], False
         kwargs = self._resolve_litellm_embedding_kwargs()
         if not kwargs:
-            return self.embed_local_hash(texts), False
+            raise AppError(
+                "AI_API_NOT_CONFIGURED",
+                "未配置向量嵌入 API Key：请在管理后台「模型与安全设置 -> 模型推理通道、网关与密钥」或 .env 中填写 API Key。",
+                status_code=400,
+            )
         batch_size = self._embedding_batch_size(kwargs)
         try:
             import litellm
@@ -90,30 +74,64 @@ class EmbeddingClient:
                 data = sorted(resp.data, key=lambda x: x["index"])
                 vectors.extend(item["embedding"] for item in data)
             return vectors, False
+        except AppError:
+            raise
         except Exception as exc:
-            logger.warning("Sync embedding degraded to local 64d feature-hash vector: %s", exc)
-            return self.embed_local_hash(texts), True
+            raise AppError(
+                "EMBEDDING_PROVIDER_CALL_FAILED",
+                f"调用向量嵌入 API 失败：{exc}",
+                status_code=502,
+            ) from exc
 
     async def embed_texts_with_status_async(self, texts: list[str]) -> tuple[list[list[float]], bool]:
         if not texts:
             return [], False
         kwargs = self._resolve_litellm_embedding_kwargs()
         if not kwargs:
-            return self.embed_local_hash(texts), False
+            raise AppError(
+                "AI_API_NOT_CONFIGURED",
+                "未配置向量嵌入 API Key：请在管理后台「模型与安全设置 -> 模型推理通道、网关与密钥」或 .env 中填写 API Key。",
+                status_code=400,
+            )
         batch_size = self._embedding_batch_size(kwargs)
+        batches = [texts[start : start + batch_size] for start in range(0, len(texts), batch_size)]
         try:
             import litellm
 
-            vectors: list[list[float]] = []
-            for start in range(0, len(texts), batch_size):
-                batch = texts[start : start + batch_size]
-                resp = await litellm.aembedding(input=batch, **kwargs)
-                data = sorted(resp.data, key=lambda x: x["index"])
-                vectors.extend(item["embedding"] for item in data)
+            has_running_loop = True
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                has_running_loop = False
+
+            if has_running_loop and len(batches) > 1:
+                sem = asyncio.Semaphore(4)
+
+                async def _embed_batch(batch: list[str]) -> list[list[float]]:
+                    async with sem:
+                        resp = await litellm.aembedding(input=batch, **kwargs)
+                    data = sorted(resp.data, key=lambda x: x["index"])
+                    return [item["embedding"] for item in data]
+
+                batch_results = await asyncio.gather(*[_embed_batch(b) for b in batches])
+                vectors: list[list[float]] = []
+                for part in batch_results:
+                    vectors.extend(part)
+            else:
+                vectors = []
+                for batch in batches:
+                    resp = await litellm.aembedding(input=batch, **kwargs)
+                    data = sorted(resp.data, key=lambda x: x["index"])
+                    vectors.extend(item["embedding"] for item in data)
             return vectors, False
+        except AppError:
+            raise
         except Exception as exc:
-            logger.warning("Async embedding degraded to local 64d feature-hash vector: %s", exc)
-            return self.embed_local_hash(texts), True
+            raise AppError(
+                "EMBEDDING_PROVIDER_CALL_FAILED",
+                f"调用向量嵌入 API 失败：{exc}",
+                status_code=502,
+            ) from exc
 
     def embed_texts_sync(self, texts: list[str]) -> list[list[float]]:
         vectors, _degraded = self.embed_texts_with_status_sync(texts)

@@ -260,7 +260,7 @@ async def submit_teacher_quality_feedback(
         status="pending",
     )
     db.add(sample)
-    db.flush()
+    db.commit()
     ai_res = await ai_client.ops_submit_feedback_sample(
         {
             "sample_id": sample.id,

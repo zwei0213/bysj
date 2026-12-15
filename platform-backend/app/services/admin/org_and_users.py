@@ -227,6 +227,8 @@ def batch_import_users_from_csv(
         role = _IMPORT_ROLE_ALIASES.get(raw_role, UserRole.STUDENT)
         email = _cell(row, "email")
         pwd = _cell(row, "password")
+        if not pwd and role == UserRole.STUDENT:
+            pwd = "12345678"
         try:
             validate_password_strength(pwd)
         except PlatformError as exc:
@@ -304,7 +306,7 @@ def batch_import_users_from_tabular(
                 raise PlatformError("INVALID_IMPORT_PASSWORD", f"账号 '{uname}' {exc.message}", status_code=400) from exc
             pwd = raw_pwd
         else:
-            pwd = f"Slp@{secrets.token_urlsafe(9)}"
+            pwd = "12345678" if role == UserRole.STUDENT else f"Slp@{secrets.token_urlsafe(9)}"
 
         if uname in seen_usernames or db.scalar(select(User).where(User.username == uname)):
             skipped_usernames.append(uname)

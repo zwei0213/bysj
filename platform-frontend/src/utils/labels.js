@@ -96,7 +96,9 @@ const CAPABILITY_LABELS = {
   assessment_chapter_practice: '章节随堂即时自测',
   assessment_personalized_diagnostic: '薄弱知识点靶向命题',
   recommendation_generation: '个性化学习内容推荐',
+  content_recommendation: '个性化学习内容推荐',
   question_clustering: '高频提问盲区聚类',
+  question_hotspot_clustering: '高频提问盲区聚类',
   pdf_ocr: 'PDF 视觉 OCR 识别',
 }
 
@@ -116,10 +118,16 @@ const SOURCE_REASON_LABELS = {
 }
 
 const PROVIDER_LABELS = {
-  local: '本地离线混合引擎',
-  'local-guardrail': '本地安全规则护栏',
-  openai: '通用大模型接口',
-  gemini: '多模态大模型接口',
+  'course-guardrail': '课程边界安全规则护栏',
+  'local-guardrail': '课程边界安全规则护栏',
+  'local-rule-similarity': '本地规则相似度推荐引擎',
+  'local-clusterer': '本地关键词语义聚类引擎',
+  silent_video: '无音轨视频基础占位',
+  dashscope: '阿里云百炼模型通道',
+  openai: 'OpenAI 兼容接口 / 百炼',
+  'openai-stream': 'OpenAI 兼容接口 / 百炼（流式）',
+  gemini: 'Google Gemini 多模态接口',
+  'gemini-stream': 'Google Gemini 多模态接口（流式）',
 }
 
 const DIALECT_LABELS = {
@@ -143,15 +151,20 @@ const STRATEGY_NAME_LABELS = {
   v1_course_isolated_rag: '一阶段课程隔离混合检索策略',
   v1_knowledge_driven_quiz_generator: '一阶段知识点驱动命题策略',
   v1_explainable_rule_recommender: '一阶段可解释多因子推荐策略',
+  v1_rule_and_topic_similarity: '一阶段可解释多因子推荐策略',
   v1_topic_aligned_question_clusterer: '一阶段知识点对齐聚类策略',
+  v1_keyword_semantic_clusterer: '一阶段知识点对齐聚类策略',
 }
 
 const AUDIT_ACTION_LABELS = {
+  SELF_REGISTER: '用户自助注册',
+  CHANGE_PASSWORD: '自主修改登录密码',
   CREATE_ORG: '新建组织节点',
   UPDATE_ORG: '修改组织节点',
   DELETE_ORG: '删除组织节点',
   CREATE_USER: '新建用户账号',
   UPDATE_USER: '更新用户账号与权限',
+  UPDATE_USER_ACCESS: '更新用户账号与权限',
   DELETE_USER: '删除用户账号',
   BATCH_IMPORT_USERS: '文本批量导入账号',
   XLSX_IMPORT_USERS: '表格文件批量导入账号',
@@ -172,25 +185,37 @@ const AUDIT_ACTION_LABELS = {
   DELETE_QUALITY_SAMPLE: '删除问题样本',
   PATCH_AI_RUNTIME_CONFIG: '更新智能服务运行策略',
   PUBLISH_ANNOUNCEMENT: '发布全站系统公告',
+  UPDATE_ANNOUNCEMENT: '编辑系统公告',
   DELETE_ANNOUNCEMENT: '撤回删除系统公告',
   UPDATE_SUPPORT_TICKET: '分派与回复反馈工单',
+  RESOLVE_TICKET: '分派与办结反馈工单',
   CREATE_COURSE: '新建教学课程',
   UPDATE_COURSE: '修改课程信息与状态',
+  DELETE_COURSE: '删除课程及关联资源',
   UPLOAD_COURSE_COVER: '上传课程封面图片',
   CREATE_CLASS_GROUP: '新建课程教学班',
+  UPDATE_CLASS_GROUP: '编辑教学班级信息',
+  DELETE_CLASS_GROUP: '删除教学班级',
   IMPORT_COURSE_STUDENTS: '批量导入班级学员',
   XLSX_IMPORT_COURSE_STUDENTS: '表格导入班级花名册',
   UPDATE_ENROLLMENT: '调整学员分班与小组',
   REMOVE_ENROLLMENT: '移出课程选课学员',
   UPLOAD_VIDEO_TASK: '登记视频并启动章节化',
+  UPLOAD_VIDEO_TRIGGER_AI: '登记视频并启动章节化',
   UPLOAD_REAL_VIDEO_FILE: '上传视频文件并启动章节化',
   COMPLETE_CHUNK_VIDEO_UPLOAD: '完成大视频分片合并上传',
   UPDATE_COURSE_VIDEO: '修改授课视频名称',
+  DELETE_COURSE_VIDEO: '删除课程授课视频',
+  RETRY_VIDEO_CHAPTERIZATION: '重试视频章节化任务',
   SAVE_CALIBRATED_OUTLINE: '保存人工校准章节提纲',
+  CALIBRATE_VIDEO_OUTLINE: '保存人工校准章节提纲',
   PUBLISH_OUTLINE_VERSION: '审核发布视频章节提纲',
+  PUBLISH_VIDEO_OUTLINE: '审核发布视频章节提纲',
   REGENERATE_SINGLE_CHAPTER: '单章节智能重新生成',
+  REGENERATE_VIDEO_CHAPTER: '单章节智能重新生成',
   UPLOAD_COURSE_DOCUMENT: '在线发布课程讲义',
   UPLOAD_REAL_DOCUMENT_FILE: '上传并解析课程讲义文件',
+  REINDEX_COURSE_DOCUMENT: '重建课程讲义检索索引',
   DELETE_COURSE_DOCUMENT: '删除课程讲义资料',
   CREATE_MANUAL_QUESTION: '手动录入题库试题',
   AI_GENERATE_QUESTIONS: '批量生成候选试题',
@@ -202,6 +227,7 @@ const AUDIT_ACTION_LABELS = {
   UPDATE_COURSE_FAQ: '编辑课程精选问答',
   DELETE_COURSE_FAQ: '删除课程精选问答',
   SUBMIT_TEACHER_QUALITY_FEEDBACK: '教师上报生成质量反馈',
+  REPORT_AI_QUALITY_ISSUE: '教师上报生成质量反馈',
 }
 
 const TARGET_TYPE_LABELS = {
@@ -283,9 +309,8 @@ export function formatSourceReason(val) {
 }
 
 export function formatProvider(val) {
-  if (!val) return '本地离线混合引擎'
+  if (!val) return '未配置推理通道'
   if (PROVIDER_LABELS[val]) return PROVIDER_LABELS[val]
-  if (String(val).includes('local')) return '本地离线混合引擎'
   return val
 }
 
@@ -330,7 +355,7 @@ const PERMISSION_KEY_LABELS = {
   'studio:manage_course': '创建课程、上传音视频讲义与班级管理',
   'class:manage': '创建教学班与管理学员分组',
   'outline:calibrate': '人工校准与发布视频章节提纲',
-  'studio:calibrate_outline': '校准发布视频提纲与审阅题库组卷',
+  'studio:calibrate_outline': '校准发布视频提纲与审阅题库',
   'question:review': '智能批量命题与题库审校',
   'analytics:view': '查看班级学情与提问热点看板',
   'admin:governance': '课程上架审核与违规内容下架',

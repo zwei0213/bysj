@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
 import { formatStatus } from '../../../utils/labels'
 
@@ -19,14 +19,16 @@ const reportFilters = ref({
   classId: '',
 })
 const showDropoutList = ref(false)
+const activeDropoutCourseId = ref('')
 const loadingDropouts = ref(false)
 const dropoutStudents = ref([])
 
 async function toggleDropoutDetails(courseId = '') {
-  if (!courseId && showDropoutList.value) {
+  if (showDropoutList.value && activeDropoutCourseId.value === courseId) {
     showDropoutList.value = false
     return
   }
+  activeDropoutCourseId.value = courseId
   showDropoutList.value = true
   loadingDropouts.value = true
   try {
@@ -39,9 +41,32 @@ async function toggleDropoutDetails(courseId = '') {
   }
 }
 
-const classOrgs = computed(() => {
-  return (props.orgs || []).filter((o) => o.org_type === 'class')
+const classFilterOptions = computed(() => {
+  const opts = []
+  const cid = reportFilters.value.courseId
+  for (const cg of props.overview?.class_groups || []) {
+    if (cid && cg.course_id !== cid) continue
+    opts.push({
+      id: cg.id,
+      label: cg.course_title ? `${cg.course_title} · ${cg.name}` : cg.name,
+    })
+  }
+  for (const o of props.orgs || []) {
+    if (o.org_type === 'class') {
+      opts.push({ id: o.id, label: `[组织] ${o.name}` })
+    }
+  }
+  return opts
 })
+
+watch(
+  () => reportFilters.value.courseId,
+  () => {
+    if (reportFilters.value.classId && !classFilterOptions.value.some((o) => o.id === reportFilters.value.classId)) {
+      reportFilters.value.classId = ''
+    }
+  }
+)
 
 const sortedRankings = computed(() => {
   const list = [...(props.overview?.course_rankings || [])]
@@ -146,7 +171,7 @@ async function handleExport(type) {
             <label class="label-text">限定班级</label>
             <select v-model="reportFilters.classId" class="select">
               <option value="">全部班级</option>
-              <option v-for="cl in classOrgs" :key="cl.id" :value="cl.id">{{ cl.name }}</option>
+              <option v-for="cl in classFilterOptions" :key="cl.id" :value="cl.id">{{ cl.label }}</option>
             </select>
           </div>
         </div>

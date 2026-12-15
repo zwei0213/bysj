@@ -43,8 +43,8 @@ def _boot_ai_app(tmp_path: Path):
     ai_cfg.settings.ai_service_key = SVC_KEY
     ai_cfg.settings.ai_ops_key = OPS_KEY
     ai_cfg.settings.webhook_signing_secret = WH_SECRET
-    ai_cfg.settings.ai_provider = "local"
-    ai_cfg.settings.allow_local_fallback = True
+    ai_cfg.settings.ai_provider = "openai"
+    ai_cfg.settings.openai_api_key = "sk-test-offline-mock-key"
     ai_cfg.settings.data_dir = str(tmp_path / "ai_data")
     ai_main = importlib.import_module("app.main")
     return ai_main.app, ai_cfg.settings
@@ -70,6 +70,7 @@ def _boot_dual_apps(tmp_path: Path):
     plat_cfg.settings.storage_dir = str(tmp_path / "media_storage")
     plat_cfg.settings.bootstrap_admin_username = "admin"
     plat_cfg.settings.bootstrap_admin_password = ADMIN_PWD
+    plat_cfg.settings.platform_callback_url = ""
 
     plat_client_mod = importlib.import_module("app.clients.ai_service_client")
     plat_client_mod.ai_client.set_transport(httpx.ASGITransport(app=ai_app))
@@ -201,6 +202,24 @@ def test_ai_service_security_and_edge_fixes(tmp_path: Path):
             llm_mod.llm_client.stream_text = orig_stream
             ai_settings.ai_provider = orig_provider
             ai_settings.openai_api_key = orig_api_key
+
+        # OpenAI Whisper ASR 应自动避开 DashScope compatible-mode 地址与 paraformer 模型名
+        asr_mod = importlib.import_module("app.providers.asr_provider")
+        orig_base = ai_settings.openai_base_url
+        orig_asr_model = ai_settings.openai_asr_model
+        try:
+            ai_settings.openai_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            ai_settings.openai_asr_model = "paraformer-v2"
+            assert asr_mod.CascadingAsrClient._resolve_openai_asr_base_url() == "https://api.openai.com/v1"
+            assert asr_mod.CascadingAsrClient._resolve_openai_asr_model() == "whisper-1"
+
+            ai_settings.openai_base_url = "https://custom-openai.example.com/v1/"
+            ai_settings.openai_asr_model = "gpt-4o-transcribe"
+            assert asr_mod.CascadingAsrClient._resolve_openai_asr_base_url() == "https://custom-openai.example.com/v1"
+            assert asr_mod.CascadingAsrClient._resolve_openai_asr_model() == "gpt-4o-transcribe"
+        finally:
+            ai_settings.openai_base_url = orig_base
+            ai_settings.openai_asr_model = orig_asr_model
 
 
 def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
@@ -345,6 +364,25 @@ def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
         )
         assert pub_ov.status_code == 200, pub_ov.text
 
+        # 未选课学生禁止直接访问视频播放、AI 助教与测验（防跨课 IDOR）
+        pb_unenrolled = client.get(f"/api/v1/videos/{vid_id}/playback", headers=stu_h)
+        assert pb_unenrolled.status_code == 403
+        assert pb_unenrolled.json()["error"]["code"] == "COURSE_NOT_ENROLLED"
+        tutor_unenrolled = client.post(
+            f"/api/v1/courses/{crs_a['id']}/tutor-threads",
+            headers=stu_h,
+            json={"question": "未选课越权提问"},
+        )
+        assert tutor_unenrolled.status_code == 403
+        assert tutor_unenrolled.json()["error"]["code"] == "COURSE_NOT_ENROLLED"
+        quiz_unenrolled = client.post(
+            f"/api/v1/courses/{crs_a['id']}/quiz-sessions",
+            headers=stu_h,
+            json={"session_type": "chapter_practice", "count": 1},
+        )
+        assert quiz_unenrolled.status_code == 403
+        assert quiz_unenrolled.json()["error"]["code"] == "COURSE_NOT_ENROLLED"
+
         client.post(f"/api/v1/courses/{crs_a['id']}/enrollments", headers=stu_h)
         play_ok = client.get(f"/api/v1/videos/{vid_id}/playback", headers=stu_h)
         assert play_ok.status_code == 200, play_ok.text
@@ -360,7 +398,7 @@ def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
         assert td.status_code == 200, td.text
         assert client.get(signed_vid_url).status_code in (403, 404)
 
-        # 6. 考试 HITL：未审核题目禁止组卷；已审核题目组卷后超时提交被拒；错题去重不产生重复记录
+        # 6. 考试 HITL：未审核题目禁止下发测验；已审核题目限时测验超时提交被拒；错题去重不产生重复记录
         q_pending = client.post(
             f"/api/v1/teacher/courses/{crs_a['id']}/questions",
             headers=tea_a_h,
@@ -424,6 +462,28 @@ def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
         assert len(wb) == 2
         assert all(item["wrong_count"] == 2 for item in wb)
 
+        # 错题重练答对后自动标记 is_mastered=True，答错仍维持 False
+        retry_sess = client.post(
+            f"/api/v1/courses/{crs_a['id']}/quiz-sessions",
+            headers=stu_h,
+            json={"session_type": "wrong_retry", "wrong_record_ids": [w["id"] for w in wb], "count": 2},
+        ).json()["data"]
+        retry_answers = {}
+        for rq in retry_sess["questions"]:
+            retry_answers[rq["id"]] = ["A"] if rq["stem"] == "题目一？" else ["B"]
+        retry_sub = client.post(
+            f"/api/v1/quiz-sessions/{retry_sess['session_id']}/submissions",
+            headers=stu_h,
+            json={"answers": retry_answers},
+        )
+        assert retry_sub.status_code == 201, retry_sub.text
+        wb_after_retry = client.get(
+            f"/api/v1/users/me/wrong-questions?course_id={crs_a['id']}", headers=stu_h
+        ).json()["data"]["items"]
+        by_stem = {item["question"]["stem"]: item for item in wb_after_retry}
+        assert by_stem["题目一？"]["is_mastered"] is True
+        assert by_stem["题目二？"]["is_mastered"] is False
+
         # 7. SSE 无效 course_id 返回 404 JSON 信封而非流式崩溃
         bad_sse = client.post(
             "/api/v1/courses/crs_nonexistent_404/tutor-threads/stream",
@@ -449,3 +509,406 @@ def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
         assert csv_rep.status_code == 200
         assert "'=CMD" in csv_rep.text
         assert "甲课程" in csv_rep.text
+
+        # 9. 单行 CSV 学生导入应解析为单个含姓名/邮箱学员；纯用户名逗号列表应解析为多名学员
+        single_csv = client.post(
+            f"/api/v1/teacher/courses/{crs_a['id']}/students/import",
+            headers=tea_a_h,
+            json={"usernames_or_csv": "stu_csv_1,张三,zs@example.com"},
+        )
+        assert single_csv.status_code == 201, single_csv.text
+        assert single_csv.json()["data"]["enrolled_count"] == 1
+        multi_u = client.post(
+            f"/api/v1/teacher/courses/{crs_a['id']}/students/import",
+            headers=tea_a_h,
+            json={"usernames_or_csv": "stu_csv_2, stu_csv_3"},
+        )
+        assert multi_u.status_code == 201, multi_u.text
+        assert multi_u.json()["data"]["enrolled_count"] == 2
+        roster_items = client.get(
+            f"/api/v1/teacher/courses/{crs_a['id']}/students", headers=tea_a_h
+        ).json()["data"]["items"]
+        roster_map = {r["username"]: r for r in roster_items}
+        assert roster_map["stu_csv_1"]["display_name"] == "张三"
+        assert "stu_csv_2" in roster_map and "stu_csv_3" in roster_map
+        assert "张三" not in roster_map and "zs@example.com" not in roster_map
+
+        # 10. 视频处于 draft_review 时，迟到失败的 Webhook 不得将状态覆盖回 failed
+        vid_draft = client.post(
+            f"/api/v1/teacher/courses/{crs_a['id']}/video-uploads",
+            headers=tea_a_h,
+            data={"title": "草稿防覆盖视频"},
+            files={"video_file": ("draft.mp4", b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64, "video/mp4")},
+        ).json()["data"]
+        client.post(
+            f"/api/v1/teacher/videos/{vid_draft['video_id']}/outline-versions",
+            headers=tea_a_h,
+            json={"chapters": [{"title": "草稿章", "summary": "摘要", "start_sec": 0, "end_sec": 30}]},
+        )
+        import hashlib as _hl
+        import hmac as _hm
+        import json as _json
+        import time as _tm
+
+        cfg_sec = importlib.import_module("app.core.config").settings
+        ts_wh = str(int(_tm.time()))
+        wh_payload = _json.dumps(
+            {
+                "job_id": vid_draft.get("ai_job_id") or "job_late_fail",
+                "job_type": "video_chapterization",
+                "status": "failed",
+                "payload": {"video_id": vid_draft["video_id"]},
+            }
+        ).encode("utf-8")
+        sig_wh = "sha256=" + _hm.new(
+            cfg_sec.webhook_signing_secret.encode("utf-8"),
+            ts_wh.encode("utf-8") + b"." + wh_payload,
+            _hl.sha256,
+        ).hexdigest()
+        wh_late = client.post(
+            "/internal/v1/webhooks/ai-jobs",
+            content=wh_payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Webhook-Timestamp": ts_wh,
+                "X-Webhook-Signature": sig_wh,
+                "Idempotency-Key": "late_fail_draft_review_1",
+            },
+        )
+        assert wh_late.status_code == 200
+        pb_draft = client.get(f"/api/v1/videos/{vid_draft['video_id']}/playback", headers=tea_a_h)
+        assert pb_draft.status_code == 200
+        assert pb_draft.json()["data"]["outline_status"] == "draft_review"
+
+
+def test_code_defect_fixes_end_to_end(tmp_path: Path):
+    plat_app, _ai_app = _boot_dual_apps(tmp_path)
+    with TestClient(plat_app) as client:
+        adm_h = _login(client, "admin", ADMIN_PWD)
+        tea_r = client.post(
+            "/api/v1/admin/users",
+            headers=adm_h,
+            json={"username": "tea_fix", "password": "StrongPass#2026", "display_name": "修师", "role": "teacher"},
+        )
+        assert tea_r.status_code == 201
+        stu_r = client.post(
+            "/api/v1/admin/users",
+            headers=adm_h,
+            json={"username": "stu_fix", "password": "StrongPass#2026", "display_name": "修生", "role": "student"},
+        )
+        assert stu_r.status_code == 201
+        tea_h = _login(client, "tea_fix", "StrongPass#2026")
+        stu_h = _login(client, "stu_fix", "StrongPass#2026")
+
+        crs = client.post(
+            "/api/v1/teacher/courses",
+            headers=tea_h,
+            json={"title": "缺陷回归课", "category": "软件工程", "submit_for_review": True},
+        ).json()["data"]
+        cid = crs["id"]
+        assert client.patch(f"/api/v1/admin/courses/{cid}/governance", headers=adm_h, json={"status": "published"}).status_code == 200
+
+        # 1. 未选修学生仪表盘不推荐未选修课程，且课程详情返回 can_learn=False；选修后变为 True
+        dash_before = client.get("/api/v1/users/me/dashboard", headers=stu_h).json()["data"]
+        assert dash_before["recommendations"] == []
+        detail_before = client.get(f"/api/v1/courses/{cid}", headers=stu_h).json()["data"]
+        assert detail_before["is_enrolled"] is False
+        assert detail_before["can_learn"] is False
+
+        # 2. 文档上传在向量建库失败时保持原子性（不残留 stale 记录和重复占用存储），恢复后可正常上传与重建索引
+        adm_cfg_before = client.get("/api/v1/admin/ai-runtime-config", headers=adm_h).json()["data"]
+        client.patch(
+            "/api/v1/admin/ai-runtime-config",
+            headers=adm_h,
+            json={"model_gateway": {"openai_api_key": "CLEAR"}},
+        )
+        try:
+            fail_doc = client.post(
+                f"/api/v1/teacher/courses/{cid}/documents",
+                headers=tea_h,
+                json={"title": "失败讲义", "file_format": "markdown", "content_text": "一段测试讲义内容"},
+            )
+            assert fail_doc.status_code == 400
+            fail_file_doc = client.post(
+                f"/api/v1/teacher/courses/{cid}/document-uploads",
+                headers=tea_h,
+                data={"title": "失败文件讲义"},
+                files={"document_file": ("fail.txt", "一段文件讲义".encode("utf-8"), "text/plain")},
+            )
+            assert fail_file_doc.status_code == 400
+            tea_crs_after_fail = client.get(f"/api/v1/teacher/courses/{cid}", headers=tea_h).json()["data"]
+            assert tea_crs_after_fail["documents"] == []
+            assert tea_crs_after_fail["storage_used_mb"] == 0.0
+
+            # 教师上传视频在无 Key 时失败，随后恢复 Key 后教师可直接在工作台重试任务
+            fail_vid = client.post(
+                f"/api/v1/teacher/courses/{cid}/videos",
+                headers=tea_h,
+                json={"title": "可重试视频", "duration_sec": 300, "raw_transcript_text": "介绍面向对象设计原则。", "run_inline": True},
+            )
+            assert fail_vid.status_code == 202
+            vid_id = fail_vid.json()["data"]["video_id"]
+            assert fail_vid.json()["data"]["outline_status"] == "failed"
+        finally:
+            client.patch(
+                "/api/v1/admin/ai-runtime-config",
+                headers=adm_h,
+                json={
+                    "active_provider": adm_cfg_before.get("active_provider", "openai"),
+                    "model_gateway": {"openai_api_key": "sk-test-offline-mock-key"},
+                },
+            )
+
+        retry_res = client.post(f"/api/v1/teacher/videos/{vid_id}/job-retries", headers=tea_h)
+        assert retry_res.status_code == 202
+        assert retry_res.headers.get("Location") == f"/api/v1/teacher/videos/{vid_id}/job-sync"
+        import time as _t
+        for _ in range(20):
+            sync_r = client.post(f"/api/v1/teacher/videos/{vid_id}/job-sync", headers=tea_h).json()["data"]
+            if sync_r["outline_status"] != "processing":
+                break
+            _t.sleep(0.05)
+        assert sync_r["outline_status"] == "draft_review"
+
+        vers = client.get(f"/api/v1/teacher/videos/{vid_id}/outline-versions", headers=tea_h).json()["data"]["versions"]
+        assert client.post(f"/api/v1/teacher/videos/{vid_id}/outline-versions/{vers[0]['id']}/publications", headers=tea_h).status_code == 200
+
+        # 3. 正常上传讲义与重建索引
+        ok_doc = client.post(
+            f"/api/v1/teacher/courses/{cid}/documents",
+            headers=tea_h,
+            json={"title": "成功讲义", "file_format": "markdown", "content_text": "开闭原则强调对扩展开放，对修改关闭。"},
+        )
+        assert ok_doc.status_code == 201
+        reidx = client.post(f"/api/v1/teacher/documents/{ok_doc.json()['data']['id']}/reindexes", headers=tea_h)
+        assert reidx.status_code == 200
+        assert reidx.json()["data"]["index_status"] == "ready"
+
+        # 4. 管理端总览返回课程班级列表 class_groups
+        ov = client.get("/api/v1/admin/overview", headers=adm_h).json()["data"]
+        assert any(cg["course_id"] == cid for cg in ov.get("class_groups", []))
+
+        # 5. 选修后观看时长按真实视频时长比例计算，不因重复小段心跳虚高到 100%
+        assert client.post(f"/api/v1/courses/{cid}/enrollments", headers=stu_h, json={}).status_code == 201
+        detail_after = client.get(f"/api/v1/courses/{cid}", headers=stu_h).json()["data"]
+        assert detail_after["can_learn"] is True
+        for _ in range(3):
+            client.post(
+                "/api/v1/users/me/learning-events",
+                headers=stu_h,
+                json={"course_id": cid, "video_id": vid_id, "event_type": "watch_progress", "position_sec": 30, "watched_seconds": 30},
+            )
+        detail_watched = client.get(f"/api/v1/courses/{cid}", headers=stu_h).json()["data"]
+        assert detail_watched["progress_pct"] == 30.0
+
+        # 6. 非数字章节时间戳返回 400 而非 500；学生请求 count=25 的个性化测验不会因 AI 上限 20 报错 422
+        bad_cal = client.post(
+            f"/api/v1/teacher/videos/{vid_id}/outline-versions",
+            headers=tea_h,
+            json={
+                "chapters": [{"title": "异常章节", "start_sec": "abc", "end_sec": 60}],
+                "change_note": "测试非法时间",
+            },
+        )
+        assert bad_cal.status_code == 400
+        assert bad_cal.json()["error"]["code"] == "INVALID_CHAPTER_TIME"
+
+        quiz_25 = client.post(
+            f"/api/v1/courses/{cid}/quiz-sessions",
+            headers=stu_h,
+            json={"session_type": "personalized", "count": 25},
+        )
+        assert quiz_25.status_code == 201, quiz_25.text
+        assert len(quiz_25.json()["data"]["questions"]) >= 1
+
+        # 7. 视频任务重试前清空旧 ai_job_id，确保新任务 Webhook 不会被误丢弃
+        plat_db_mod = importlib.import_module("app.core.database")
+        plat_ent_mod = importlib.import_module("app.models.entities")
+        with plat_db_mod.SessionLocal() as db:
+            v_row = db.get(plat_ent_mod.VideoResource, vid_id)
+            v_row.ai_job_id = "job_old_failed_123"
+            v_row.outline_status = "failed"
+            db.commit()
+
+        from app.services.teacher import media_and_outlines as mo_mod
+        orig_submit = mo_mod.ai_client.submit_video_chapterization_job
+
+        async def _fake_submit_with_early_webhook(*, course_id: str, payload: dict, **kwargs):
+            with plat_db_mod.SessionLocal() as inner_db:
+                v_inner = inner_db.get(plat_ent_mod.VideoResource, payload["video_id"])
+                assert v_inner.ai_job_id is None
+            return {
+                "job_id": "job_new_retry_456",
+                "status": "succeeded",
+                "result": {
+                    "duration_sec": 300,
+                    "chapters": [{"title": "重试生成章节", "start_sec": 0, "end_sec": 300, "summary": "ok", "knowledge_points": ["设计原则"]}],
+                    "transcript_segments": [],
+                },
+            }
+
+        mo_mod.ai_client.submit_video_chapterization_job = _fake_submit_with_early_webhook
+        try:
+            retry_clean = client.post(f"/api/v1/teacher/videos/{vid_id}/job-retries", headers=tea_h)
+            assert retry_clean.status_code == 202
+            assert retry_clean.json()["data"]["ai_job_id"] == "job_new_retry_456"
+            assert retry_clean.json()["data"]["outline_status"] == "draft_review"
+        finally:
+            mo_mod.ai_client.submit_video_chapterization_job = orig_submit
+
+
+def test_demo_readiness_db_path_default_pwd_and_quiz_bank_fallback(tmp_path: Path):
+    plat_app, ai_app = _boot_dual_apps(tmp_path)
+
+    # 1. 相对 SQLite 路径统一解析到 platform-backend/platform_data.db，避免因工作目录不同产生双库
+    plat_cfg_mod = importlib.import_module("app.core.config")
+    normalized = plat_cfg_mod.PlatformSettings(_env_file=None, database_url="sqlite:///./platform_data.db")
+    expected_db = (ROOT / "platform-backend" / "platform_data.db").resolve().as_posix()
+    assert normalized.database_url == f"sqlite:///{expected_db}"
+
+    with TestClient(plat_app) as client:
+        adm_h = _login(client, "admin", ADMIN_PWD)
+
+        # 开通教师并建课上架
+        client.post(
+            "/api/v1/admin/users",
+            headers=adm_h,
+            json={"username": "demo_tea", "password": "TeaDemo#2026", "display_name": "陈老师", "role": "teacher"},
+        )
+        tea_h = _login(client, "demo_tea", "TeaDemo#2026")
+        crs = client.post(
+            "/api/v1/teacher/courses",
+            headers=tea_h,
+            json={"code": "DM-101", "title": "演示工程课", "category": "计算机"},
+        ).json()["data"]
+        client.patch(f"/api/v1/admin/courses/{crs['id']}/governance", headers=adm_h, json={"status": "published"})
+
+        # 2. 花名册导入不填密码的新学生账号，默认密码为 12345678 且可直接登录
+        imp = client.post(
+            f"/api/v1/teacher/courses/{crs['id']}/students/import",
+            headers=tea_h,
+            json={"usernames_or_csv": "stu_default_1"},
+        )
+        assert imp.status_code == 201, imp.text
+        assert imp.json()["data"]["default_password"] == "12345678"
+        stu_h = _login(client, "stu_default_1", "12345678")
+
+        # 3. 人工仅录入 1 道已审题（不足前端默认 count=3），当 AI 出题不可用时仍应正常开启随堂自测
+        q1 = client.post(
+            f"/api/v1/teacher/courses/{crs['id']}/questions",
+            headers=tea_h,
+            json={
+                "question_type": "single_choice",
+                "knowledge_point": "算法复杂度",
+                "stem": "二分查找的时间复杂度是？",
+                "options": [{"key": "A", "text": "O(log n)"}, {"key": "B", "text": "O(n)"}],
+                "answer": ["A"],
+            },
+        )
+        assert q1.status_code == 201, q1.text
+
+        from app.clients.ai_service_client import ai_client as plat_ai_client
+        from app.core.errors import PlatformError
+
+        orig_gen = plat_ai_client.generate_assessments
+
+        async def _fail_ai_gen(*args, **kwargs):
+            raise PlatformError("AI_API_NOT_CONFIGURED", "未配置大模型 API Key", status_code=400)
+
+        plat_ai_client.generate_assessments = _fail_ai_gen
+        try:
+            quiz_resp = client.post(
+                f"/api/v1/courses/{crs['id']}/quiz-sessions",
+                headers=stu_h,
+                json={"session_type": "chapter_practice", "count": 3},
+            )
+            assert quiz_resp.status_code == 201, quiz_resp.text
+            qs = quiz_resp.json()["data"]["questions"]
+            assert len(qs) == 1
+            assert qs[0]["stem"] == "二分查找的时间复杂度是？"
+        finally:
+            plat_ai_client.generate_assessments = orig_gen
+
+
+def test_outline_publish_atomicity_and_published_video_rename_when_ai_unavailable(tmp_path: Path):
+    plat_app, _ = _boot_dual_apps(tmp_path)
+
+    with TestClient(plat_app) as client:
+        adm_h = _login(client, "admin", ADMIN_PWD)
+        client.post(
+            "/api/v1/admin/users",
+            headers=adm_h,
+            json={"username": "pub_tea", "password": "TeaPub#2026", "display_name": "周老师", "role": "teacher"},
+        )
+        tea_h = _login(client, "pub_tea", "TeaPub#2026")
+        crs = client.post(
+            "/api/v1/teacher/courses",
+            headers=tea_h,
+            json={"code": "PUB-101", "title": "发布一致性测试课", "category": "计算机"},
+        ).json()["data"]
+        client.patch(f"/api/v1/admin/courses/{crs['id']}/governance", headers=adm_h, json={"status": "published"})
+
+        vid_res = client.post(
+            f"/api/v1/teacher/courses/{crs['id']}/videos",
+            headers=tea_h,
+            json={
+                "title": "第一讲：原始标题",
+                "duration_sec": 180,
+                "raw_transcript_text": "00:00 介绍状态机与词法分析基础。\n01:30 讲解正则表达式到 NFA 的转换。",
+                "run_inline": True,
+            },
+        )
+        assert vid_res.status_code == 202, vid_res.text
+        vid_id = vid_res.json()["data"]["video_id"]
+
+        vers = client.get(f"/api/v1/teacher/videos/{vid_id}/outline-versions", headers=tea_h).json()["data"]
+        assert vers["video"]["outline_status"] == "draft_review"
+        ver_id = vers["versions"][0]["id"]
+
+        from app.clients.ai_service_client import ai_client as plat_ai_client
+        from app.core.errors import PlatformError
+
+        orig_upsert = plat_ai_client.upsert_document
+
+        async def _fail_upsert(*args, **kwargs):
+            raise PlatformError("AI_API_NOT_CONFIGURED", "未配置向量嵌入 API Key", status_code=400)
+
+        # 1. 发布提纲时若向量切片同步抛出 PlatformError，数据库必须保持未发布，不能发生状态分裂
+        plat_ai_client.upsert_document = _fail_upsert
+        try:
+            fail_pub = client.post(
+                f"/api/v1/teacher/videos/{vid_id}/outline-versions/{ver_id}/publications",
+                headers=tea_h,
+            )
+            assert fail_pub.status_code == 400
+            assert fail_pub.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+            after_fail = client.get(f"/api/v1/teacher/videos/{vid_id}/outline-versions", headers=tea_h).json()["data"]
+            assert after_fail["video"]["outline_status"] == "draft_review"
+            assert after_fail["video"]["published_version_id"] is None
+            assert after_fail["versions"][0]["is_published"] is False
+        finally:
+            plat_ai_client.upsert_document = orig_upsert
+
+        # 2. 向量通道恢复后再次发布成功；随后即使向量通道临时不可用，重命名已发布视频仍可完成
+        ok_pub = client.post(
+            f"/api/v1/teacher/videos/{vid_id}/outline-versions/{ver_id}/publications",
+            headers=tea_h,
+        )
+        assert ok_pub.status_code == 200, ok_pub.text
+        after_ok = client.get(f"/api/v1/teacher/videos/{vid_id}/outline-versions", headers=tea_h).json()["data"]
+        assert after_ok["video"]["outline_status"] == "published"
+        assert after_ok["video"]["published_version_id"] == ver_id
+
+        plat_ai_client.upsert_document = _fail_upsert
+        try:
+            rename_res = client.patch(
+                f"/api/v1/teacher/videos/{vid_id}",
+                headers=tea_h,
+                json={"title": "第一讲：更新后标题"},
+            )
+            assert rename_res.status_code == 200, rename_res.text
+            assert rename_res.json()["data"]["title"] == "第一讲：更新后标题"
+        finally:
+            plat_ai_client.upsert_document = orig_upsert
+

@@ -20,7 +20,7 @@ const statusMsg = ref('')
 const TAB_TITLES = {
   outline: '提纲校准与版本',
   resources: '课程与资料管理',
-  questions: '题库审阅与组卷',
+  questions: '题库审阅与管理',
   operations: '答疑与学情分析',
 }
 
@@ -117,7 +117,7 @@ onUnmounted(() => {
         课程与资料
       </button>
       <button type="button" class="tab-pill" :class="{ active: activeTab === 'questions' }" @click="switchTab('questions')">
-        题库与组卷
+        题库与审阅
       </button>
       <button type="button" class="tab-pill" :class="{ active: activeTab === 'operations' }" @click="switchTab('operations')">
         答疑与学情
@@ -173,7 +173,7 @@ onUnmounted(() => {
 
       <div v-else class="empty-state">
         <div class="empty-state-title">请先创建或选择一门课程</div>
-        <p class="empty-state-desc">在「课程与资料」中建立课程后，即可使用题库组卷与学情分析功能。</p>
+        <p class="empty-state-desc">在「课程与资料」中建立课程后，即可使用题库管理与学情分析功能。</p>
         <div class="empty-state-actions">
           <button type="button" class="btn btn-primary" @click="switchTab('resources')">
             前往课程与资料 →

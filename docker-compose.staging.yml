@@ -7,7 +7,7 @@
 services:
   postgres:
     container_name: slp-staging-postgres
-    volumes:
+    volumes: !override
       - staging_postgres_data:/var/lib/postgresql/data
 
   ai-tutor-service:
@@ -17,7 +17,7 @@ services:
       ENABLE_V2_HARNESS: ${ENABLE_V2_HARNESS:-true}
       ENABLE_V2_PERSONALIZATION: ${ENABLE_V2_PERSONALIZATION:-false}
       ENABLE_V2_RSI: ${ENABLE_V2_RSI:-false}
-    volumes:
+    volumes: !override
       - staging_ai_runtime_data:/srv/ai-tutor-service/.ai_runtime_data
 
   platform-backend:
@@ -25,7 +25,7 @@ services:
     environment:
       APP_ENV: staging
       UVICORN_WORKERS: 1
-    volumes:
+    volumes: !override
       - staging_platform_media_data:/srv/storage
 
   platform-frontend:

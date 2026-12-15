@@ -13,6 +13,8 @@ const questions = ref([])
 const loading = ref(false)
 const generating = ref(false)
 const genErrorTip = ref('')
+const manualErrorTip = ref('')
+const qualityErrorTip = ref('')
 
 const showAiGenModal = ref(false)
 
@@ -149,10 +151,43 @@ function openAiGenModal() {
 }
 
 function openManualCreate() {
+  manualErrorTip.value = ''
   if (activeVideoTab.value !== 'all' && activeVideoTab.value !== '__unassigned__') {
     manualForm.value.video_id = activeVideoTab.value
   }
   showManualForm.value = true
+}
+
+function toggleInlineEdit(q) {
+  if (q._expandedEdit) {
+    cancelInlineEdit(q)
+    return
+  }
+  q._editBackup = JSON.stringify({
+    stem: q.stem,
+    knowledge_point: q.knowledge_point,
+    options: q.options,
+    answer: q.answer,
+    explanation: q.explanation,
+  })
+  q._expandedEdit = true
+}
+
+function cancelInlineEdit(q) {
+  if (q._editBackup) {
+    try {
+      const snap = JSON.parse(q._editBackup)
+      q.stem = snap.stem
+      q.knowledge_point = snap.knowledge_point
+      q.options = snap.options
+      q.answer = snap.answer
+      q.explanation = snap.explanation
+    } catch {
+      // ignore
+    }
+    delete q._editBackup
+  }
+  q._expandedEdit = false
 }
 
 function onManualTypeChange() {
@@ -190,6 +225,15 @@ function toggleAnswerKey(targetObj, key) {
 
 async function createManualQuestion() {
   if (!manualForm.value.stem.trim() || creatingManual.value) return
+  manualErrorTip.value = ''
+  const cleanedOptions = manualForm.value.options.map((o) => ({
+    key: o.key,
+    text: String(o.text || '').trim(),
+  }))
+  if (cleanedOptions.some((o) => !o.text)) {
+    manualErrorTip.value = '请填写全部选项的文本内容'
+    return
+  }
   creatingManual.value = true
   try {
     await teacherApi.createQuestion(props.courseId, {
@@ -198,10 +242,9 @@ async function createManualQuestion() {
       knowledge_point: manualForm.value.knowledge_point.trim() || '核心概念',
       difficulty: manualForm.value.difficulty,
       stem: manualForm.value.stem.trim(),
-      options: manualForm.value.options,
+      options: cleanedOptions,
       answer: manualForm.value.answer,
       explanation: manualForm.value.explanation.trim(),
-      review_status: 'approved',
     })
     manualForm.value.stem = ''
     manualForm.value.explanation = ''
@@ -217,7 +260,7 @@ async function createManualQuestion() {
     emit('notify', '手动新增试题已保存并自动采纳入库。')
     await loadQuestions()
   } catch (err) {
-    emit('notify', `新增试题失败：${err.message}`)
+    manualErrorTip.value = `新增试题失败：${err.message}`
   } finally {
     creatingManual.value = false
   }
@@ -301,6 +344,7 @@ async function removeQuestion(q) {
 function openQualityModal(q) {
   qualityTargetQuestion.value = q
   qualityReason.value = ''
+  qualityErrorTip.value = ''
   showQualityModal.value = true
 }
 
@@ -308,6 +352,7 @@ async function submitQuestionQuality() {
   const q = qualityTargetQuestion.value
   const reason = qualityReason.value.trim()
   if (!q || !reason || submittingQuality.value) return
+  qualityErrorTip.value = ''
   submittingQuality.value = true
   try {
     await teacherApi.submitQualityFeedback(props.courseId, {
@@ -323,7 +368,7 @@ async function submitQuestionQuality() {
     showQualityModal.value = false
     emit('notify', '已上报 AI 试题质量问题至评测样本池。')
   } catch (err) {
-    emit('notify', `上报质量问题失败：${err.message}`)
+    qualityErrorTip.value = `上报质量问题失败：${err.message}`
   } finally {
     submittingQuality.value = false
   }
@@ -446,7 +491,7 @@ async function submitQuestionQuality() {
               >
                 淘汰
               </button>
-              <button type="button" class="btn btn-sm btn-outline" @click="q._expandedEdit = !q._expandedEdit">
+              <button type="button" class="btn btn-sm btn-outline" @click="toggleInlineEdit(q)">
                 {{ q._expandedEdit ? '收起编辑' : '编辑' }}
               </button>
               <button type="button" class="btn btn-sm" @click="openQualityModal(q)">
@@ -506,7 +551,7 @@ async function submitQuestionQuality() {
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
               <button type="button" class="btn btn-sm btn-danger" @click="removeQuestion(q)">删除题目</button>
               <div style="display: flex; gap: 6px;">
-                <button type="button" class="btn btn-sm" @click="q._expandedEdit = false">取消</button>
+                <button type="button" class="btn btn-sm" @click="cancelInlineEdit(q)">取消</button>
                 <button type="button" class="btn btn-sm btn-primary" @click="saveOrReviewQuestion(q, null)">保存修改</button>
               </div>
             </div>
@@ -636,6 +681,11 @@ async function submitQuestionQuality() {
 
           <input v-model="manualForm.explanation" class="input" placeholder="答案解析说明..." />
 
+          <div v-if="manualErrorTip" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <span>{{ manualErrorTip }}</span>
+          </div>
+
           <div style="display: flex; justify-content: space-between; align-items: center;">
             <span class="label-text">当前标准答案：{{ manualForm.answer.join(',') }}</span>
             <div style="display: flex; gap: 8px;">
@@ -666,6 +716,10 @@ async function submitQuestionQuality() {
             rows="3"
             placeholder="请描述题目瑕疵（如题干表述歧义、标准答案有误、选项重合度过高等）..."
           ></textarea>
+          <div v-if="qualityErrorTip" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <span>{{ qualityErrorTip }}</span>
+          </div>
           <div style="display: flex; justify-content: flex-end; gap: 8px;">
             <button type="button" class="btn" @click="showQualityModal = false">取消</button>
             <button

@@ -3,8 +3,8 @@
 优先级策略：
 1. `ASR_PROVIDER=dashscope`（默认，或 `auto` 且配置了 DashScope/阿里云百炼 Key）：上传轻量 16kHz 单声道音频至百炼临时空间并调用 `paraformer-v2` 异步识别，获取毫秒级句级时间戳；
 2. `ASR_PROVIDER=openai`（或 `auto` 且配置了非百炼 OpenAI 兼容 Key）：调用 `/audio/transcriptions` (`verbose_json` 秒级时间戳)；
-3. `ASR_PROVIDER=local_whisper`（或未配置外部 API 时回退）：启用本地离线 `faster-whisper` 模型（内置 PyAV 解码器，无需系统安装 ffmpeg.exe，自带 VAD 静音过滤）；
-4. 若视频无音轨或解码异常，优雅降级返回空列表交由上游章节合成器兜底，绝不崩溃。
+3. `ASR_PROVIDER=local_whisper`（或 `auto` 且未配置云端语音 Key）：启用本地 `faster-whisper` 模型（内置 PyAV 解码器，无需系统安装 ffmpeg.exe，自带 VAD 静音过滤）；
+4. 若视频无音轨则返回空列表；若所选云端语音通道未配置 Key 或调用失败，显式报错，不做静默伪造兜底。
 """
 import asyncio
 from dataclasses import dataclass
@@ -108,13 +108,13 @@ class CascadingAsrClient:
             dashscope_key = (settings.dashscope_api_key or settings.openai_api_key).strip()
             is_dashscope_base = "dashscope" in (settings.openai_base_url or "").lower() or "aliyuncs.com" in (settings.openai_base_url or "").lower()
 
-            if mode == "dashscope" and not dashscope_key and not settings.allow_local_fallback:
+            if mode == "dashscope" and not dashscope_key:
                 raise AppError(
                     "AI_API_NOT_CONFIGURED",
                     "语音识别通道已设为阿里云百炼 (DashScope)，但未配置 API Key。",
                     status_code=400,
                 )
-            if mode == "openai" and not settings.openai_api_key.strip() and not settings.allow_local_fallback:
+            if mode == "openai" and not settings.openai_api_key.strip():
                 raise AppError(
                     "AI_API_NOT_CONFIGURED",
                     "语音识别通道已设为 OpenAI，但未配置 OPENAI_API_KEY。",
@@ -134,27 +134,21 @@ class CascadingAsrClient:
                 try:
                     segs = await self._transcribe_via_dashscope(extracted_wav, probed_duration or 300)
                     asr_model_used = self._resolve_dashscope_asr_model()
-                    if segs:
+                    if segs or mode == "dashscope":
                         return AsrResult(
                             segments=segs,
-                            provider_used=f"dashscope_{asr_model_used}",
-                            duration_sec=probed_duration,
-                        )
-                    if mode == "dashscope" and not settings.allow_local_fallback:
-                        return AsrResult(
-                            segments=[],
                             provider_used=f"dashscope_{asr_model_used}",
                             duration_sec=probed_duration,
                             degraded=False,
                         )
                 except Exception as exc:
-                    if mode == "dashscope" and not settings.allow_local_fallback:
+                    if mode == "dashscope":
                         raise AppError(
                             "ASR_PROVIDER_CALL_FAILED",
                             f"调用阿里云百炼语音识别接口失败：{exc}",
                             status_code=502,
                         ) from exc
-                    logger.warning("DashScope ASR failed, falling back to local faster-whisper: %s", exc)
+                    logger.warning("DashScope ASR failed in auto mode, trying next ASR provider: %s", exc)
 
             # 方案 B-1：OpenAI 兼容云端 Whisper API
             use_openai = (
@@ -164,25 +158,23 @@ class CascadingAsrClient:
             if use_openai:
                 try:
                     segs = await self._transcribe_via_openai(extracted_wav)
-                    if segs:
-                        return AsrResult(segments=segs, provider_used="openai_whisper_api", duration_sec=probed_duration)
-                    if mode == "openai" and not settings.allow_local_fallback:
+                    if segs or mode == "openai":
                         return AsrResult(
-                            segments=[],
+                            segments=segs,
                             provider_used="openai_whisper_api",
                             duration_sec=probed_duration,
                             degraded=False,
                         )
                 except Exception as exc:
-                    if mode == "openai" and not settings.allow_local_fallback:
+                    if mode == "openai":
                         raise AppError(
                             "ASR_PROVIDER_CALL_FAILED",
                             f"调用 OpenAI 语音识别接口失败：{exc}",
                             status_code=502,
                         ) from exc
-                    logger.warning("OpenAI ASR failed, falling back to local faster-whisper: %s", exc)
+                    logger.warning("OpenAI ASR failed in auto mode, trying local_whisper: %s", exc)
 
-            # 方案 A：本地离线 Faster-Whisper 语音识别（默认无 API Key 时自动启用）
+            # 方案 A：本地 Faster-Whisper 语音识别（当显式指定 local_whisper 或 auto 且未配置/未命中云端通道）
             segs = await asyncio.to_thread(self._transcribe_via_local_whisper, extracted_wav)
             return AsrResult(
                 segments=segs,
@@ -195,10 +187,7 @@ class CascadingAsrClient:
         except RuntimeError:
             raise
         except Exception as exc:
-            if not settings.allow_local_fallback:
-                raise RuntimeError(f"视频语音识别失败: {exc}") from exc
-            logger.warning("ASR pipeline degraded for %s: %s", media_url, exc)
-            return AsrResult(segments=[], provider_used="asr_fallback", degraded=True)
+            raise RuntimeError(f"视频语音识别失败: {exc}") from exc
         finally:
             for f in (local_media, extracted_wav):
                 try:
@@ -299,14 +288,29 @@ class CascadingAsrClient:
 
             return True, duration_sec
 
+    @staticmethod
+    def _resolve_openai_asr_base_url() -> str:
+        raw = (settings.openai_base_url or "").strip().rstrip("/")
+        if not raw or "dashscope" in raw.lower() or "aliyuncs.com" in raw.lower():
+            return "https://api.openai.com/v1"
+        return raw
+
+    @staticmethod
+    def _resolve_openai_asr_model() -> str:
+        raw = (settings.openai_asr_model or "").strip()
+        if not raw or raw.lower().startswith("paraformer"):
+            return "whisper-1"
+        return raw
+
     async def _transcribe_via_openai(self, wav_path: Path) -> list[dict[str, Any]]:
-        url = f"{settings.openai_base_url.rstrip('/')}/audio/transcriptions"
+        url = f"{self._resolve_openai_asr_base_url()}/audio/transcriptions"
+        asr_model = self._resolve_openai_asr_model()
         async with httpx.AsyncClient(timeout=180.0) as client:
             with wav_path.open("rb") as audio_file:
                 resp = await client.post(
                     url,
                     headers={"Authorization": f"Bearer {settings.openai_api_key}"},
-                    data={"model": settings.openai_asr_model, "response_format": "verbose_json"},
+                    data={"model": asr_model, "response_format": "verbose_json"},
                     files={"file": ("audio.wav", audio_file, "audio/wav")},
                 )
                 resp.raise_for_status()

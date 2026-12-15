@@ -219,19 +219,8 @@ class AiServiceClient:
         except PlatformError:
             raise
         except Exception as exc:
-            logger.warning("AI single chapter regeneration degraded: %s", exc)
-            raw_txt = str(payload.get("transcript_text") or "").strip()
-            snippet = raw_txt[:140] if raw_txt else "依据选定时间段字幕重生成的章节内容提要。"
-            base_title = str(payload.get("current_title") or "重构章节要点").strip()
-            instr = str(payload.get("instruction") or "").strip()
-            return {
-                "title": f"{base_title}（精修）" if not instr else f"{base_title}",
-                "summary": snippet,
-                "start_sec": int(payload.get("start_sec", 0)),
-                "end_sec": int(payload.get("end_sec", 60)),
-                "knowledge_points": payload.get("knowledge_points") or [],
-                "degraded": True,
-            }
+            logger.warning("AI single chapter regeneration failed: %s", exc)
+            raise PlatformError("AI_SERVICE_UNAVAILABLE", f"AI 章节重生成服务暂不可达: {exc}", status_code=502) from exc
 
     async def upsert_document(
         self,
@@ -306,15 +295,8 @@ class AiServiceClient:
         except PlatformError:
             raise
         except Exception as exc:
-            logger.warning("AI tutor reply degraded: %s", exc)
-            return {
-                "answer": "当前 AI 助教计算服务正在繁忙或维护中（已启用降级保护）。您的问题已被自动记录并转交授课教师收件箱，稍后可在对话记录中查看回复。",
-                "confidence": 0.0,
-                "needs_teacher_review": True,
-                "degraded": True,
-                "citations": [],
-                "suggested_followups": ["查看课程置顶精选 FAQ", "先阅读当前视频文字稿"],
-            }
+            logger.warning("AI tutor reply failed: %s", exc)
+            raise PlatformError("AI_SERVICE_UNAVAILABLE", f"AI 助教服务暂不可达: {exc}", status_code=502) from exc
 
     async def stream_tutor_reply(
         self,
@@ -380,17 +362,8 @@ class AiServiceClient:
         except PlatformError:
             raise
         except Exception as exc:
-            logger.warning("AI tutor streaming degraded: %s", exc)
-            fallback = {
-                "answer": "当前 AI 助教计算服务正在繁忙或维护中（已启用降级保护）。您的问题已被自动记录并转交授课教师收件箱，稍后可在对话记录中查看回复。",
-                "confidence": 0.0,
-                "needs_teacher_review": True,
-                "degraded": True,
-                "citations": [],
-                "suggested_followups": ["查看课程置顶精选 FAQ", "先阅读当前视频文字稿"],
-            }
-            yield {"event": "delta", "delta": fallback["answer"]}
-            yield {"event": "done", "data": fallback}
+            logger.warning("AI tutor streaming failed: %s", exc)
+            raise PlatformError("AI_SERVICE_UNAVAILABLE", f"AI 助教服务暂不可达或流式传输中断: {exc}", status_code=502) from exc
 
     async def generate_assessments(
         self,
@@ -413,8 +386,8 @@ class AiServiceClient:
         except PlatformError:
             raise
         except Exception as exc:
-            logger.warning("AI assessment generation degraded: %s", exc)
-            return {"questions": [], "degraded": True}
+            logger.warning("AI assessment generation failed: %s", exc)
+            raise PlatformError("AI_SERVICE_UNAVAILABLE", f"AI 智能出题服务暂不可达: {exc}", status_code=502) from exc
 
     async def generate_recommendations(
         self,

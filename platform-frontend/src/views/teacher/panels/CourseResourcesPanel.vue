@@ -13,6 +13,8 @@ const props = defineProps({
 const emit = defineEmits(['notify', 'refresh-courses', 'switch-outline'])
 
 const errorTip = ref('')
+const settingsErrorTip = ref('')
+const createCourseErrorTip = ref('')
 const categoryOptions = ref([])
 const resourceTab = ref('videos') // videos | docs | roster
 const showCourseSettingsModal = ref(false)
@@ -84,7 +86,13 @@ async function syncSelectedCourseDetails() {
       editCourseForm.value.cover_url = detail.cover_url || editCourseForm.value.cover_url
       if (detail.start_date) editCourseForm.value.start_date = String(detail.start_date).slice(0, 10)
       if (detail.end_date) editCourseForm.value.end_date = String(detail.end_date).slice(0, 10)
-      courseDocuments.value = detail.documents || courseDocuments.value
+      const prevMap = Object.fromEntries((courseDocuments.value || []).map((d) => [d.id, d]))
+      if (Array.isArray(detail.documents)) {
+        courseDocuments.value = detail.documents.map((d) => ({
+          ...d,
+          file_size_mb: d.file_size_mb ?? prevMap[d.id]?.file_size_mb ?? null,
+        }))
+      }
     }
   } catch {
     // 草稿态回退列表自带字段
@@ -96,7 +104,7 @@ onMounted(loadCategories)
 
 async function saveCourseMetadata(overrideStatus = null) {
   if (!props.course?.id || savingCourse.value) return
-  errorTip.value = ''
+  settingsErrorTip.value = ''
   savingCourse.value = true
   try {
     const payload = {
@@ -113,7 +121,7 @@ async function saveCourseMetadata(overrideStatus = null) {
     emit('notify', overrideStatus ? `课程状态已更新为「${formatStatus(payload.status)}」。` : '课程基础信息已保存。')
     emit('refresh-courses')
   } catch (err) {
-    errorTip.value = err.message || '保存课程信息失败'
+    settingsErrorTip.value = err.message || '保存课程信息失败'
   } finally {
     savingCourse.value = false
   }
@@ -122,7 +130,7 @@ async function saveCourseMetadata(overrideStatus = null) {
 async function onPickCover(e) {
   const file = e.target.files?.[0]
   if (!file || !props.course?.id) return
-  errorTip.value = ''
+  settingsErrorTip.value = ''
   uploadingCover.value = true
   coverProgress.value = 0
   try {
@@ -131,7 +139,7 @@ async function onPickCover(e) {
     emit('notify', '课程封面图已上传更新。')
     emit('refresh-courses')
   } catch (err) {
-    errorTip.value = err.message || '课程封面上传失败'
+    settingsErrorTip.value = err.message || '课程封面上传失败'
   } finally {
     uploadingCover.value = false
     coverProgress.value = 0
@@ -179,9 +187,22 @@ async function handleDocSubmit() {
     emit('refresh-courses')
   } catch (err) {
     errorTip.value = err.message || '资料解析上传失败'
+    await syncSelectedCourseDetails()
   } finally {
     uploadingDoc.value = false
     docProgress.value = 0
+  }
+}
+
+async function handleReindexDoc(doc) {
+  errorTip.value = ''
+  try {
+    const res = await teacherApi.reindexDocument(doc.id)
+    doc.index_status = res.index_status || 'ready'
+    emit('notify', `讲义《${doc.title}》检索索引状态已更新（${formatStatus(doc.index_status)}）。`)
+    emit('refresh-courses')
+  } catch (err) {
+    errorTip.value = err.message || '重建讲义索引失败'
   }
 }
 
@@ -247,7 +268,7 @@ async function handleDeleteVideo(v) {
 async function createCourse(submitForReview = true) {
   if (!newCourse.value.title.trim() || creatingCourse.value) return
   creatingCourse.value = true
-  errorTip.value = ''
+  createCourseErrorTip.value = ''
   try {
     const res = await teacherApi.createCourse({ ...newCourse.value, submit_for_review: submitForReview })
     newCourse.value = { title: '', subtitle: '', category: '', description: '', submit_for_review: true }
@@ -255,7 +276,7 @@ async function createCourse(submitForReview = true) {
     emit('notify', submitForReview ? `课程《${res.title}》已创建并提交审核。` : `课程《${res.title}》已存为草稿。`)
     emit('refresh-courses')
   } catch (err) {
-    errorTip.value = err.message || '课程创建失败'
+    createCourseErrorTip.value = err.message || '课程创建失败'
   } finally {
     creatingCourse.value = false
   }
@@ -307,7 +328,7 @@ async function handleDeleteCourse() {
   ) {
     return
   }
-  errorTip.value = ''
+  settingsErrorTip.value = ''
   try {
     const title = props.course.title
     await teacherApi.deleteCourse(props.course.id)
@@ -315,7 +336,7 @@ async function handleDeleteCourse() {
     emit('notify', `课程《${title}》已删除。`)
     emit('refresh-courses')
   } catch (err) {
-    errorTip.value = err.message || '删除课程失败'
+    settingsErrorTip.value = err.message || '删除课程失败'
   }
 }
 </script>
@@ -350,14 +371,14 @@ async function handleDeleteCourse() {
             v-if="course"
             type="button"
             class="btn btn-outline btn-sm"
-            @click="showCourseSettingsModal = true"
+            @click="settingsErrorTip = ''; showCourseSettingsModal = true"
           >
             课程设置与状态
           </button>
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            @click="showCreateCourseModal = true"
+            @click="createCourseErrorTip = ''; showCreateCourseModal = true"
           >
             + 开设新课程
           </button>
@@ -573,6 +594,14 @@ async function handleDeleteCourse() {
                   <td>
                     <div style="display: flex; gap: 8px; align-items: center;">
                       <a v-if="doc.file_url" :href="doc.file_url" target="_blank" rel="noopener" style="font-size: 12px;">预览/下载</a>
+                      <button
+                        v-if="doc.index_status === 'stale'"
+                        type="button"
+                        class="btn btn-sm btn-outline"
+                        @click="handleReindexDoc(doc)"
+                      >
+                        重建索引
+                      </button>
                       <button type="button" class="btn btn-sm btn-danger" @click="handleDeleteDoc(doc)">删除讲义</button>
                     </div>
                   </td>
@@ -644,6 +673,11 @@ async function handleDeleteCourse() {
             <img v-if="editCourseForm.cover_url" :src="editCourseForm.cover_url" alt="课程封面预览" class="cover-preview-img" />
           </div>
 
+          <div v-if="settingsErrorTip" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <span>{{ settingsErrorTip }}</span>
+          </div>
+
           <div class="lifecycle-bar">
             <button type="button" class="btn btn-primary btn-sm" :disabled="savingCourse" @click="saveCourseMetadata(null)">保存课程信息</button>
             <button type="button" class="btn btn-outline btn-sm" :disabled="savingCourse" @click="saveCourseMetadata('draft')">存为草稿</button>
@@ -669,6 +703,10 @@ async function handleDeleteCourse() {
           <input v-model="newCourse.subtitle" class="input" placeholder="副标题或适用年级专业" />
           <input v-model="newCourse.category" list="teacher-cat-list" class="input" placeholder="学科分类" />
           <textarea v-model="newCourse.description" class="textarea" rows="3" placeholder="课程简介与教学目标..."></textarea>
+          <div v-if="createCourseErrorTip" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <span>{{ createCourseErrorTip }}</span>
+          </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end;">
             <button type="button" class="btn btn-outline" :disabled="creatingCourse || !newCourse.title.trim()" @click="createCourse(false)">
               创建并存为草稿

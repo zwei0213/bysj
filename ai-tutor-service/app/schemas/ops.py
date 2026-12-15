@@ -26,7 +26,7 @@ class FeedbackSampleDTO(BaseModel):
 
 
 class RuntimeConfigPatchDTO(BaseModel):
-    active_provider: Literal["local", "openai", "gemini"] | None = None
+    active_provider: Literal["openai", "gemini"] | None = None
     confidence_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
     feature_flags: dict[str, bool] | None = None
     safety_filter: dict[str, Any] | None = None

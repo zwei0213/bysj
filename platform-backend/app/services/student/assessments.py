@@ -1,5 +1,6 @@
 """学生测验评估域：随堂自测/错题重练/诊断练习、判分、错题本与仪表盘推荐。"""
 
+import logging
 import threading
 from typing import Any
 import uuid
@@ -12,7 +13,9 @@ from app.core.enums import CourseStatus, OutlineStatus, QuestionReviewStatus, Qu
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import Course, Enrollment, LearningEvent, OutlineVersion, QuestionBankItem, QuizSession, TutorMessage, User, VideoResource, WrongQuestionRecord
 
-from app.services.student.study import touch_user_study_streak
+from app.services.student.study import ensure_course_learning_access, touch_user_study_streak
+
+logger = logging.getLogger(__name__)
 
 _QUIZ_LOCK_GUARD = threading.Lock()
 _QUIZ_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
@@ -112,8 +115,13 @@ async def start_student_quiz_session(
     course = db.get(Course, course_id)
     if not course:
         raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
-    if user.role != UserRole.ADMIN and course.teacher_id != user.id and course.status != CourseStatus.PUBLISHED:
-        raise PlatformError("COURSE_NOT_PUBLISHED", "该课程尚未发布，暂不可参加测验", status_code=403)
+    ensure_course_learning_access(
+        db,
+        course=course,
+        user=user,
+        not_published_msg="该课程尚未发布，暂不可参加测验",
+        not_enrolled_msg="您尚未选修该课程，请先选修后再参加测验",
+    )
 
     questions_snapshot: list[dict[str, Any]] = []
     title = "课程章节自测"
@@ -161,7 +169,7 @@ async def start_student_quiz_session(
             {
                 "course_id": course_id,
                 "mode": "personalized_diagnostic",
-                "scope": {"count": count, "difficulty": "mixed"},
+                "scope": {"count": min(20, count), "difficulty": "mixed"},
                 "learner_profile": learner_profile,
             },
             request_id=request_id,
@@ -198,7 +206,12 @@ async def start_student_quiz_session(
                 and (q.video_id == resolved_vid or (q.chapter_id and q.chapter_id in vid_chapter_ids))
                 and q not in exact_ch
             ]
-            selected_q = (exact_ch + same_video)[:count]
+            course_general = [
+                q
+                for q in bank_q
+                if not q.video_id and not q.chapter_id and q not in exact_ch and q not in same_video
+            ]
+            selected_q = (exact_ch + same_video + course_general)[:count]
         else:
             selected_q = list(bank_q)[:count]
 
@@ -208,7 +221,7 @@ async def start_student_quiz_session(
         if len(questions_snapshot) < count:
             scope_payload: dict[str, Any] = {
                 "chapter_ids": [chapter_id] if chapter_id else list(vid_chapter_ids),
-                "count": count - len(questions_snapshot),
+                "count": min(20, count - len(questions_snapshot)),
             }
             if resolved_vid:
                 scope_payload["video_id"] = resolved_vid
@@ -218,17 +231,27 @@ async def start_student_quiz_session(
                     scope_payload["reference_context"] = ref_context
             if ch_title:
                 scope_payload["knowledge_points"] = [ch_title]
-            ai_res = await ai_client.generate_assessments(
-                {
-                    "course_id": course_id,
-                    "mode": "chapter_practice",
-                    "scope": scope_payload,
-                },
-                request_id=request_id,
-                caller_role=user.role,
-                caller_id=user.id,
-            )
-            questions_snapshot.extend(_assign_question_ids(ai_res.get("questions", [])))
+            try:
+                ai_res = await ai_client.generate_assessments(
+                    {
+                        "course_id": course_id,
+                        "mode": "chapter_practice",
+                        "scope": scope_payload,
+                    },
+                    request_id=request_id,
+                    caller_role=user.role,
+                    caller_id=user.id,
+                )
+                questions_snapshot.extend(_assign_question_ids(ai_res.get("questions", [])))
+            except PlatformError as exc:
+                if not questions_snapshot:
+                    raise
+                logger.warning(
+                    "AI supplementary question generation skipped (%s: %s); proceeding with %d approved bank question(s).",
+                    exc.code,
+                    exc.message,
+                    len(questions_snapshot),
+                )
 
     if not questions_snapshot:
         raise PlatformError("NO_QUESTIONS_AVAILABLE", "当前暂无可用试题，请稍后再试", status_code=400)
@@ -245,6 +268,10 @@ async def start_student_quiz_session(
     return session
 
 
+def _matches_wrong_question(snap: dict[str, Any], qid: str, q_stem: str | None) -> bool:
+    return bool((snap.get("id") and snap.get("id") == qid) or (q_stem and snap.get("stem") == q_stem))
+
+
 def submit_student_quiz_session(
     db: Session,
     *,
@@ -257,6 +284,15 @@ def submit_student_quiz_session(
         session = db.get(QuizSession, session_id)
         if not session or session.user_id != user.id:
             raise PlatformError("QUIZ_SESSION_NOT_FOUND", "测验场次不存在", status_code=404)
+        course = db.get(Course, session.course_id)
+        if course:
+            ensure_course_learning_access(
+                db,
+                course=course,
+                user=user,
+                not_published_msg="该课程尚未发布，暂不可提交测验",
+                not_enrolled_msg="您尚未选修该课程，暂不可提交测验",
+            )
         db.refresh(session)
         if session.status == QuizSessionStatus.SUBMITTED:
             return session
@@ -269,14 +305,27 @@ def submit_student_quiz_session(
 
         for q in questions:
             qid = q["id"]
+            q_stem = q.get("stem")
             std_ans = sorted(str(x).upper() for x in (q.get("answer") or []))
             user_ans = sorted(str(x).upper() for x in (answers.get(qid) or []))
             is_correct = std_ans == user_ans
             if is_correct:
                 earned += per_score
+                wrong_candidates = list(
+                    db.scalars(
+                        select(WrongQuestionRecord).where(
+                            WrongQuestionRecord.user_id == user.id,
+                            WrongQuestionRecord.course_id == session.course_id,
+                            WrongQuestionRecord.is_mastered.is_(False),
+                        )
+                    ).all()
+                )
+                for cand in wrong_candidates:
+                    if _matches_wrong_question(cand.question_snapshot_json or {}, qid, q_stem):
+                        cand.is_mastered = True
+                        cand.updated_at = utc_now_iso()
             else:
                 kp = q.get("knowledge_point", "核心概念")
-                q_stem = q.get("stem")
                 candidates = list(
                     db.scalars(
                         select(WrongQuestionRecord).where(
@@ -291,8 +340,7 @@ def submit_student_quiz_session(
                 )
                 matched_wrong: WrongQuestionRecord | None = None
                 for cand in candidates:
-                    snap = cand.question_snapshot_json or {}
-                    if (snap.get("id") and snap.get("id") == qid) or (q_stem and snap.get("stem") == q_stem):
+                    if _matches_wrong_question(cand.question_snapshot_json or {}, qid, q_stem):
                         matched_wrong = cand
                         break
                 if matched_wrong is not None:
@@ -459,11 +507,6 @@ async def build_student_dashboard(
     weak_points = list({w.knowledge_point for w in wrongs})
 
     enrolled_course_ids = [e.course_id for e in enrollments]
-    if not enrolled_course_ids:
-        pub_courses = db.scalars(
-            select(Course.id).where(Course.status == "published").limit(3)
-        ).all()
-        enrolled_course_ids = list(pub_courses)
 
     published_videos = (
         list(

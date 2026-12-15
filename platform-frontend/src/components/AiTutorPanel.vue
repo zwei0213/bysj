@@ -201,6 +201,7 @@ async function sendQuestion(customText = null, quickAction = null) {
   )
 
   const isNewThread = !activeThreadId.value
+  const sendThreadSeq = threadSelectSeq
   abortActiveStream()
   const controller = new AbortController()
   streamController = controller
@@ -235,7 +236,7 @@ async function sendQuestion(customText = null, quickAction = null) {
   } catch (streamErr) {
     messages.value = messages.value.filter((m) => m.id !== tempUserId && m.id !== tempAsstId)
     if (streamErr?.name === 'AbortError') {
-      if (isNewThread) activeThreadId.value = ''
+      if (isNewThread && sendThreadSeq === threadSelectSeq) activeThreadId.value = ''
       return
     }
 
@@ -247,6 +248,7 @@ async function sendQuestion(customText = null, quickAction = null) {
 
     if (!canFallbackToSync) {
       if (isNewThread) activeThreadId.value = ''
+      if (!customText && !questionInput.value.trim()) questionInput.value = q
       errorTip.value = streamErr.message || '智能助教响应失败，请稍后重试'
     } else {
       // 仅当 SSE 端点本身不受支持或在流开始前传输失败时降级至标准同步问答接口
@@ -264,6 +266,7 @@ async function sendQuestion(customText = null, quickAction = null) {
         }
       } catch (err) {
         if (isNewThread) activeThreadId.value = ''
+        if (!customText && !questionInput.value.trim()) questionInput.value = q
         errorTip.value = err.message || streamErr.message || '智能助教响应失败，请稍后重试'
       }
     }
@@ -319,7 +322,9 @@ async function submitReport(msg) {
 async function focusWithPrompt(prefill = '') {
   viewMode.value = 'chat'
   attachVideoCtx.value = true
-  if (prefill) questionInput.value = prefill
+  if (prefill && (!questionInput.value.trim() || questionInput.value.startsWith('我在阅读「'))) {
+    questionInput.value = prefill
+  }
   await nextTick()
   inputEl.value?.focus()
 }
@@ -506,7 +511,7 @@ defineExpose({ focusWithPrompt })
             >
               <template v-if="m.is_blocked || m.status === 'blocked'">已屏蔽</template>
               <template v-else>
-                {{ m.needs_teacher_review ? '已转交教师收件箱' : `置信度 ${Math.round((m.confidence || 0.85) * 100)}%` }}
+                {{ m.needs_teacher_review ? '已转交教师收件箱' : `置信度 ${Math.round((m.confidence ?? 0.85) * 100)}%` }}
               </template>
             </span>
           </div>

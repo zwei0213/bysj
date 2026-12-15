@@ -16,6 +16,7 @@ const cleaningExpired = ref(false)
 // 驳回课程弹窗
 const rejectTarget = ref(null)
 const rejectNote = ref('')
+const rejectCourseError = ref('')
 
 // 展开课程下视频与讲义合规审查
 const expandedCourseId = ref('')
@@ -102,7 +103,7 @@ async function governCourse(course, patch) {
 async function confirmRejectCourse() {
   if (!rejectTarget.value) return
   const reason = rejectNote.value.trim() || '课程章节提纲或讲义尚未完备，请补充后重新提交审核'
-  errorTip.value = ''
+  rejectCourseError.value = ''
   try {
     await adminApi.patchCourseGovernance(rejectTarget.value.id, {
       status: 'rejected',
@@ -113,7 +114,7 @@ async function confirmRejectCourse() {
     rejectNote.value = ''
     emit('refresh')
   } catch (err) {
-    errorTip.value = err.message
+    rejectCourseError.value = err.message || '驳回课程失败'
   }
 }
 
@@ -345,7 +346,7 @@ async function removeCategory(cat) {
                       v-if="c.status === 'pending_review'"
                       type="button"
                       class="btn btn-sm btn-danger"
-                      @click="rejectTarget = c; rejectNote = ''"
+                      @click="rejectCourseError = ''; rejectTarget = c; rejectNote = ''"
                     >
                       驳回
                     </button>
@@ -551,6 +552,10 @@ async function removeCategory(cat) {
         <div style="display: flex; flex-direction: column; gap: 10px;">
           <label class="label-text">审核驳回意见（将通过系统通知发送给授课教师）</label>
           <textarea v-model="rejectNote" class="textarea" rows="3" placeholder="请说明需要补充的章节提纲或合规修改点..."></textarea>
+          <div v-if="rejectCourseError" class="callout callout-danger" role="alert">
+            <span class="callout-icon" aria-hidden="true">!</span>
+            <span>{{ rejectCourseError }}</span>
+          </div>
           <div style="display: flex; justify-content: flex-end; gap: 8px;">
             <button type="button" class="btn" @click="rejectTarget = null">取消</button>
             <button type="button" class="btn btn-primary" @click="confirmRejectCourse">确认驳回</button>
@@ -596,8 +601,9 @@ async function removeCategory(cat) {
         >
           当前浏览器不支持视频播放，请升级浏览器或下载原文件查看。
         </video>
-        <div v-if="previewVideoError" class="callout callout-error" style="margin-top: 8px;">
-          {{ previewVideoError }}
+        <div v-if="previewVideoError" class="callout callout-danger" style="margin-top: 8px;">
+          <span class="callout-icon" aria-hidden="true">!</span>
+          <span>{{ previewVideoError }}</span>
         </div>
 
         <div v-if="previewVideo.chapters?.length" class="preview-chapters">

@@ -28,7 +28,6 @@ services:
       AI_OPS_KEY: ${AI_OPS_KEY:?请先运行 python scripts/init-prod-env.py 生成 AI_OPS_KEY}
       WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:?请先运行 python scripts/init-prod-env.py 生成 WEBHOOK_SIGNING_SECRET}
       AI_PROVIDER: ${AI_PROVIDER:-openai}
-      ALLOW_LOCAL_FALLBACK: ${ALLOW_LOCAL_FALLBACK:-false}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-qwen-plus}

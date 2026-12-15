@@ -1,9 +1,8 @@
 """
 基于开源统一网关库 `litellm` 的大模型调用适配层：
-- 默认 `local` 模式：零外部依赖，离线可跑通全部功能与基准测试；
-- `openai`（兼容 OpenAI / DeepSeek / 通义千问 / vLLM / Ollama）与 `gemini` 统一走 `litellm.acompletion`，
+- `openai`（兼容 OpenAI / 阿里云百炼 DashScope / DeepSeek / 通义千问 / vLLM）与 `gemini` 统一走 `litellm.acompletion`，
   自动获得重试、真实 Token 统计、多模型路由与原生流式 (`stream_text`) 能力；
-- 远端异常时记录告警并优雅回退至本地确定性生成 (`degraded=True`)。
+- 未配置 API Key 或上游异常时显式抛出 `AppError`，不做本地静默兜底。
 """
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -62,10 +61,10 @@ class LlmProviderClient:
         return self._resolve_litellm_params() is not None
 
     def ensure_api_configured(self) -> None:
-        if not self.is_api_configured() and not settings.allow_local_fallback:
+        if not self.is_api_configured():
             raise AppError(
                 "AI_API_NOT_CONFIGURED",
-                "未配置大模型 API Key：请在管理后台「AI 质量与策略 -> 模型推理通道、接口密钥与运行策略配置」或 .env 中填写 API Key。",
+                "未配置大模型 API Key：请在管理后台「模型与安全设置 -> 模型推理通道、网关与密钥」或 .env 中填写 API Key。",
                 status_code=400,
             )
 
@@ -74,22 +73,12 @@ class LlmProviderClient:
         system_prompt: str,
         user_prompt: str,
         *,
-        fallback_text: str,
         temperature: float = 0.3,
     ) -> LlmCallResult:
         est_prompt_tokens = max(12, (len(system_prompt) + len(user_prompt)) // 2)
         self.ensure_api_configured()
         resolved = self._resolve_litellm_params()
-        if not resolved:
-            return LlmCallResult(
-                content=fallback_text,
-                provider="local",
-                model="local-hybrid-v1",
-                prompt_tokens=est_prompt_tokens,
-                completion_tokens=max(10, len(fallback_text) // 2),
-                degraded=False,
-            )
-
+        assert resolved is not None
         provider_name, call_kwargs = resolved
         try:
             import litellm
@@ -104,22 +93,13 @@ class LlmProviderClient:
                 **call_kwargs,
             )
             if not getattr(resp, "choices", None):
-                if not settings.allow_local_fallback:
-                    raise AppError(
-                        "AI_PROVIDER_EMPTY_RESPONSE",
-                        f"大模型 API ({provider_name}) 未返回候选结果，请检查模型或安全过滤策略。",
-                        status_code=502,
-                    )
-                return LlmCallResult(
-                    content=fallback_text,
-                    provider="local-fallback",
-                    model="local-deterministic-v1",
-                    prompt_tokens=est_prompt_tokens,
-                    completion_tokens=max(10, len(fallback_text) // 2),
-                    degraded=True,
+                raise AppError(
+                    "AI_PROVIDER_EMPTY_RESPONSE",
+                    f"大模型 API ({provider_name}) 未返回候选结果，请检查模型或安全过滤策略。",
+                    status_code=502,
                 )
             text = (getattr(resp.choices[0].message, "content", None) or "").strip()
-            if not text and not settings.allow_local_fallback:
+            if not text:
                 raise AppError(
                     "AI_PROVIDER_EMPTY_RESPONSE",
                     f"大模型 API ({provider_name}) 返回空内容，请检查模型名称与接口配置。",
@@ -129,53 +109,38 @@ class LlmProviderClient:
             p_toks = getattr(usage, "prompt_tokens", None) or est_prompt_tokens
             c_toks = getattr(usage, "completion_tokens", None) or max(10, len(text) // 2)
             return LlmCallResult(
-                content=text or fallback_text,
+                content=text,
                 provider=provider_name,
                 model=call_kwargs["model"],
                 prompt_tokens=int(p_toks),
                 completion_tokens=int(c_toks),
-                degraded=not bool(text),
+                degraded=False,
             )
         except AppError:
             raise
         except Exception as exc:
-            if not settings.allow_local_fallback:
-                raise AppError(
-                    "AI_PROVIDER_CALL_FAILED",
-                    f"调用大模型 API ({provider_name}) 失败：{exc}",
-                    status_code=502,
-                ) from exc
-            logger.warning("LLM provider '%s' failed, degraded to local fallback: %s", provider_name, exc)
-            return LlmCallResult(
-                content=fallback_text,
-                provider="local-fallback",
-                model="local-deterministic-v1",
-                prompt_tokens=est_prompt_tokens,
-                completion_tokens=max(10, len(fallback_text) // 2),
-                degraded=True,
-            )
+            raise AppError(
+                "AI_PROVIDER_CALL_FAILED",
+                f"调用大模型 API ({provider_name}) 失败：{exc}",
+                status_code=502,
+            ) from exc
 
     async def stream_text(
         self,
         system_prompt: str,
         user_prompt: str,
         *,
-        fallback_text: str,
         temperature: float = 0.3,
         state_out: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
         """流式生成文本切片（供 SSE 实时打字机问答使用）。"""
         self.ensure_api_configured()
         resolved = self._resolve_litellm_params()
-        if not resolved:
-            if state_out is not None:
-                state_out.update({"provider": "local", "degraded": False})
-            yield fallback_text
-            return
-
+        assert resolved is not None
         provider_name, call_kwargs = resolved
         if state_out is not None:
             state_out.update({"provider": f"{provider_name}-stream", "degraded": False})
+        emitted = False
         try:
             import litellm
 
@@ -188,63 +153,41 @@ class LlmProviderClient:
                 stream=True,
                 **call_kwargs,
             )
-            emitted = False
             async for chunk in stream:
                 delta = getattr(chunk.choices[0].delta, "content", None) if chunk.choices else None
                 if delta:
                     emitted = True
                     yield delta
             if not emitted:
-                if not settings.allow_local_fallback:
-                    raise AppError(
-                        "AI_PROVIDER_EMPTY_RESPONSE",
-                        f"大模型流式 API ({provider_name}) 未返回有效文本。",
-                        status_code=502,
-                    )
-                if state_out is not None:
-                    state_out.update({"provider": f"{provider_name}-fallback", "degraded": True})
-                yield fallback_text
+                raise AppError(
+                    "AI_PROVIDER_EMPTY_RESPONSE",
+                    f"大模型流式 API ({provider_name}) 未返回有效文本。",
+                    status_code=502,
+                )
         except AppError:
             raise
         except Exception as exc:
-            if not settings.allow_local_fallback:
-                raise AppError(
-                    "AI_PROVIDER_CALL_FAILED",
-                    f"调用大模型流式 API ({provider_name}) 失败：{exc}",
-                    status_code=502,
-                ) from exc
-            logger.warning("LLM streaming '%s' failed, degraded to fallback: %s", provider_name, exc)
-            if state_out is not None:
-                state_out.update({"provider": f"{provider_name}-fallback", "degraded": True})
-            if emitted:
-                yield "\n\n[提示：流式传输暂时中断，以上为已接收的回答内容]"
-            else:
-                yield fallback_text
+            raise AppError(
+                "AI_PROVIDER_CALL_FAILED",
+                f"调用大模型流式 API ({provider_name}) 失败：{exc}",
+                status_code=502,
+            ) from exc
 
     async def complete_json(
         self,
         system_prompt: str,
         user_prompt: str,
-        *,
-        fallback_obj: Any,
     ) -> tuple[Any, LlmCallResult]:
-        fallback_str = json.dumps(fallback_obj, ensure_ascii=False)
-        res = await self.complete_text(system_prompt, user_prompt, fallback_text=fallback_str)
-        if res.provider == "local":
-            return fallback_obj, res
+        res = await self.complete_text(system_prompt, user_prompt)
         try:
             cleaned = _CODE_FENCE_RE.sub("", res.content.strip()).strip()
             return json.loads(cleaned), res
         except Exception as exc:
-            if not settings.allow_local_fallback:
-                raise AppError(
-                    "AI_PROVIDER_INVALID_JSON",
-                    f"大模型返回内容未能解析为结构化 JSON：{exc}",
-                    status_code=502,
-                ) from exc
-            logger.warning("Failed to parse JSON from LLM response, using fallback: %s", exc)
-            res.degraded = True
-            return fallback_obj, res
+            raise AppError(
+                "AI_PROVIDER_INVALID_JSON",
+                f"大模型返回内容未能解析为结构化 JSON：{exc}",
+                status_code=502,
+            ) from exc
 
     async def extract_ocr_markdown(
         self,
@@ -301,7 +244,7 @@ class LlmProviderClient:
                 degraded=not bool(text),
             )
         except Exception as exc:
-            logger.warning("Cloud OCR model '%s' failed, caller will fall back to local OCR: %s", ocr_model, exc)
+            logger.warning("Cloud OCR model '%s' failed: %s", ocr_model, exc)
             return None
 
 

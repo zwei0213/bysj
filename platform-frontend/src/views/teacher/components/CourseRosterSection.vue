@@ -121,20 +121,22 @@ async function handleImportRoster() {
         group_name: importGroupName.value.trim(),
       })
       selectedRosterFile.value = null
-      emit('notify', `班级名单导入完成（新增/关联 ${res?.enrolled_count ?? res?.created_count ?? '若干'} 人）。`)
+      const pwdTip = res?.created_accounts_count > 0 ? `（新建学生账号默认密码：${res.default_password || '12345678'}）` : ''
+      emit('notify', `班级名单导入完成（新增/关联 ${res?.enrolled_count ?? res?.created_count ?? '若干'} 人）${pwdTip}。`)
     } else {
       const raw = rosterBatchText.value.trim()
       if (!raw) {
         emit('error', '请输入学生账号列表（每行输入一个学生账号或学号，也可用逗号分隔）')
         return
       }
-      await teacherApi.batchAddCourseStudents(props.course.id, {
+      const res = await teacherApi.batchAddCourseStudents(props.course.id, {
         csv_text: raw,
         class_id: importClassId.value || null,
         group_name: importGroupName.value.trim() || null,
       })
       rosterBatchText.value = ''
-      emit('notify', '批量添加选课学员完成。')
+      const pwdTip = res?.created_accounts_count > 0 ? `（新建学生账号默认密码：${res.default_password || '12345678'}）` : ''
+      emit('notify', `批量添加选课学员完成${pwdTip}。`)
     }
     await loadCourseStudents()
   } catch (err) {
@@ -221,7 +223,7 @@ async function removeStudentEnrollment(stu) {
       </div>
 
       <div v-if="rosterImportMode === 'file'" class="file-row">
-        <label class="label-text">支持上传电子表格文件（包含“学号/账号、姓名、学习小组、邮箱”等列）</label>
+        <label class="label-text">支持上传电子表格文件（包含“学号/账号、姓名、学习小组、邮箱、初始密码”等列；未提供密码的新学生默认密码为 12345678）</label>
         <input type="file" accept=".xlsx,.csv" @change="onPickRosterFile" />
       </div>
       <textarea
@@ -229,7 +231,7 @@ async function removeStudentEnrollment(stu) {
         v-model="rosterBatchText"
         class="textarea"
         rows="2"
-        placeholder="每行输入一个学生账号或学号"
+        placeholder="每行输入一个学生账号或学号（新建学生账号默认密码为 12345678）"
       ></textarea>
 
       <div>

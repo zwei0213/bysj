@@ -118,6 +118,28 @@ def _make_real_mp4_bytes(duration_sec: int = 4) -> bytes:
     return buf.getvalue()
 
 
+def _make_silent_mp4_bytes(duration_sec: int = 3) -> bytes:
+    """使用 PyAV 在内存合成纯画面无音轨的合法 .mp4 文件。"""
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as container:
+        v_stream = container.add_stream("mpeg4", rate=10)
+        v_stream.width = 320
+        v_stream.height = 180
+        v_stream.pix_fmt = "yuv420p"
+
+        for frame_idx in range(duration_sec * 10):
+            img = np.zeros((180, 320, 3), dtype=np.uint8)
+            img[:, :, 1] = (frame_idx * 7) % 255
+            v_frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for packet in v_stream.encode(v_frame):
+                container.mux(packet)
+
+        for packet in v_stream.encode(None):
+            container.mux(packet)
+
+    return buf.getvalue()
+
+
 def _setup_apps(tmp_path: Path):
     for mod_name in list(sys.modules.keys()):
         if mod_name == "app" or mod_name.startswith("app."):
@@ -133,10 +155,9 @@ def _setup_apps(tmp_path: Path):
     ai_cfg.settings.ai_service_key = PROD_SVC_KEY
     ai_cfg.settings.ai_ops_key = PROD_OPS_KEY
     ai_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
-    ai_cfg.settings.ai_provider = "local"
-    ai_cfg.settings.openai_api_key = ""
+    ai_cfg.settings.ai_provider = "openai"
+    ai_cfg.settings.openai_api_key = "sk-test-offline-mock-key"
     ai_cfg.settings.gemini_api_key = ""
-    ai_cfg.settings.allow_local_fallback = True
     ai_cfg.settings.data_dir = str(tmp_path / "ai_data")
 
     ai_asr_mod = importlib.import_module("app.providers.asr_provider")
@@ -165,6 +186,7 @@ def _setup_apps(tmp_path: Path):
     plat_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
     plat_cfg.settings.bootstrap_admin_username = "admin"
     plat_cfg.settings.bootstrap_admin_password = ADMIN_PWD
+    plat_cfg.settings.platform_callback_url = ""
 
     plat_main = importlib.import_module("app.main")
     plat_client_mod = importlib.import_module("app.clients.ai_service_client")
@@ -337,3 +359,27 @@ def test_real_pdf_docx_mp4_upload_and_http206_range_streaming(tmp_path: Path):
         play_data = play.json()["data"]
         assert play_data["media_url"] == v_res["media_url"]
         assert len(play_data["transcript_segments"]) == 2
+
+        # 4. 上传无音轨纯画面 .mp4（无字幕、无语音）应允许生成基础章节占位草稿并支持发布播放
+        silent_mp4 = _make_silent_mp4_bytes(duration_sec=3)
+        up_silent = client.post(
+            f"/api/v1/teacher/courses/{course_id}/video-uploads",
+            headers=tea_h,
+            data={"title": "第 5 讲：无音轨演示录屏", "run_inline": "true"},
+            files={"video_file": ("silent_demo.mp4", silent_mp4, "video/mp4")},
+        )
+        assert up_silent.status_code == 202, up_silent.text
+        silent_res = up_silent.json()["data"]
+        assert silent_res["outline_status"] == "draft_review"
+        silent_vid = silent_res["video_id"]
+        silent_vers = client.get(f"/api/v1/teacher/videos/{silent_vid}/outline-versions", headers=tea_h).json()["data"]["versions"]
+        assert len(silent_vers) >= 1
+        assert len(silent_vers[0]["chapters"]) == 1
+        pub_silent = client.post(
+            f"/api/v1/teacher/videos/{silent_vid}/outline-versions/{silent_vers[0]['id']}/publications",
+            headers=tea_h,
+        )
+        assert pub_silent.status_code == 200, pub_silent.text
+        play_silent = client.get(f"/api/v1/videos/{silent_vid}/playback", headers=stu_h)
+        assert play_silent.status_code == 200
+        assert len(play_silent.json()["data"]["chapters"]) == 1

@@ -38,7 +38,7 @@
 
 | 修改诉求 | 责任团队 | 只需修改的文件位置 | 是否影响对方团队 |
 | :--- | :--- | :--- | :--- |
-| 替换本地模型为 DeepSeek / Qwen / OpenAI / Gemini | AI 团队 | 修改 `ai-tutor-service/.env` 中的 `AI_PROVIDER` 与 `API_KEY`（逻辑位于 `ai-tutor-service/app/providers/llm_provider.py`） | **完全不影响**工程团队 |
+| 替换云端大模型为 DeepSeek / Qwen / OpenAI / Gemini | AI 团队 | 修改 `ai-tutor-service/.env` 中的 `AI_PROVIDER` 与 `API_KEY`（逻辑位于 `ai-tutor-service/app/providers/llm_provider.py`） | **完全不影响**工程团队 |
 | 将内置混合检索替换为 Qdrant / pgvector | AI 团队 | 替换或扩展 `ai-tutor-service/app/services/vector_store.py` 同名方法 | **完全不影响**工程团队 |
 | 开发 V2 方向 B（深度个性化引擎）或方向 C（RSI 智能体） | AI 团队 | 在 `ai-tutor-service/app/strategies/` 新建 `v2_*` 目录实现 `interfaces.py` 协议，并在 `registry.py` 绑定 `feature_flags` | **完全不影响**工程团队 |
 | 将业务库从 SQLite 切换到生产 PostgreSQL | 工程团队 | 修改 `platform-backend/.env` 中 `DATABASE_URL=postgresql+psycopg://...` | **完全不影响** AI 团队 |
@@ -56,4 +56,4 @@
 | **视频章节切分与时间戳对齐** | 输入长讲稿与时间戳字幕流，检验章节起止秒数单调性、全覆盖率及标题可读性 | 时间轴边界单调完整率 **100%**；自动转写切片全部精确挂载秒级 `start_sec` | 默认进入 `draft_review` 状态，经教师校准台拆分/合并/微调发布后才对学生可见 |
 | **课程级 RAG 问答命中与溯源** | 课内核心概念提问（缩放点积注意力、PagedAttention、教师回流投机采样等） | 课内知识点召回与引用附带率 **100%**，视频出处精确到秒级时间锚点 | 支持“通俗讲一遍”“举个例子”快捷重述指令 |
 | **超纲拒答与教师收件箱流转** | 注入完全无关学科难题（如量子色动力学重整化、未入库前沿论文细节） | 超纲识别拦截并触发 `needs_teacher_review=True` 准确率 **100%** | 自动进入教师未解答收件箱；教师作答一键回流知识库后二次提问命中率达 **100%** |
-| **结构化试题与薄弱点组题** | 单选/多选/判断混合生成及传入学生错题历史后的靶向组题 | JSON Schema 合法率 **100%**；薄弱知识点靶向覆盖率 **100%** | 教师端生成题默认 `pending_review`，逐题审核采纳后方可组卷 |
+| **结构化试题与薄弱点练习** | 单选/多选/判断混合生成及传入学生错题历史后的靶向练习 | JSON Schema 合法率 **100%**；薄弱知识点靶向覆盖率 **100%** | 教师端生成题默认 `pending_review`，逐题审核采纳后纳入题库 |

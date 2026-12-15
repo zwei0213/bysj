@@ -27,9 +27,35 @@ from app.core.config import settings
 from app.core.enums import IndexStatus
 from app.core.schemas import utc_now_iso
 from app.core.text_utils import tokenize_mixed
-from app.providers.embedding_provider import LOCAL_EMBEDDING_DIM, embedding_client
+from app.providers.embedding_provider import embedding_client
+
+_DEFAULT_EMBEDDING_DIM = 1024
+_QDRANT_UPSERT_BATCH_SIZE = 500
 
 logger = logging.getLogger(__name__)
+
+
+def _configure_local_qdrant_wal(client: QdrantClient, collection_name: str | None = None) -> None:
+    """为嵌入式 Qdrant 本地 SQLite 存储开启 WAL 与 NORMAL 同步，避免批量写入逐点 fsync 阻塞。"""
+    inner = getattr(client, "_client", None)
+    collections = getattr(inner, "collections", None)
+    if not isinstance(collections, dict):
+        return
+    targets = (
+        [collections[collection_name]]
+        if (collection_name and collection_name in collections)
+        else list(collections.values())
+    )
+    for col in targets:
+        persistence = getattr(col, "storage", None)
+        conn = getattr(persistence, "storage", None)
+        if isinstance(conn, sqlite3.Connection):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA temp_store=MEMORY;")
+            except Exception:
+                pass
 
 
 async def _run_in_thread(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
@@ -145,6 +171,7 @@ class CourseKnowledgeStore:
                 else:
                     Path(target).mkdir(parents=True, exist_ok=True)
                     client = QdrantClient(path=target)
+                    _configure_local_qdrant_wal(client)
                 _QDRANT_CLIENTS[cache_key] = client
             return client, cache_key
 
@@ -168,6 +195,8 @@ class CourseKnowledgeStore:
                     vectors_config={"dense": models.VectorParams(size=dim, distance=models.Distance.COSINE)},
                     sparse_vectors_config={"sparse": models.SparseVectorParams()},
                 )
+            if cache_key.startswith("local:"):
+                _configure_local_qdrant_wal(client, name)
             self._ensured_collections.add(col_key)
         return name
 
@@ -257,7 +286,7 @@ class CourseKnowledgeStore:
             degraded = embedding_degraded
         else:
             dense_vectors, degraded = embedding_client.embed_texts_with_status_sync([f"{title}\n{p}" for p in raw_chunks])
-        dim = len(dense_vectors[0]) if dense_vectors and dense_vectors[0] else LOCAL_EMBEDDING_DIM
+        dim = len(dense_vectors[0]) if dense_vectors and dense_vectors[0] else _DEFAULT_EMBEDDING_DIM
 
         client, cache_key = self._get_qdrant()
         collection = self._ensure_collection(client, cache_key, dim)
@@ -284,7 +313,12 @@ class CourseKnowledgeStore:
             )
         if points:
             with self._qdrant_op_lock(cache_key):
-                client.upsert(collection_name=collection, points=points, wait=True)
+                for start in range(0, len(points), _QDRANT_UPSERT_BATCH_SIZE):
+                    client.upsert(
+                        collection_name=collection,
+                        points=points[start : start + _QDRANT_UPSERT_BATCH_SIZE],
+                        wait=True,
+                    )
         return len(points), dim, degraded
 
     def _set_course_status(
@@ -352,8 +386,7 @@ class CourseKnowledgeStore:
                     (course_id,),
                 ).fetchone()
                 existing_dim = int(existing_row["active_dim"]) if existing_row and existing_row["active_dim"] else 0
-                # 若单次入库因远端嵌入失败降级为 64d，且课程已有更高维稠密索引，保留原 active_dim（该文档仍通过稀疏词法检索命中）
-                effective_dim: int | None = existing_dim if (degraded and existing_dim > LOCAL_EMBEDDING_DIM) else dim
+                effective_dim: int | None = existing_dim if (degraded and existing_dim > 0) else dim
 
                 conn.execute(
                     """
@@ -433,7 +466,7 @@ class CourseKnowledgeStore:
         with self._lock:
             self._delete_qdrant_points(course_id=course_id)
             best_non_degraded_dim = 0
-            fallback_dim = LOCAL_EMBEDDING_DIM
+            fallback_dim = _DEFAULT_EMBEDDING_DIM
             with self._conn() as conn:
                 for doc in docs:
                     vec_entry = (doc_vectors or {}).get(doc["document_id"])
@@ -519,7 +552,7 @@ class CourseKnowledgeStore:
             embs = embedding_client.embed_texts_sync([query])
             query_dense = embs[0] if embs else None
         if query_dense is not None and len(query_dense) != active_dim:
-            query_dense = embedding_client.embed_local_hash([query], dim=active_dim)[0] if active_dim == 64 else None
+            query_dense = None
 
         course_filter = models.Filter(
             must=[models.FieldCondition(key="course_id", match=models.MatchValue(value=course_id))]

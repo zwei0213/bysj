@@ -55,6 +55,25 @@ def touch_user_study_streak(db: Session, user: User) -> None:
     db.add(user)
 
 
+def ensure_course_learning_access(
+    db: Session,
+    *,
+    course: Course,
+    user: User,
+    not_published_msg: str = "该课程尚未审核上架",
+    not_enrolled_msg: str = "您尚未选修该课程，请先选修后再学习",
+) -> None:
+    if user.role == UserRole.ADMIN or course.teacher_id == user.id:
+        return
+    if course.status != CourseStatus.PUBLISHED:
+        raise PlatformError("COURSE_NOT_PUBLISHED", not_published_msg, status_code=403)
+    enrolled_id = db.scalar(
+        select(Enrollment.id).where(Enrollment.course_id == course.id, Enrollment.student_id == user.id)
+    )
+    if not enrolled_id:
+        raise PlatformError("COURSE_NOT_ENROLLED", not_enrolled_msg, status_code=403)
+
+
 def get_student_video_playback(db: Session, *, video_id: str, user: User) -> dict[str, Any]:
     video = db.get(VideoResource, video_id)
     if not video:
@@ -64,9 +83,14 @@ def get_student_video_playback(db: Session, *, video_id: str, user: User) -> dic
         raise PlatformError("COURSE_NOT_FOUND", "视频所属课程不存在", status_code=404)
 
     is_owner_or_admin = user.role == UserRole.ADMIN or course.teacher_id == user.id
+    ensure_course_learning_access(
+        db,
+        course=course,
+        user=user,
+        not_published_msg="该课程尚未审核上架，暂不可观看",
+        not_enrolled_msg="您尚未选修该课程，请先选修后再观看视频",
+    )
     if not is_owner_or_admin:
-        if course.status != CourseStatus.PUBLISHED:
-            raise PlatformError("COURSE_NOT_PUBLISHED", "该课程尚未审核上架，暂不可观看", status_code=403)
         if video.is_hidden:
             raise PlatformError("VIDEO_TAKEN_DOWN", "该视频资源已下架，暂不可观看", status_code=403)
         # 核心设计原则：AI 生成内容未经教师审核发布，对非课程负责人/管理员不可见
@@ -114,10 +138,14 @@ def record_watch_event(
     watched_seconds: int,
     completed: bool,
 ) -> str:
-    if not db.get(Course, course_id):
+    course = db.get(Course, course_id)
+    if not course:
         raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
-    if video_id and not db.get(VideoResource, video_id):
-        raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在", status_code=404)
+    ensure_course_learning_access(db, course=course, user=user)
+    if video_id:
+        vid = db.get(VideoResource, video_id)
+        if not vid or vid.course_id != course_id:
+            raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在或不属于该课程", status_code=404)
 
     ev = LearningEvent(
         user_id=user.id,
@@ -130,11 +158,49 @@ def record_watch_event(
     )
     try:
         db.add(ev)
+        db.flush()
         enr = db.scalar(
             select(Enrollment).where(Enrollment.course_id == course_id, Enrollment.student_id == user.id)
         )
         if enr and event_type != "skip_segment":
-            enr.progress_pct = min(100.0, round(enr.progress_pct + (12.0 if completed else 2.5), 1))
+            pub_videos = list(
+                db.scalars(
+                    select(VideoResource).where(
+                        VideoResource.course_id == course_id,
+                        VideoResource.is_hidden.is_(False),
+                        VideoResource.outline_status == OutlineStatus.PUBLISHED,
+                    )
+                ).all()
+            )
+            if pub_videos:
+                course_events = list(
+                    db.scalars(
+                        select(LearningEvent).where(
+                            LearningEvent.user_id == user.id,
+                            LearningEvent.course_id == course_id,
+                            LearningEvent.event_type != "skip_segment",
+                        )
+                    ).all()
+                )
+                watched_by_vid: dict[str, int] = {}
+                completed_vids: set[str] = set()
+                for item in course_events:
+                    if not item.video_id:
+                        continue
+                    watched_by_vid[item.video_id] = watched_by_vid.get(item.video_id, 0) + max(0, int(item.watched_seconds or 0))
+                    if item.completed:
+                        completed_vids.add(item.video_id)
+                total_ratio = 0.0
+                for pv in pub_videos:
+                    if pv.id in completed_vids:
+                        total_ratio += 1.0
+                    else:
+                        dur = max(1, int(pv.duration_sec or 300))
+                        total_ratio += min(1.0, watched_by_vid.get(pv.id, 0) / dur)
+                computed_pct = round(min(100.0, (total_ratio / len(pub_videos)) * 100.0), 1)
+                enr.progress_pct = round(max(float(enr.progress_pct or 0.0), computed_pct), 1)
+            else:
+                enr.progress_pct = min(100.0, round(enr.progress_pct + (12.0 if completed else 2.5), 1))
         touch_user_study_streak(db, user)
         db.commit()
     except IntegrityError as exc:
@@ -183,8 +249,10 @@ def create_user_note(
     content: str,
     is_bookmark: bool,
 ) -> dict[str, Any]:
-    if not db.get(Course, course_id):
+    course = db.get(Course, course_id)
+    if not course:
         raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
+    ensure_course_learning_access(db, course=course, user=user)
     vid = db.get(VideoResource, video_id)
     if not vid or vid.course_id != course_id:
         raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在或不属于该课程", status_code=404)

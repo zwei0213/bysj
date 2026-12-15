@@ -38,7 +38,7 @@ const aiJobs = ref([])
 const aiIndexes = ref([])
 const samples = ref([])
 const runtimeConfig = ref({
-  active_provider: 'local',
+  active_provider: 'openai',
   confidence_threshold: 0.28,
   rate_limit_per_minute: { student: 30, teacher: 60 },
   feature_flags: {},
@@ -104,8 +104,8 @@ async function loadDomainData(domain, { force = false } = {}) {
       const [jb, ix, cs, ov] = await Promise.all([
         adminApi.fetchAiJobs(),
         adminApi.fetchAiIndexes(),
-        courses.value.length && !force ? Promise.resolve({ items: courses.value }) : adminApi.fetchCourses(),
-        overview.value && !force ? Promise.resolve(overview.value) : adminApi.fetchOverview(),
+        loadedTabs.value.has('courses') && !force ? Promise.resolve({ items: courses.value }) : adminApi.fetchCourses(),
+        loadedTabs.value.has('overview') && !force ? Promise.resolve(overview.value) : adminApi.fetchOverview(),
       ])
       aiJobs.value = jb.items || []
       aiIndexes.value = ix.items || []
@@ -114,7 +114,7 @@ async function loadDomainData(domain, { force = false } = {}) {
     } else if (domain === 'ai_quality') {
       const [sp, cs] = await Promise.all([
         adminApi.fetchFeedbackSamples(),
-        courses.value.length && !force ? Promise.resolve({ items: courses.value }) : adminApi.fetchCourses(),
+        loadedTabs.value.has('courses') && !force ? Promise.resolve({ items: courses.value }) : adminApi.fetchCourses(),
       ])
       samples.value = sp.items || []
       courses.value = cs.items || []
@@ -157,7 +157,7 @@ watch(
 )
 
 async function refreshActiveDomain() {
-  loadedTabs.value.delete('overview')
+  loadedTabs.value.clear()
   await loadDomainData(activeDomain.value, { force: true })
 }
 

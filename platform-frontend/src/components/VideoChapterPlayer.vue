@@ -36,6 +36,9 @@ let heartbeatTimer = null
 let accumulatedPlaySec = 0
 let programmaticSeeking = false
 let programmaticSeekTimer = null
+let pendingSeek = null
+const isDraggingRange = ref(false)
+const dragPreviewSec = ref(0)
 
 const hasRealVideo = computed(() => Boolean(props.playback?.media_url))
 const chapters = computed(() => props.playback?.chapters || [])
@@ -58,7 +61,7 @@ const activeChapter = computed(() => {
 const filteredSegments = computed(() => {
   const kw = transcriptKeyword.value.trim().toLowerCase()
   if (!kw) return segments.value
-  return segments.value.filter((s) => s.text.toLowerCase().includes(kw))
+  return segments.value.filter((s) => String(s?.text || '').toLowerCase().includes(kw))
 })
 
 watch(
@@ -79,7 +82,10 @@ watch(
   () => props.playback?.video_id,
   async (newId, oldId) => {
     if (oldId) flushHeartbeatIfAny(oldId)
+    pendingSeek = null
+    isDraggingRange.value = false
     stopPlayback()
+    videoLoadError.value = ''
     currentSec.value = 0
     lastSteadySec.value = 0
     nativeDuration.value = 0
@@ -150,6 +156,11 @@ function onNativeLoadedMetadata() {
   }
   if (videoEl.value) {
     videoEl.value.playbackRate = playbackRate.value
+  }
+  if (pendingSeek !== null) {
+    const next = pendingSeek
+    pendingSeek = null
+    seekTo(next.sec, next.explicitReplay)
   }
 }
 
@@ -232,8 +243,25 @@ function stopPlayback() {
   }
 }
 
+function onScrubberInput(val) {
+  isDraggingRange.value = true
+  dragPreviewSec.value = Math.max(0, Math.min(duration.value, Math.floor(Number(val) || 0)))
+}
+
+function onScrubberChange(val) {
+  isDraggingRange.value = false
+  seekTo(val, false)
+}
+
 function seekTo(sec, explicitReplay = false) {
   const prev = currentSec.value
+  if (hasRealVideo.value && videoEl.value && videoEl.value.readyState < 1) {
+    const rawTarget = Math.max(0, Math.floor(Number(sec) || 0))
+    pendingSeek = { sec: rawTarget, explicitReplay }
+    currentSec.value = rawTarget
+    lastSteadySec.value = rawTarget
+    return
+  }
   const target = Math.max(0, Math.min(duration.value, Math.floor(Number(sec) || 0)))
   const delta = target - prev
 
@@ -379,24 +407,26 @@ defineExpose({ seekTo })
 <template>
   <div class="media-doc-block">
     <div class="media-frame">
-      <video
-        v-if="hasRealVideo"
-        ref="videoEl"
-        :src="playback.media_url"
-        controls
-        preload="metadata"
-        class="native-video"
-        @loadedmetadata="onNativeLoadedMetadata"
-        @timeupdate="onNativeTimeUpdate"
-        @seeked="onNativeSeeked"
-        @play="onNativePlay"
-        @pause="onNativePause"
-        @ended="onNativeEnded"
-        @error="onNativeMediaError"
-      ></video>
-      <div v-if="videoLoadError" class="callout callout-error" style="margin-top: 8px;">
-        <span>{{ videoLoadError }}</span>
-      </div>
+      <template v-if="hasRealVideo">
+        <video
+          ref="videoEl"
+          :src="playback.media_url"
+          controls
+          preload="metadata"
+          class="native-video"
+          @loadedmetadata="onNativeLoadedMetadata"
+          @timeupdate="onNativeTimeUpdate"
+          @seeked="onNativeSeeked"
+          @play="onNativePlay"
+          @pause="onNativePause"
+          @ended="onNativeEnded"
+          @error="onNativeMediaError"
+        ></video>
+        <div v-if="videoLoadError" class="callout callout-danger" style="margin-top: 8px;">
+          <span class="callout-icon" aria-hidden="true">!</span>
+          <span>{{ videoLoadError }}</span>
+        </div>
+      </template>
 
       <div v-else class="callout empty-video-callout">
         <span class="callout-icon" aria-hidden="true">
@@ -416,9 +446,10 @@ defineExpose({ seekTo })
           type="range"
           min="0"
           :max="duration"
-          :value="currentSec"
+          :value="isDraggingRange ? dragPreviewSec : currentSec"
           aria-label="章节时间进度"
-          @change="seekTo($event.target.value, false)"
+          @input="onScrubberInput($event.target.value)"
+          @change="onScrubberChange($event.target.value)"
           class="timeline-range"
         />
         <div class="chapter-ticks" v-if="chapters.length">

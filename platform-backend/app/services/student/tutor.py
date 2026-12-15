@@ -1,4 +1,5 @@
 """学生 AI 助教域：多轮会话、流式与同步问答及质量反馈。"""
+import asyncio
 from collections.abc import AsyncIterator
 import json
 from typing import Any
@@ -9,7 +10,7 @@ from app.core.enums import CourseStatus, InboxStatus, UserRole
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import Course, CourseTutorConfig, QualitySample, TutorMessage, TutorThread, UnansweredQuestion, User
 from app.services.storage_service import refresh_signed_media_url
-from app.services.student.study import touch_user_study_streak
+from app.services.student.study import ensure_course_learning_access, touch_user_study_streak
 
 BLOCKED_MESSAGE_PLACEHOLDER = "【系统提示】该条 AI 助教回复因内容质量或合规原因已被管理员屏蔽。"
 
@@ -26,6 +27,16 @@ def _refresh_citation_urls(citations: list[dict[str, Any]] | None) -> list[dict[
     return refreshed
 
 def list_user_tutor_threads(db: Session, *, user: User, course_id: str) -> list[dict[str, Any]]:
+    course = db.get(Course, course_id)
+    if not course:
+        raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
+    ensure_course_learning_access(
+        db,
+        course=course,
+        user=user,
+        not_published_msg="该课程尚未审核上架，暂不可使用 AI 助教",
+        not_enrolled_msg="您尚未选修该课程，请先选修后再使用 AI 助教",
+    )
     threads = db.scalars(
         select(TutorThread)
         .where(TutorThread.course_id == course_id, TutorThread.user_id == user.id)
@@ -105,14 +116,24 @@ def _prepare_tutor_context_and_user_msg(
         course = db.get(Course, resolved_course_id)
         if not course:
             raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
-        if user.role != UserRole.ADMIN and course.teacher_id != user.id and course.status != CourseStatus.PUBLISHED:
-            raise PlatformError("COURSE_NOT_PUBLISHED", "该课程尚未审核上架，暂不可使用 AI 助教", status_code=403)
+        ensure_course_learning_access(
+            db,
+            course=course,
+            user=user,
+            not_published_msg="该课程尚未审核上架，暂不可使用 AI 助教",
+            not_enrolled_msg="您尚未选修该课程，请先选修后再使用 AI 助教",
+        )
     else:
         course = db.get(Course, course_id) if course_id else None
         if not course:
             raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
-        if user.role != UserRole.ADMIN and course.teacher_id != user.id and course.status != CourseStatus.PUBLISHED:
-            raise PlatformError("COURSE_NOT_PUBLISHED", "该课程尚未审核上架，暂不可使用 AI 助教", status_code=403)
+        ensure_course_learning_access(
+            db,
+            course=course,
+            user=user,
+            not_published_msg="该课程尚未审核上架，暂不可使用 AI 助教",
+            not_enrolled_msg="您尚未选修该课程，请先选修后再使用 AI 助教",
+        )
         resolved_course_id = course.id
         thread = TutorThread(course_id=resolved_course_id, user_id=user.id, title=question.strip()[:40])
         db.add(thread)
@@ -204,7 +225,7 @@ async def ask_tutor_in_thread(
     video_context: dict[str, Any] | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    thread, resolved_course_id, history_payload, policy, user_msg, _ = _prepare_tutor_context_and_user_msg(
+    thread, resolved_course_id, history_payload, policy, user_msg, created_new_thread = _prepare_tutor_context_and_user_msg(
         db,
         user=user,
         course_id=course_id,
@@ -212,20 +233,26 @@ async def ask_tutor_in_thread(
         question=question,
         video_context=video_context,
     )
+    # 先提交用户提问并释放 SQLite 写锁，避免在等待慢 LLM 推理期间阻塞其他写事务
+    db.commit()
 
-    ai_reply = await ai_client.generate_tutor_reply(
-        {
-            "course_id": resolved_course_id,
-            "question": question.strip(),
-            "quick_action": quick_action,
-            "video_context": video_context,
-            "conversation_history": history_payload,
-            "tutor_policy": policy,
-        },
-        request_id=request_id,
-        caller_role=user.role,
-        caller_id=user.id,
-    )
+    try:
+        ai_reply = await ai_client.generate_tutor_reply(
+            {
+                "course_id": resolved_course_id,
+                "question": question.strip(),
+                "quick_action": quick_action,
+                "video_context": video_context,
+                "conversation_history": history_payload,
+                "tutor_policy": policy,
+            },
+            request_id=request_id,
+            caller_role=user.role,
+            caller_id=user.id,
+        )
+    except Exception:
+        _cleanup_failed_stream_records(db, user_msg=user_msg, thread=thread, created_new_thread=created_new_thread)
+        raise
 
     assistant_msg, inbox_item_id = _persist_assistant_reply(
         db,
@@ -276,6 +303,27 @@ def prepare_tutor_stream(
     return prepared
 
 
+def _cleanup_failed_stream_records(
+    db: Session,
+    *,
+    user_msg: TutorMessage,
+    thread: TutorThread,
+    created_new_thread: bool,
+) -> None:
+    try:
+        db.rollback()
+        msg_obj = db.get(TutorMessage, user_msg.id)
+        if msg_obj is not None:
+            db.delete(msg_obj)
+        if created_new_thread:
+            thd_obj = db.get(TutorThread, thread.id)
+            if thd_obj is not None:
+                db.delete(thd_obj)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 async def iterate_tutor_stream(
     db: Session,
     *,
@@ -315,11 +363,15 @@ async def iterate_tutor_stream(
             elif ev.get("event") == "done":
                 final_reply = ev.get("data") or {}
     except PlatformError as exc:
-        db.delete(user_msg)
-        if created_new_thread:
-            db.delete(thread)
-        db.commit()
+        _cleanup_failed_stream_records(db, user_msg=user_msg, thread=thread, created_new_thread=created_new_thread)
         yield f"event: error\ndata: {json.dumps({'code': exc.code, 'message': exc.message}, ensure_ascii=False)}\n\n"
+        return
+    except asyncio.CancelledError:
+        _cleanup_failed_stream_records(db, user_msg=user_msg, thread=thread, created_new_thread=created_new_thread)
+        raise
+    except Exception as exc:
+        _cleanup_failed_stream_records(db, user_msg=user_msg, thread=thread, created_new_thread=created_new_thread)
+        yield f"event: error\ndata: {json.dumps({'code': 'STREAM_INTERNAL_ERROR', 'message': f'流式问答响应异常: {exc}'}, ensure_ascii=False)}\n\n"
         return
 
     ai_reply = final_reply or {
@@ -413,28 +465,40 @@ async def record_message_feedback(
     if vote:
         msg.feedback_vote = vote
         if vote in ("down", "reported"):
-            prev_user_msg = db.scalars(
-                select(TutorMessage)
-                .where(
-                    TutorMessage.thread_id == msg.thread_id,
-                    TutorMessage.role == "user",
-                    TutorMessage.created_at <= msg.created_at,
-                )
-                .order_by(TutorMessage.created_at.desc())
+            existing_sample = db.scalars(
+                select(QualitySample).where(QualitySample.message_id == msg.id)
             ).first()
-            q_text = prev_user_msg.content if prev_user_msg else ""
-            sample = QualitySample(
-                course_id=msg.course_id,
-                message_id=msg.id,
-                sample_type="tutor_reply",
-                source_reason="reported" if vote == "reported" else "student_downvote",
-                input_text=q_text,
-                model_output=msg.content,
-                admin_note=reason,
-                status="pending",
-            )
-            db.add(sample)
-            db.flush()
+            source_reason = "reported" if vote == "reported" else "student_downvote"
+            if existing_sample is not None:
+                existing_sample.source_reason = source_reason
+                if reason:
+                    existing_sample.admin_note = reason
+                sample = existing_sample
+                q_text = sample.input_text
+            else:
+                prev_user_msg = db.scalars(
+                    select(TutorMessage)
+                    .where(
+                        TutorMessage.thread_id == msg.thread_id,
+                        TutorMessage.role == "user",
+                        TutorMessage.created_at <= msg.created_at,
+                    )
+                    .order_by(TutorMessage.created_at.desc())
+                ).first()
+                q_text = prev_user_msg.content if prev_user_msg else ""
+                sample = QualitySample(
+                    course_id=msg.course_id,
+                    message_id=msg.id,
+                    sample_type="tutor_reply",
+                    source_reason=source_reason,
+                    input_text=q_text,
+                    model_output=msg.content,
+                    admin_note=reason,
+                    status="pending",
+                )
+                db.add(sample)
+            # 外部 HTTP 同步前先提交并释放 SQLite 写锁
+            db.commit()
             await ai_client.ops_submit_feedback_sample(
                 {
                     "sample_id": sample.id,
@@ -443,7 +507,7 @@ async def record_message_feedback(
                     "source_reason": sample.source_reason,
                     "input_text": q_text,
                     "model_output": msg.content,
-                    "status": "pending",
+                    "status": sample.status,
                     "tags": [reason] if reason else [],
                 },
                 request_id=request_id,

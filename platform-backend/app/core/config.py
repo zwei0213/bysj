@@ -1,6 +1,9 @@
 from pathlib import Path
 from typing import Literal
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 _INSECURE_DEFAULTS = {
     "",
@@ -26,7 +29,7 @@ class PlatformSettings(BaseSettings):
     port: int = 8000
 
     # 生产推荐 PostgreSQL: postgresql+psycopg://user:pass@postgres:5432/smart_learning
-    database_url: str = f"sqlite:///{(Path(__file__).resolve().parents[2] / 'platform_data.db').as_posix()}"
+    database_url: str = f"sqlite:///{(_BACKEND_ROOT / 'platform_data.db').as_posix()}"
     db_pool_size: int = 10
     db_max_overflow: int = 20
 
@@ -57,7 +60,7 @@ class PlatformSettings(BaseSettings):
     ai_http_timeout_seconds: float = 65.0
 
     # 可选：在业务后端集中配置大模型与接口密钥（非空项将在启动时经 /v1/ops/runtime-config 自动下发至 AI 服务）
-    ai_provider: str = ""  # 可选 local | openai | gemini
+    ai_provider: str = ""  # 可选 openai | gemini
     openai_base_url: str = ""
     openai_api_key: str = ""
     openai_model: str = ""
@@ -83,6 +86,24 @@ class PlatformSettings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_relative_sqlite_url(cls, v: object) -> object:
+        if not isinstance(v, str):
+            return v
+        raw = v.strip()
+        prefix = "sqlite:///"
+        if not raw.startswith(prefix):
+            return raw
+        path_part = raw[len(prefix) :]
+        if not path_part or path_part == ":memory:" or path_part.startswith("file:"):
+            return raw
+        db_path = Path(path_part)
+        if not db_path.is_absolute():
+            resolved = (_BACKEND_ROOT / db_path).resolve()
+            return f"{prefix}{resolved.as_posix()}"
+        return raw
 
     def parsed_cors_origins(self) -> list[str]:
         origins = [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]

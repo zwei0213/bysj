@@ -115,6 +115,18 @@ async def build_admin_overview(db: Session, *, request_id: str | None = None) ->
         })
     course_rankings.sort(key=lambda x: (x["ai_qa_count"], x["enrolled_count"]), reverse=True)
 
+    course_title_map = {c.id: c.title for c in courses}
+    class_groups = [
+        {
+            "id": cl.id,
+            "name": cl.name,
+            "term": cl.term,
+            "course_id": cl.course_id,
+            "course_title": course_title_map.get(cl.course_id, ""),
+        }
+        for cl in db.scalars(select(ClassGroup).order_by(ClassGroup.created_at.desc())).all()
+    ]
+
     ai_health, ai_usage = await asyncio.gather(
         ai_client.ops_health(request_id=request_id),
         ai_client.ops_usage_metrics(request_id=request_id),
@@ -151,6 +163,7 @@ async def build_admin_overview(db: Session, *, request_id: str | None = None) ->
             "open_tickets": open_tickets,
         },
         "course_rankings": course_rankings,
+        "class_groups": class_groups,
         "ai_service_health": ai_health,
         "ai_usage_telemetry": ai_usage,
     }

@@ -151,6 +151,11 @@ export const teacherApi = {
       method: 'POST',
     })
   },
+  retryVideoJob(videoId) {
+    return apiRequest(`/api/v1/teacher/videos/${encodeURIComponent(videoId)}/job-retries`, {
+      method: 'POST',
+    })
+  },
   updateVideo(videoId, payload) {
     return apiRequest(`/api/v1/teacher/videos/${encodeURIComponent(videoId)}`, {
       method: 'PATCH',
@@ -171,6 +176,11 @@ export const teacherApi = {
   uploadDocumentFile(courseId, formData, onProgress) {
     return apiUploadWithProgress(`/api/v1/teacher/courses/${encodeURIComponent(courseId)}/document-uploads`, formData, onProgress, {
       timeoutMs: 300000,
+    })
+  },
+  reindexDocument(docId) {
+    return apiRequest(`/api/v1/teacher/documents/${encodeURIComponent(docId)}/reindexes`, {
+      method: 'POST',
     })
   },
   deleteDocument(docId) {

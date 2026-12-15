@@ -1,7 +1,7 @@
 """
 P0 与 P1 核心缺陷回归测试集：
 1. 媒体动态重签、非选课/未发布课程 Bearer IDOR 拦截、管理员特权签名预览已下架视频；
-2. AI 运行时配置 URL SSRF 防护与改 base_url 自动清空旧密钥、100.100.100.200 拦截、local 模式免 fallback 运行、Embedding 分批；
+2. AI 运行时配置 URL SSRF 防护与改 base_url 自动清空旧密钥、100.100.100.200 拦截、未配置 Key 严格拦截、Embedding 分批；
 3. 权限矩阵防假键覆盖与管理员防自锁、CSV 缺列导入防密码泄露、自注册弱密码拦截、花名册非学生角色拦截；
 4. 乱序/过期 Webhook 防覆盖、history 护栏防绕过、未审核样本隔离、BigInteger 2GiB+ 分片及测验原子交卷。
 """
@@ -32,7 +32,7 @@ def _clear_app_modules():
             sys.modules.pop(mod_name, None)
 
 
-def _boot_ai_app(tmp_path: Path, *, allow_local_fallback: bool = True):
+def _boot_ai_app(tmp_path: Path, *, configure_api_key: bool = True):
     _clear_app_modules()
     ai_dir = str(ROOT / "ai-tutor-service")
     if ai_dir in sys.path:
@@ -44,15 +44,15 @@ def _boot_ai_app(tmp_path: Path, *, allow_local_fallback: bool = True):
     ai_cfg.settings.ai_service_key = SVC_KEY
     ai_cfg.settings.ai_ops_key = OPS_KEY
     ai_cfg.settings.webhook_signing_secret = WH_SECRET
-    ai_cfg.settings.ai_provider = "local"
-    ai_cfg.settings.allow_local_fallback = allow_local_fallback
+    ai_cfg.settings.ai_provider = "openai"
+    ai_cfg.settings.openai_api_key = "sk-test-offline-mock-key" if configure_api_key else ""
     ai_cfg.settings.data_dir = str(tmp_path / "ai_data")
     ai_main = importlib.import_module("app.main")
     return ai_main.app, ai_cfg.settings
 
 
 def _boot_dual_apps(tmp_path: Path):
-    ai_app, _ = _boot_ai_app(tmp_path, allow_local_fallback=True)
+    ai_app, _ = _boot_ai_app(tmp_path, configure_api_key=True)
 
     _clear_app_modules()
     plat_dir = str(ROOT / "platform-backend")
@@ -71,6 +71,7 @@ def _boot_dual_apps(tmp_path: Path):
     plat_cfg.settings.storage_dir = str(tmp_path / "media_storage")
     plat_cfg.settings.bootstrap_admin_username = "admin"
     plat_cfg.settings.bootstrap_admin_password = ADMIN_PWD
+    plat_cfg.settings.platform_callback_url = ""
 
     plat_client_mod = importlib.import_module("app.clients.ai_service_client")
     plat_client_mod.ai_client.set_transport(httpx.ASGITransport(app=ai_app))
@@ -308,9 +309,9 @@ def test_permissions_matrix_and_chunk_bigint_and_webhook_ordering(tmp_path: Path
         assert pb.json()["data"]["outline_status"] == "published"
 
 
-def test_ai_service_ssrf_local_mode_batch_embedding_and_guardrails(tmp_path: Path):
-    # 生产环境未配置云端密钥且 allow_local_fallback=False 时应明确拦截
-    ai_strict_app, _ = _boot_ai_app(tmp_path / "strict", allow_local_fallback=False)
+def test_ai_service_ssrf_strict_key_batch_embedding_and_guardrails(tmp_path: Path):
+    # 生产环境未配置云端密钥时应明确拦截
+    ai_strict_app, _ = _boot_ai_app(tmp_path / "strict", configure_api_key=False)
     with TestClient(ai_strict_app) as strict_client:
         strict_reply = strict_client.post(
             "/v1/tutor/replies",
@@ -320,7 +321,7 @@ def test_ai_service_ssrf_local_mode_batch_embedding_and_guardrails(tmp_path: Pat
         assert strict_reply.status_code == 400
         assert strict_reply.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
 
-    ai_app, _ = _boot_ai_app(tmp_path, allow_local_fallback=True)
+    ai_app, _ = _boot_ai_app(tmp_path, configure_api_key=True)
     url_mod = importlib.import_module("app.core.url_safety")
     emb_mod = importlib.import_module("app.providers.embedding_provider")
     tel_mod = importlib.import_module("app.services.telemetry_store")
@@ -337,7 +338,7 @@ def test_ai_service_ssrf_local_mode_batch_embedding_and_guardrails(tmp_path: Pat
         svc_h = {"X-Service-Key": SVC_KEY}
         ops_h = {"X-Ops-Key": OPS_KEY}
 
-        # 2. AI_PROVIDER=local 且 ALLOW_LOCAL_FALLBACK=true 下可正常工作
+        # 2. 已配置 OpenAI 通道与 API Key 时可正常工作
         reply = client.post(
             "/v1/tutor/replies",
             headers=svc_h,
@@ -345,7 +346,7 @@ def test_ai_service_ssrf_local_mode_batch_embedding_and_guardrails(tmp_path: Pat
         )
         assert reply.status_code == 200, reply.text
 
-        # 3. PATCH runtime-config 禁止将 base_url 指向内网/元数据；改 public base_url 时自动清空旧 key
+        # 3. PATCH runtime-config 禁止将 base_url 指向内网/元数据；仅修改 base_url 时保留原 key，仅显式传 CLEAR 才清空
         p1 = client.patch(
             "/v1/ops/runtime-config",
             headers=ops_h,
@@ -364,10 +365,25 @@ def test_ai_service_ssrf_local_mode_batch_embedding_and_guardrails(tmp_path: Pat
         p_rotate_url = client.patch(
             "/v1/ops/runtime-config",
             headers=ops_h,
-            json={"openai_base_url": "https://evil-relay.example.org/v1"},
+            json={"openai_base_url": "https://relay.example.org/v1"},
         )
         assert p_rotate_url.status_code == 200
-        assert p_rotate_url.json()["data"]["model_gateway"]["has_openai_api_key"] is False
+        assert p_rotate_url.json()["data"]["model_gateway"]["has_openai_api_key"] is True
+
+        p_clear = client.patch(
+            "/v1/ops/runtime-config",
+            headers=ops_h,
+            json={"openai_api_key": "CLEAR"},
+        )
+        assert p_clear.status_code == 200
+        assert p_clear.json()["data"]["model_gateway"]["has_openai_api_key"] is False
+
+        # 重新注入有效测试密钥后再测试护栏逻辑
+        client.patch(
+            "/v1/ops/runtime-config",
+            headers=ops_h,
+            json={"openai_api_key": "sk-test-guardrail-key"},
+        )
 
         # 4. conversation_history 安全词与禁答词护栏防绕过
         client.patch(

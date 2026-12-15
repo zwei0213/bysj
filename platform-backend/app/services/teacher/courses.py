@@ -4,7 +4,7 @@ from collections import defaultdict
 import csv
 import io
 from pathlib import Path
-import secrets
+import re
 import shutil
 from typing import Any
 from fastapi import UploadFile
@@ -536,7 +536,7 @@ def _upsert_course_roster_records(
         grp = rec.get("group_name", "").strip() or default_group_name.strip()
         pwd = rec.get("password", "").strip()
         if not pwd or len(pwd) < 8:
-            pwd = f"Stu@{secrets.token_urlsafe(9)}"
+            pwd = "12345678"
 
         stu = seen_users.get(uname) or db.scalar(select(User).where(User.username == uname))
         if stu and stu.role != UserRole.STUDENT:
@@ -596,7 +596,7 @@ def import_course_students_text(
     class_id: str | None = None,
     group_name: str = "",
     usernames_or_csv: str | list[str] = "",
-) -> dict[str, int]:
+) -> dict[str, Any]:
     course = ensure_course_owner_or_admin(db, course_id, teacher)
     records: list[dict[str, str]] = []
 
@@ -609,10 +609,16 @@ def import_course_students_text(
         raw_text = (usernames_or_csv or "").strip()
         if raw_text:
             lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
-            if len(lines) == 1 and "," in lines[0] and "username" not in lines[0].lower():
-                # 逗号分隔纯用户名列表（如 "stu01, stu02, stu03"）
-                parts = [p.strip() for p in lines[0].replace("，", ",").split(",") if p.strip()]
-                records = [{"username": p} for p in parts]
+            first_parts = [p.strip() for p in lines[0].replace("，", ",").split(",")]
+            is_single_line_username_list = (
+                len(lines) == 1
+                and len(first_parts) > 1
+                and first_parts[0].lower() not in ("username", "学号", "账号", "用户名")
+                and all(p and re.fullmatch(r"[A-Za-z0-9_.-]+", p) for p in first_parts)
+            )
+            if is_single_line_username_list:
+                # 逗号分隔纯用户名列表（如 "stu01, stu02, stu03"），避免把单行 CSV "stu01,张三,zs@a.com" 拆成多个账号
+                records = [{"username": p} for p in first_parts]
             else:
                 csv_rows = [r for r in csv.reader(io.StringIO(raw_text)) if r and any(c.strip() for c in r)]
                 start_idx = 0
@@ -661,6 +667,7 @@ def import_course_students_text(
         "enrolled_count": enrolled,
         "created_accounts_count": created_acc,
         "updated_count": updated,
+        "default_password": "12345678" if created_acc > 0 else None,
     }
 
 
@@ -673,7 +680,7 @@ def import_course_students_tabular(
     raw_bytes: bytes,
     class_id: str | None = None,
     group_name: str = "",
-) -> dict[str, int]:
+) -> dict[str, Any]:
     course = ensure_course_owner_or_admin(db, course_id, teacher)
     parsed_rows = parse_tabular_upload(filename, raw_bytes)
     records = [
@@ -707,6 +714,7 @@ def import_course_students_tabular(
         "enrolled_count": enrolled,
         "created_accounts_count": created_acc,
         "updated_count": updated,
+        "default_password": "12345678" if created_acc > 0 else None,
     }
 
 

@@ -262,11 +262,15 @@ async function revokeAnnouncement(ann) {
 // ---------------- 工单分派与状态流转 ----------------
 async function updateTicket(ticket, nextStatus) {
   try {
-    await adminApi.patchTicket(ticket.id, {
+    const payload = {
       status: nextStatus,
-      assignee_name: ticket._assigneeName.trim(),
       assignee_note: ticket._assigneeNote.trim() || (nextStatus === 'resolved' ? '已核实处理完毕' : '正在跟进核查'),
-    })
+    }
+    const cleanAssignee = ticket._assigneeName.trim()
+    if (cleanAssignee) {
+      payload.assignee_name = cleanAssignee
+    }
+    await adminApi.patchTicket(ticket.id, payload)
     ticket.status = nextStatus
     emit('notify', `工单状态已更新为「${formatStatus(nextStatus)}」并同步回复内容。`)
     emit('refresh')

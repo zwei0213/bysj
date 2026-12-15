@@ -44,12 +44,21 @@ async function handleLogin() {
 
 async function handleRegister() {
   errorMsg.value = ''
-  if (!regForm.value.username.trim() || !regForm.value.display_name.trim()) {
+  const uname = regForm.value.username.trim()
+  if (!uname || !regForm.value.display_name.trim()) {
     errorMsg.value = '请填写登录账号与真实姓名'
+    return
+  }
+  if (uname.length < 3 || !/^[A-Za-z0-9_.-]+$/.test(uname)) {
+    errorMsg.value = '登录账号至少 3 位，仅支持字母、数字及 _ . -'
     return
   }
   if (!regForm.value.password) {
     errorMsg.value = '请输入注册密码'
+    return
+  }
+  if (regForm.value.password.trim() !== regForm.value.password || regForm.value.password.length < 8) {
+    errorMsg.value = '密码长度不能少于 8 位，且首尾不能包含空白字符'
     return
   }
   if (regForm.value.password !== regForm.value.confirm_password) {
@@ -169,7 +178,7 @@ async function handleRegister() {
         <div class="grid-2-auth">
           <div class="field">
             <label class="label-text" for="reg-password">设置密码</label>
-            <input id="reg-password" v-model="regForm.password" type="password" class="input" placeholder="请输入登录密码" />
+            <input id="reg-password" v-model="regForm.password" type="password" class="input" placeholder="至少 8 位登录密码" />
           </div>
           <div class="field">
             <label class="label-text" for="reg-confirm">确认密码</label>

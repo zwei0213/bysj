@@ -57,8 +57,10 @@ from app.services.teacher_service import (
     query_unanswered_inbox,
     query_video_outline_versions,
     regenerate_single_chapter,
+    reindex_course_document,
     remove_student_enrollment,
     resolve_unanswered_inbox_item,
+    retry_video_ai_job,
     save_calibrated_outline,
     save_chunk_part,
     submit_teacher_quality_feedback,
@@ -485,6 +487,18 @@ async def sync_video_job(
     return ok_response(data, request)
 
 
+@router.post("/videos/{video_id}/job-retries", status_code=202)
+async def retry_video_job(
+    video_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("course:manage")),
+):
+    data = await retry_video_ai_job(db, teacher=teacher, video_id=video_id, request_id=get_request_id(request))
+    loc = f"/api/v1/teacher/videos/{video_id}/job-sync"
+    return ok_response(data, request, status_code=202, headers={"Location": loc})
+
+
 @router.get("/videos/{video_id}/outline-versions")
 async def list_outline_versions(
     video_id: str,
@@ -621,6 +635,22 @@ async def delete_teacher_document(
     teacher: User = Depends(require_permission("course:manage")),
 ):
     data = await delete_course_document(
+        db,
+        teacher=teacher,
+        document_id=document_id,
+        request_id=get_request_id(request),
+    )
+    return ok_response(data, request)
+
+
+@router.post("/documents/{document_id}/reindexes")
+async def reindex_teacher_document(
+    document_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("course:manage")),
+):
+    data = await reindex_course_document(
         db,
         teacher=teacher,
         document_id=document_id,

@@ -15,7 +15,7 @@ SERVICE_HEADERS = {"X-Service-Key": PROD_SVC_KEY, "X-Request-ID": "req_test_ai_0
 OPS_HEADERS = {"X-Ops-Key": PROD_OPS_KEY, "X-Request-ID": "req_test_ops_001"}
 
 
-def _build_prod_ai_app(tmp_path: Path, *, allow_local_fallback: bool = True):
+def _build_prod_ai_app(tmp_path: Path, *, configure_api_key: bool = True):
     from app.core.config import settings
     from app.main import create_app
     from app.services.vector_store import CourseKnowledgeStore
@@ -24,12 +24,11 @@ def _build_prod_ai_app(tmp_path: Path, *, allow_local_fallback: bool = True):
     settings.ai_service_key = PROD_SVC_KEY
     settings.ai_ops_key = PROD_OPS_KEY
     settings.webhook_signing_secret = PROD_WH_SECRET
-    settings.ai_provider = "local"
-    settings.openai_api_key = ""
+    settings.ai_provider = "openai"
+    settings.openai_api_key = "sk-test-offline-mock-key" if configure_api_key else ""
     settings.dashscope_api_key = ""
     settings.gemini_api_key = ""
     settings.asr_provider = "local_whisper"
-    settings.allow_local_fallback = allow_local_fallback
     settings.data_dir = str(tmp_path / "ai_prod_runtime")
 
     return create_app(), CourseKnowledgeStore
@@ -253,7 +252,7 @@ def test_full_ai_capabilities_sqlite_persistence_and_ops_governance(tmp_path: Pa
 
 
 def test_missing_api_key_returns_explicit_error_without_fake_content(tmp_path: Path):
-    ai_app, _ = _build_prod_ai_app(tmp_path, allow_local_fallback=False)
+    ai_app, _ = _build_prod_ai_app(tmp_path, configure_api_key=False)
     with TestClient(ai_app) as client:
         # 1. AI 助教问答同步/流式接口直接返回 AI_API_NOT_CONFIGURED
         qa = client.post(
@@ -402,7 +401,6 @@ def test_dashscope_paraformer_v2_asr_pipeline(tmp_path: Path):
         settings.openai_api_key,
         settings.dashscope_api_key,
         settings.openai_asr_model,
-        settings.allow_local_fallback,
     )
     try:
         settings.data_dir = str(tmp_path / "ai_ds_test")
@@ -410,7 +408,6 @@ def test_dashscope_paraformer_v2_asr_pipeline(tmp_path: Path):
         settings.openai_api_key = ""
         settings.dashscope_api_key = ""
         settings.openai_asr_model = "whisper-1"
-        settings.allow_local_fallback = False
 
         client = CascadingAsrClient()
         client.set_media_transport(httpx.MockTransport(media_handler))
@@ -437,14 +434,13 @@ def test_dashscope_paraformer_v2_asr_pipeline(tmp_path: Path):
             settings.openai_api_key,
             settings.dashscope_api_key,
             settings.openai_asr_model,
-            settings.allow_local_fallback,
         ) = old_vals
 
 
 def test_v1_dashscope_config_streaming_metadata_and_diagnostic_profile(tmp_path: Path):
     import json
 
-    ai_app, CourseKnowledgeStore = _build_prod_ai_app(tmp_path, allow_local_fallback=True)
+    ai_app, CourseKnowledgeStore = _build_prod_ai_app(tmp_path, configure_api_key=True)
     with TestClient(ai_app) as client:
         # 1. 热配置持久化并脱敏返回 dashscope_api_base 与 dashscope_api_key
         patch_cfg = client.patch(

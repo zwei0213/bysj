@@ -60,6 +60,23 @@ function clearExpiredSessionAndRedirect() {
   }
 }
 
+function extractApiErrorMessage(payload, fallback) {
+  const errObj = payload?.error
+  const baseMsg = errObj?.message || fallback
+  if (errObj?.code === 'VALIDATION_ERROR' && Array.isArray(errObj?.details) && errObj.details.length) {
+    const first = errObj.details[0]
+    const fieldName = String(first?.field || '').replace(/^body\./, '')
+    const reason = String(first?.reason || '').trim()
+    if (fieldName && reason) {
+      return `${baseMsg}（${fieldName}: ${reason}）`
+    }
+    if (reason) {
+      return `${baseMsg}（${reason}）`
+    }
+  }
+  return baseMsg
+}
+
 export async function apiRequest(
   path,
   { method = 'GET', body = undefined, headers = {}, includeMeta = false, _retried = false } = {}
@@ -108,7 +125,7 @@ export async function apiRequest(
 
   const payload = await resp.json().catch(() => null)
   if (!resp.ok) {
-    const msg = payload?.error?.message || `请求失败 (HTTP ${resp.status})`
+    const msg = extractApiErrorMessage(payload, `请求失败 (HTTP ${resp.status})`)
     const err = new Error(msg)
     err.code = payload?.error?.code || 'HTTP_ERROR'
     err.status = resp.status
@@ -156,7 +173,7 @@ export async function apiStreamRequest(
 
   if (!resp.ok) {
     const payload = await resp.json().catch(() => null)
-    const err = new Error(payload?.error?.message || `流式请求失败 (HTTP ${resp.status})`)
+    const err = new Error(extractApiErrorMessage(payload, `流式请求失败 (HTTP ${resp.status})`))
     err.code = payload?.error?.code || 'HTTP_ERROR'
     err.status = resp.status
     throw err
@@ -168,34 +185,51 @@ export async function apiStreamRequest(
   const decoder = new TextDecoder('utf-8')
   let buffer = ''
   let currentEvent = 'message'
+  let dataLines = []
   let donePayload = null
 
-  const processLine = (rawLine) => {
-    const line = rawLine.trim()
-    if (!line) {
+  const dispatchEvent = () => {
+    if (!dataLines.length) {
       currentEvent = 'message'
+      return
+    }
+    const jsonText = dataLines.join('\n').trim()
+    const evName = currentEvent || 'message'
+    dataLines = []
+    currentEvent = 'message'
+    if (!jsonText) return
+
+    let parsed = null
+    try {
+      parsed = JSON.parse(jsonText)
+    } catch {
+      // 忽略非 JSON 心跳行
+    }
+    if (parsed) {
+      if (evName === 'error') {
+        const err = new Error(parsed?.message || parsed?.error?.message || '流式请求失败')
+        err.code = parsed?.code || parsed?.error?.code || 'STREAM_ERROR'
+        err.isStreamEventError = true
+        throw err
+      }
+      onEvent(evName, parsed)
+      if (evName === 'done') donePayload = parsed
+    }
+  }
+
+  const processLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, '')
+    if (!line) {
+      dispatchEvent()
+      return
+    }
+    if (line.startsWith(':')) {
       return
     }
     if (line.startsWith('event:')) {
       currentEvent = line.slice(6).trim()
     } else if (line.startsWith('data:')) {
-      const jsonText = line.slice(5).trim()
-      let parsed = null
-      try {
-        parsed = JSON.parse(jsonText)
-      } catch {
-        // 忽略非 JSON 心跳行
-      }
-      if (parsed) {
-        if (currentEvent === 'error') {
-          const err = new Error(parsed?.message || parsed?.error?.message || '流式请求失败')
-          err.code = parsed?.code || parsed?.error?.code || 'STREAM_ERROR'
-          err.isStreamEventError = true
-          throw err
-        }
-        onEvent(currentEvent, parsed)
-        if (currentEvent === 'done') donePayload = parsed
-      }
+      dataLines.push(line.slice(5).trimStart())
     }
   }
 
@@ -203,11 +237,12 @@ export async function apiStreamRequest(
     const { value, done } = await reader.read()
     if (done) {
       buffer += decoder.decode()
-      if (buffer.trim()) {
+      if (buffer) {
         for (const rawLine of buffer.split(/\r?\n/)) {
           processLine(rawLine)
         }
       }
+      dispatchEvent()
       break
     }
     buffer += decoder.decode(value, { stream: true })

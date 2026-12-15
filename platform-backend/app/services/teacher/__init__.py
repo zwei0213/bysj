@@ -26,6 +26,7 @@ from app.services.teacher.media_and_outlines import (
     complete_chunk_video_upload,
     regenerate_single_chapter,
     sync_video_ai_job,
+    retry_video_ai_job,
     query_video_outline_versions,
     save_calibrated_outline,
     publish_outline_version,
@@ -33,6 +34,7 @@ from app.services.teacher.media_and_outlines import (
     delete_course_video,
     upload_course_document,
     upload_real_document_file,
+    reindex_course_document,
     delete_course_document,
 )
 from app.services.teacher.assessments import (

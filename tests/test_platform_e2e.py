@@ -29,7 +29,7 @@ PROD_WH_SECRET = "whsec_commercial_e2e_secret_0123456789abcdef"
 ADMIN_BOOTSTRAP_PWD = "AdminProd!2026Safe"
 
 
-def _load_isolated_apps(tmp_path: Path, *, allow_local_fallback: bool = True):
+def _load_isolated_apps(tmp_path: Path, *, configure_api_key: bool = True):
     """在独立命名空间分别以 APP_ENV=production 加载 AI 服务与工程后端。"""
     for mod_name in list(sys.modules.keys()):
         if mod_name == "app" or mod_name.startswith("app."):
@@ -45,10 +45,9 @@ def _load_isolated_apps(tmp_path: Path, *, allow_local_fallback: bool = True):
     ai_cfg.settings.ai_service_key = PROD_SVC_KEY
     ai_cfg.settings.ai_ops_key = PROD_OPS_KEY
     ai_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
-    ai_cfg.settings.ai_provider = "local"
-    ai_cfg.settings.openai_api_key = ""
+    ai_cfg.settings.ai_provider = "openai"
+    ai_cfg.settings.openai_api_key = "sk-test-offline-mock-key" if configure_api_key else ""
     ai_cfg.settings.gemini_api_key = ""
-    ai_cfg.settings.allow_local_fallback = allow_local_fallback
     ai_cfg.settings.data_dir = str(tmp_path / "ai_data")
 
     ai_main = importlib.import_module("app.main")
@@ -80,6 +79,7 @@ def _load_isolated_apps(tmp_path: Path, *, allow_local_fallback: bool = True):
     plat_cfg.settings.bootstrap_admin_username = "admin"
     plat_cfg.settings.bootstrap_admin_password = ADMIN_BOOTSTRAP_PWD
     plat_cfg.settings.cors_allowed_origins = "https://learn.enterprise.cn"
+    plat_cfg.settings.platform_callback_url = ""
 
     plat_main = importlib.import_module("app.main")
     plat_client_mod = importlib.import_module("app.clients.ai_service_client")
@@ -568,7 +568,7 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
 
 
 def test_platform_surfaces_ai_api_not_configured_error_end_to_end(tmp_path: Path):
-    plat_app_strict, _ = _load_isolated_apps(tmp_path, allow_local_fallback=False)
+    plat_app_strict, _ = _load_isolated_apps(tmp_path, configure_api_key=False)
 
     with TestClient(plat_app_strict) as s_client:
         s_adm_tok = s_client.post(
@@ -647,7 +647,7 @@ def test_platform_surfaces_ai_api_not_configured_error_end_to_end(tmp_path: Path
 
 
 def test_v1_crud_permissions_and_governance_workflows(tmp_path: Path):
-    plat_app, _ = _load_isolated_apps(tmp_path, allow_local_fallback=True)
+    plat_app, _ = _load_isolated_apps(tmp_path, configure_api_key=True)
     with TestClient(plat_app) as client:
         adm_h, _ = _login(client, "admin", ADMIN_BOOTSTRAP_PWD)
 
@@ -686,7 +686,7 @@ def test_v1_crud_permissions_and_governance_workflows(tmp_path: Path):
         )
         assert doc_up.status_code in (200, 201)
 
-        # 2. 班级增删改 & 组卷更新
+        # 2. 班级增删改 & 测验配置更新
         cls_create = client.post(f"/api/v1/teacher/courses/{cid}/classes", headers=tea_h, json={"name": "计科 1 班", "term": "2026秋"})
         assert cls_create.status_code == 201
         class_id = cls_create.json()["data"]["id"]

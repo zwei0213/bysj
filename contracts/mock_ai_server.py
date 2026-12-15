@@ -8,16 +8,45 @@
 启动方式：python contracts/mock_ai_server.py
 """
 from datetime import datetime, timezone
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+from pathlib import Path
 import secrets
+import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+import urllib.request
 import uuid
 
-SERVICE_KEY = os.environ.get("AI_SERVICE_KEY", "dev-service-key-change-in-prod")
-OPS_KEY = os.environ.get("AI_OPS_KEY", "dev-ops-key-change-in-prod")
+
+def _load_env_defaults() -> dict[str, str]:
+    root = Path(__file__).resolve().parents[1]
+    merged: dict[str, str] = {}
+    for candidate in (root / ".env", root / "platform-backend" / ".env", root / "ai-tutor-service" / ".env"):
+        if not candidate.is_file():
+            continue
+        for line in candidate.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            val = v.strip()
+            if val:
+                merged[k.strip()] = val
+    return merged
+
+
+_ENV_DEFAULTS = _load_env_defaults()
+SERVICE_KEY = os.environ.get("AI_SERVICE_KEY") or _ENV_DEFAULTS.get("AI_SERVICE_KEY", "dev-service-key-change-in-prod")
+OPS_KEY = os.environ.get("AI_OPS_KEY") or _ENV_DEFAULTS.get("AI_OPS_KEY", "dev-ops-key-change-in-prod")
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SIGNING_SECRET") or _ENV_DEFAULTS.get(
+    "WEBHOOK_SIGNING_SECRET", "dev-webhook-hmac-secret-change-in-prod"
+)
+_STATE_LOCK = threading.RLock()
 
 _MOCK_GATEWAY_FIELDS = (
     "openai_base_url",
@@ -56,6 +85,116 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_ts(value: str | None, *, end_of_day: bool = False) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    date_only = len(raw) == 10 and raw[4:5] == "-" and raw[7:8] == "-"
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if date_only and end_of_day:
+        dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return dt
+
+
+def _build_mock_job_result(job_type: str, course_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    if job_type == "knowledge_index_build":
+        docs = _MOCK_STATE["kb_docs"].get(course_id, {})
+        return {
+            "course_id": course_id,
+            "status": "ready",
+            "document_count": len(docs),
+            "chunk_count": len(docs) * 4,
+        }
+    pl = payload or {}
+    duration_sec = max(60, int(pl.get("duration_sec") or 360))
+    mid_sec = duration_sec // 2
+    return {
+        "video_id": pl.get("video_id", "vid_mock"),
+        "duration_sec": duration_sec,
+        "asr_provider_used": "mock_asr",
+        "chapters": [
+            {
+                "order_index": 1,
+                "title": "第 1 节：课程导引与核心概念",
+                "summary": "介绍本讲背景与关键定义。",
+                "start_sec": 0,
+                "end_sec": mid_sec,
+                "knowledge_points": ["核心概念"],
+            },
+            {
+                "order_index": 2,
+                "title": "第 2 节：机制推导与工程实践",
+                "summary": "拆解核心推导步骤与复杂度边界。",
+                "start_sec": mid_sec,
+                "end_sec": duration_sec,
+                "knowledge_points": ["机制推导"],
+            },
+        ],
+        "transcript_segments": [
+            {"start_sec": 0, "end_sec": mid_sec, "text": "第一部分介绍课程背景与关键定义。"},
+            {"start_sec": mid_sec, "end_sec": duration_sec, "text": "第二部分拆解核心推导步骤与工程实践。"},
+        ],
+        "degraded": False,
+    }
+
+
+def _complete_and_dispatch_webhook(job_id: str) -> None:
+    with _STATE_LOCK:
+        job_obj = _MOCK_STATE["jobs"].get(job_id)
+        if not job_obj:
+            return
+        if job_obj.get("status") in ("queued", "running"):
+            job_obj["status"] = "succeeded"
+            job_obj["progress"] = 100
+            if job_obj.get("result") is None:
+                job_obj["result"] = _build_mock_job_result(
+                    job_obj.get("job_type", "video_chapterization"),
+                    job_obj.get("course_id", "crs_mock"),
+                    job_obj.get("payload") or {},
+                )
+            if job_obj.get("duration_ms") is None:
+                job_obj["duration_ms"] = 18
+            job_obj["updated_at"] = _now()
+        callback_url = str(job_obj.get("callback_url") or "").strip()
+        snapshot = dict(job_obj)
+
+    if not callback_url.startswith(("http://", "https://")):
+        return
+    raw_body = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+    ts = str(int(time.time()))
+    sig = "sha256=" + hmac.new(WEBHOOK_SECRET.encode("utf-8"), ts.encode("utf-8") + b"." + raw_body, hashlib.sha256).hexdigest()
+    req = urllib.request.Request(
+        callback_url,
+        data=raw_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Webhook-Timestamp": ts,
+            "X-Webhook-Signature": sig,
+            "Idempotency-Key": f"mock_wh_{job_id}_{snapshot.get('retry_count', 0)}",
+        },
+    )
+    try:
+        parsed_cb = urlsplit(callback_url)
+        if (parsed_cb.hostname or "").lower() in ("127.0.0.1", "localhost", "::1"):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=5):
+                pass
+        else:
+            with urllib.request.urlopen(req, timeout=5):
+                pass
+    except Exception:
+        pass
+
+
 def _mask_secret(val: str) -> str:
     cleaned = val.strip()
     if not cleaned:
@@ -73,7 +212,7 @@ _MOCK_STATE: dict[str, Any] = {
     "calls_total": 0,
     "tokens_total": 0,
     "runtime_config": {
-        "active_provider": "local",
+        "active_provider": "openai",
         "confidence_threshold": 0.28,
         "feature_flags": {
             "enable_v2_harness": False,
@@ -325,9 +464,25 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             if type_f:
                 jobs = [j for j in jobs if j["job_type"] == type_f]
             if start_f:
-                jobs = [j for j in jobs if (j.get("created_at") or "") >= start_f]
+                start_dt = _parse_iso_ts(start_f, end_of_day=False)
+                if start_dt is not None:
+                    jobs = [
+                        j
+                        for j in jobs
+                        if (created_dt := _parse_iso_ts(j.get("created_at"))) is not None and created_dt >= start_dt
+                    ]
+                else:
+                    jobs = [j for j in jobs if (j.get("created_at") or "") >= start_f]
             if end_f:
-                jobs = [j for j in jobs if (j.get("created_at") or "") <= end_f]
+                end_dt = _parse_iso_ts(end_f, end_of_day=True)
+                if end_dt is not None:
+                    jobs = [
+                        j
+                        for j in jobs
+                        if (created_dt := _parse_iso_ts(j.get("created_at"))) is not None and created_dt <= end_dt
+                    ]
+                else:
+                    jobs = [j for j in jobs if (j.get("created_at") or "") <= end_f]
             try:
                 items, pagination = _paginate(jobs, query)
             except ValueError as exc:
@@ -374,7 +529,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             prompt_tokens = int(tokens * 0.6)
             completion_tokens = tokens - prompt_tokens
             prov = _MOCK_STATE["runtime_config"]["active_provider"]
-            cost = 0.0 if str(prov).startswith("local") else round(tokens * 0.0000006, 6)
+            cost = round(tokens * 0.0000006, 6) if str(prov).lower().strip() in ("openai", "gemini") else 0.0
             self._send(
                 200,
                 {
@@ -424,6 +579,14 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 if existing.get("status") == "queued":
                     existing["status"] = "succeeded"
                     existing["progress"] = 100
+                    if existing.get("result") is None:
+                        existing["result"] = _build_mock_job_result(
+                            existing.get("job_type", "video_chapterization"),
+                            existing.get("course_id", "crs_mock"),
+                            existing.get("payload") or {},
+                        )
+                    if existing.get("duration_ms") is None:
+                        existing["duration_ms"] = 18
                     existing["updated_at"] = _now()
                 self._send(200, existing)
                 return
@@ -531,7 +694,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                     validated_rates[str(role_k)] = iv
 
             cfg = _MOCK_STATE["runtime_config"]
-            if body.get("active_provider") in ("local", "openai", "gemini"):
+            if body.get("active_provider") in ("openai", "gemini"):
                 cfg["active_provider"] = body["active_provider"]
             if body.get("confidence_threshold") is not None:
                 try:
@@ -591,49 +754,34 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 return
 
             job_id = f"job_mock_{uuid.uuid4().hex[:8]}"
+            job_type = body.get("job_type", "video_chapterization")
+            course_id = body.get("course_id", "crs_mock")
+            run_inline = bool(body.get("run_inline"))
+            payload = body.get("payload", {})
+            callback_url = str(body.get("callback_url") or "").strip()
             job_obj = {
                 "job_id": job_id,
-                "job_type": body.get("job_type", "video_chapterization"),
-                "course_id": body.get("course_id", "crs_mock"),
-                "status": "succeeded" if body.get("run_inline") else "queued",
-                "progress": 100 if body.get("run_inline") else 0,
+                "job_type": job_type,
+                "course_id": course_id,
+                "status": "succeeded" if run_inline else "queued",
+                "progress": 100 if run_inline else 0,
                 "retry_count": 0,
-                "payload": body.get("payload", {}),
-                "result": {
-                    "chapters": [
-                        {
-                            "order_index": 1,
-                            "title": "第 1 节：课程导引与核心概念",
-                            "summary": "介绍本讲背景与关键定义。",
-                            "start_sec": 0,
-                            "end_sec": 180,
-                            "knowledge_points": ["核心概念"],
-                        },
-                        {
-                            "order_index": 2,
-                            "title": "第 2 节：机制推导与工程实践",
-                            "summary": "拆解核心推导步骤与复杂度边界。",
-                            "start_sec": 180,
-                            "end_sec": 360,
-                            "knowledge_points": ["机制推导"],
-                        },
-                    ],
-                    "transcript_segments": [
-                        {"start_sec": 0, "end_sec": 180, "text": "第一部分介绍课程背景与关键定义。"},
-                        {"start_sec": 180, "end_sec": 360, "text": "第二部分拆解核心推导步骤与工程实践。"},
-                    ],
-                    "degraded": False,
-                }
-                if body.get("run_inline")
-                else None,
+                "callback_url": callback_url,
+                "payload": payload,
+                "result": _build_mock_job_result(job_type, course_id, payload) if run_inline else None,
                 "error_message": None,
-                "duration_ms": 18 if body.get("run_inline") else None,
+                "duration_ms": 18 if run_inline else None,
                 "created_at": _now(),
                 "updated_at": _now(),
             }
-            _MOCK_STATE["jobs"][job_id] = job_obj
-            if idem_key:
-                _MOCK_STATE["idempotency"][idem_key] = job_id
+            with _STATE_LOCK:
+                _MOCK_STATE["jobs"][job_id] = job_obj
+                if idem_key:
+                    _MOCK_STATE["idempotency"][idem_key] = job_id
+            if not run_inline:
+                timer = threading.Timer(0.15, _complete_and_dispatch_webhook, args=(job_id,))
+                timer.daemon = True
+                timer.start()
             self._send(202, job_obj, headers={"Location": f"/v1/jobs/{job_id}"})
             return
 
@@ -849,11 +997,22 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             if isinstance(body.get("override_payload"), dict):
                 job_obj.setdefault("payload", {}).update(body["override_payload"])
             job_obj["retry_count"] = int(job_obj.get("retry_count", 0)) + 1
-            job_obj["status"] = "succeeded" if body.get("run_inline") else "queued"
-            job_obj["progress"] = 100 if body.get("run_inline") else 0
+            run_inline = bool(body.get("run_inline"))
+            job_obj["status"] = "succeeded" if run_inline else "queued"
+            job_obj["progress"] = 100 if run_inline else 0
+            if run_inline:
+                job_obj["result"] = _build_mock_job_result(
+                    job_obj.get("job_type", "video_chapterization"),
+                    job_obj.get("course_id", "crs_mock"),
+                    job_obj.get("payload") or {},
+                )
             job_obj["error_message"] = None
             job_obj["updated_at"] = _now()
             _MOCK_STATE["jobs"][job_id] = job_obj
+            if not run_inline:
+                timer = threading.Timer(0.15, _complete_and_dispatch_webhook, args=(job_id,))
+                timer.daemon = True
+                timer.start()
             self._send(202, job_obj, headers={"Location": f"/v1/jobs/{job_id}"})
             return
 

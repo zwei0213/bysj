@@ -6,7 +6,6 @@ from app.core.config import settings
 from app.core.errors import AppError
 from app.core.text_utils import lexical_cosine_similarity
 from app.providers.asr_provider import asr_client
-from app.providers.embedding_provider import compute_local_feature_hash_vector, cosine_similarity
 from app.providers.llm_provider import llm_client
 from app.services.telemetry_store import telemetry_store
 from app.services.vector_store import knowledge_store
@@ -47,18 +46,14 @@ def _safe_int_sec(val: Any, default: int = 0) -> int:
 
 
 def _window_similarity(text_a: str, text_b: str) -> float:
-    lex = lexical_cosine_similarity(text_a, text_b)
-    vec_a = compute_local_feature_hash_vector(text_a)
-    vec_b = compute_local_feature_hash_vector(text_b)
-    dense = cosine_similarity(vec_a, vec_b)
-    return 0.55 * lex + 0.45 * dense
+    return lexical_cosine_similarity(text_a, text_b, boost_substring=True)
 
 
 class V1SemanticChapterizer:
     """
     V1 视频章节化流水线（支持真实视频文件 ASR + 字幕文件 + 纯文本讲稿三级输入）：
-    1. 若未直接传入字幕且存在真实 `media_url`，自动调用 `asr_client`（云端 API -> 本地 Faster-Whisper）；
-    2. 基于相邻时间窗词法+稠密特征余弦相似度波谷检测（TextTiling 语义边界切分）生成 2~8 个语义章节；
+    1. 若未直接传入字幕且存在真实 `media_url`，自动调用 `asr_client`；
+    2. 基于相邻时间窗词法相似度波谷检测（TextTiling 语义边界切分）辅助计算全时间轴切分参考，并由云端 LLM 生成 2~8 个语义章节；
     3. 长视频超过 60 条字幕时覆盖全视频时间轴均匀抽样（最多 150 条）传入 LLM，确保覆盖至 `duration_sec`；
     4. 严格遵守 Human-in-the-Loop：默认不在 `chapterize()` 阶段提前将未审核字幕写入知识库（仅 `index_immediately=True` 时入库）；
     5. 支持按指定时间区间与指令的单章节重新生成 `regenerate_single_chapter`。
@@ -68,7 +63,6 @@ class V1SemanticChapterizer:
 
     async def chapterize(self, *, course_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         started = time.perf_counter()
-        llm_client.ensure_api_configured()
         video_id = payload.get("video_id", "vid_unknown")
         video_title = payload.get("video_title", "未命名授课视频")
         media_url = (payload.get("media_url") or "").strip()
@@ -78,10 +72,10 @@ class V1SemanticChapterizer:
         topic_hints: list[str] = payload.get("knowledge_points") or []
         index_immediately: bool = payload.get("index_immediately") is True
 
-        asr_provider_used = "provided_subtitle" if provided_segments else ("text_alignment" if raw_text else "placeholder_synthesis")
+        asr_provider_used = "provided_subtitle" if provided_segments else ("text_alignment" if raw_text else "asr_audio")
         asr_degraded = False
 
-        # 若未附带现成字幕且上传了真实视频媒体地址，执行真实语音识别 (Cloud API -> Local Faster-Whisper)
+        # 若未附带现成字幕且上传了真实视频媒体地址，执行真实语音识别（先探测音轨是否存在）
         if not provided_segments and not raw_text and media_url:
             asr_res = await asr_client.transcribe_from_url(media_url)
             asr_provider_used = asr_res.provider_used
@@ -91,37 +85,63 @@ class V1SemanticChapterizer:
             if asr_res.segments:
                 provided_segments = asr_res.segments
 
-        segments, synthesized_placeholder = self._normalize_or_synthesize_segments(
-            video_title=video_title,
+        # 无音轨视频（且未上传字幕/讲稿）允许直接生成基础章节占位草稿，交由教师结合画面校准或发布
+        if asr_provider_used == "silent_video" and not provided_segments and not raw_text:
+            clean_title, _ = telemetry_store.sanitize_output_text(str(video_title or "授课视频").strip() or "授课视频")
+            clean_kps = [
+                telemetry_store.sanitize_output_text(str(k).strip())[0]
+                for k in topic_hints
+                if str(k).strip()
+            ] or [clean_title[:16]]
+            chapters = [
+                {
+                    "order_index": 1,
+                    "title": clean_title,
+                    "summary": "该视频暂无音轨（无音轨视频），系统已自动生成基础章节占位草稿；教师可结合视频画面手动拆分、编辑章节提纲后发布。",
+                    "start_sec": 0,
+                    "end_sec": max(1, duration_sec),
+                    "knowledge_points": clean_kps,
+                }
+            ]
+            elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
+            telemetry_store.record_usage(
+                capability="video_chapterization",
+                course_id=course_id,
+                latency_ms=elapsed_ms,
+                prompt_tokens=0,
+                completion_tokens=0,
+                provider="silent_video",
+                degraded=False,
+            )
+            return {
+                "video_id": video_id,
+                "duration_sec": duration_sec,
+                "asr_provider_used": "silent_video",
+                "strategy_used": self.strategy_name,
+                "degraded": False,
+                "chapters": chapters,
+                "transcript_segments": [],
+            }
+
+        llm_client.ensure_api_configured()
+
+        segments = self._normalize_segments(
             duration_sec=duration_sec,
             raw_text=raw_text,
             provided_segments=provided_segments,
-            topic_hints=topic_hints,
         )
         if segments:
             duration_sec = max(duration_sec, int(segments[-1]["end_sec"]))
 
-        # 基于相邻滑动时间窗相似度波谷切分 2~8 个语义章节
+        # 基于相邻滑动时间窗相似度波谷估算候选章节边界范围，辅助模型切分
         semantic_groups = self._segment_into_semantic_groups(segments)
-        fallback_chapters: list[dict[str, Any]] = []
-
-        for g_idx, group in enumerate(semantic_groups):
-            order_idx = g_idx + 1
-            start_sec = 0 if g_idx == 0 else int(group[0]["start_sec"])
-            end_sec = duration_sec if g_idx == len(semantic_groups) - 1 else int(group[-1]["end_sec"])
-            end_sec = max(start_sec + 1, end_sec)
-            combined_text = " ".join(seg["text"] for seg in group)
-            kp = self._extract_key_phrase(combined_text, video_title, order_idx, topic_hints)
-            fallback_chapters.append({
-                "order_index": order_idx,
-                "title": f"第 {order_idx} 节：{kp}",
-                "summary": combined_text[:120] + ("…" if len(combined_text) > 120 else ""),
-                "start_sec": start_sec,
-                "end_sec": end_sec,
-                "knowledge_points": [kp],
-            })
+        boundary_hints = [
+            f"{0 if g_idx == 0 else int(group[0]['start_sec'])}s-{duration_sec if g_idx == len(semantic_groups) - 1 else max(int(group[0]['start_sec']) + 1, int(group[-1]['end_sec']))}s"
+            for g_idx, group in enumerate(semantic_groups)
+        ]
 
         sampled_segments = self._sample_segments_across_timeline(segments, max_items=150)
+        topic_hint_line = f"教师重点提示知识点：{topic_hints}\n" if topic_hints else ""
         chapters_data, llm_res = await llm_client.complete_json(
             system_prompt=(
                 "你是高校智能教学视频分析助手。请根据给定的覆盖全时间轴的时间戳字幕片段，识别话题转换边界，输出 JSON 数组（2~8 个章节），"
@@ -131,14 +151,20 @@ class V1SemanticChapterizer:
             user_prompt=(
                 f"视频标题：{video_title}\n"
                 f"总时长秒：{duration_sec}\n"
+                f"{topic_hint_line}"
+                f"候选时间段切分参考：{boundary_hints}\n"
                 f"原始字幕总条数：{len(segments)}（已覆盖全轴采样 {len(sampled_segments)} 条代表性字幕）：\n"
                 f"{sampled_segments}"
             ),
-            fallback_obj=fallback_chapters,
         )
 
-        raw_chapters = chapters_data if isinstance(chapters_data, list) and chapters_data else fallback_chapters
-        chapters = self._normalize_and_sanitize_chapters(raw_chapters, fallback_chapters, duration_sec=duration_sec)
+        if not isinstance(chapters_data, list) or not chapters_data:
+            raise AppError(
+                "AI_PROVIDER_INVALID_CHAPTERS",
+                "大模型未能返回有效的视频章节 JSON 数组，请重试或检查模型配置。",
+                status_code=502,
+            )
+        chapters = self._normalize_and_sanitize_chapters(chapters_data, duration_sec=duration_sec)
         sanitized_segments = [
             {
                 "start_sec": int(s["start_sec"]),
@@ -173,7 +199,7 @@ class V1SemanticChapterizer:
                 )
 
         elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
-        is_degraded = bool(llm_res.degraded or asr_degraded or synthesized_placeholder)
+        is_degraded = bool(llm_res.degraded or asr_degraded)
         telemetry_store.record_usage(
             capability="video_chapterization",
             course_id=course_id,
@@ -219,37 +245,12 @@ class V1SemanticChapterizer:
         combined_text = " ".join(str(s.get("text", "")).strip() for s in matched_segs).strip()
         if not combined_text:
             combined_text = str(payload.get("transcript_text") or "").strip()
-        empty_source = not combined_text and not current_title
-
-        kp_primary = self._extract_key_phrase(
-            combined_text or current_title,
-            video_title,
-            1,
-            [instruction[:16]] if instruction and len(instruction) <= 16 else [],
-        )
-        kps = [kp_primary]
-        extra_quoted = [q for q in re.findall(r"[「“\"]([^」”\"]{2,16})[」”\"]", combined_text) if q != kp_primary]
-        if extra_quoted:
-            kps.append(extra_quoted[0])
-
-        if instruction:
-            fallback_title = f"{kp_primary}（{instruction[:14]}）" if kp_primary not in instruction else f"{video_title}：{instruction[:18]}"
-        elif current_title:
-            fallback_title = f"{current_title}（精修版）" if kp_primary in current_title else f"{kp_primary}：{current_title[:16]}"
-        else:
-            fallback_title = f"核心解析：{kp_primary}"
-
-        if combined_text:
-            prefix = f"【按「{instruction[:20]}」重整】" if instruction else ""
-            fallback_summary = f"{prefix}{combined_text[:130]}" + ("…" if len(combined_text) > 130 else "")
-        else:
-            fallback_summary = f"围绕「{current_title or video_title}」（{start_sec}s-{end_sec}s）提炼的核心概念与边界要点。"
-
-        fallback_obj = {
-            "title": fallback_title,
-            "summary": fallback_summary,
-            "knowledge_points": kps[:3],
-        }
+        if not combined_text and not current_title:
+            raise AppError(
+                "EMPTY_CHAPTER_CONTENT",
+                "该时间区间内缺少字幕正文及原章节标题，无法重新生成章节提纲。",
+                status_code=400,
+            )
 
         regen_data, llm_res = await llm_client.complete_json(
             system_prompt=(
@@ -263,23 +264,36 @@ class V1SemanticChapterizer:
                 f"教师重生成指令：{instruction or '提炼更准确的学术标题与核心摘要'}\n"
                 f"区间转写字幕：{combined_text[:1800] or '（暂无字幕正文）'}"
             ),
-            fallback_obj=fallback_obj,
         )
 
-        obj = regen_data if isinstance(regen_data, dict) else fallback_obj
-        clean_title, _ = telemetry_store.sanitize_output_text(str(obj.get("title") or fallback_title).strip())
-        clean_summary, _ = telemetry_store.sanitize_output_text(str(obj.get("summary") or fallback_summary).strip())
-        raw_kps = obj.get("knowledge_points")
-        if isinstance(raw_kps, list) and raw_kps:
-            clean_kps = [
+        if not isinstance(regen_data, dict):
+            raise AppError(
+                "AI_PROVIDER_INVALID_CHAPTERS",
+                "大模型未能返回有效的单章节 JSON 对象，请重试或检查模型配置。",
+                status_code=502,
+            )
+        raw_title = str(regen_data.get("title") or "").strip()
+        raw_summary = str(regen_data.get("summary") or "").strip()
+        if not raw_title or not raw_summary:
+            raise AppError(
+                "AI_PROVIDER_INVALID_CHAPTERS",
+                "大模型返回的单章节缺少有效的 title 或 summary 字段，请重试。",
+                status_code=502,
+            )
+        clean_title, _ = telemetry_store.sanitize_output_text(raw_title)
+        clean_summary, _ = telemetry_store.sanitize_output_text(raw_summary)
+        raw_kps = regen_data.get("knowledge_points")
+        clean_kps = (
+            [
                 telemetry_store.sanitize_output_text(str(k).strip())[0]
                 for k in raw_kps
                 if str(k).strip()
             ]
-        else:
-            clean_kps = [telemetry_store.sanitize_output_text(k)[0] for k in kps]
+            if isinstance(raw_kps, list)
+            else []
+        ) or [clean_title[:16]]
 
-        is_degraded = bool(llm_res.degraded or empty_source)
+        is_degraded = bool(llm_res.degraded)
         elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
         telemetry_store.record_usage(
             capability="chapter_regeneration",
@@ -417,14 +431,17 @@ class V1SemanticChapterizer:
     @staticmethod
     def _normalize_and_sanitize_chapters(
         raw_chapters: list[Any],
-        fallback_chapters: list[dict[str, Any]],
         *,
         duration_sec: int,
     ) -> list[dict[str, Any]]:
         duration_sec = max(1, _safe_int_sec(duration_sec, 1))
         valid_items = [c for c in raw_chapters if isinstance(c, dict) and str(c.get("title") or "").strip()]
         if not valid_items:
-            valid_items = fallback_chapters
+            raise AppError(
+                "AI_PROVIDER_INVALID_CHAPTERS",
+                "大模型返回的章节列表中缺少有效标题，请重试。",
+                status_code=502,
+            )
 
         max_chapters = min(8, duration_sec)
         valid_items = valid_items[:max_chapters]
@@ -470,15 +487,13 @@ class V1SemanticChapterizer:
             normalized[-1]["end_sec"] = max(int(normalized[-1]["end_sec"]), duration_sec)
         return normalized
 
-    def _normalize_or_synthesize_segments(
+    def _normalize_segments(
         self,
         *,
-        video_title: str,
         duration_sec: int,
         raw_text: str,
         provided_segments: list[dict[str, Any]],
-        topic_hints: list[str],
-    ) -> tuple[list[dict[str, Any]], bool]:
+    ) -> list[dict[str, Any]]:
         if provided_segments:
             cleaned: list[dict[str, Any]] = []
             for idx, seg in enumerate(provided_segments):
@@ -493,7 +508,7 @@ class V1SemanticChapterizer:
                         }
                     )
             if cleaned:
-                return cleaned, False
+                return cleaned
 
         if raw_text:
             sentences = [
@@ -508,50 +523,10 @@ class V1SemanticChapterizer:
                     start = idx * step
                     end = duration_sec if idx == len(sentences) - 1 else max(start + 1, (idx + 1) * step)
                     result.append({"start_sec": start, "end_sec": end, "text": sent})
-                return result, False
+                return result
 
-        if not settings.allow_local_fallback:
-            raise AppError(
-                "EMPTY_VIDEO_TRANSCRIPT",
-                "未能从视频中识别出有效语音内容，且未提供字幕文件或讲稿文本，无法生成章节提纲。",
-                status_code=400,
-            )
-
-        # 仅离线测试/评估模式下合成占位提纲并标记 placeholder=True -> degraded=True
-        topics = topic_hints or [
-            f"{video_title}背景与问题定义",
-            f"{video_title}核心数学原理与结构",
-            f"{video_title}工程实现与典型误区分析",
-            f"{video_title}本讲小结与课后思考",
-        ]
-        step = max(15, duration_sec // (len(topics) * 2))
-        synthesized: list[dict[str, Any]] = []
-        cursor = 0
-        for idx, tp in enumerate(topics):
-            mid = min(duration_sec, max(cursor + 1, cursor + step))
-            nxt = duration_sec if idx == len(topics) - 1 else min(duration_sec, max(mid + 1, mid + step))
-            synthesized.append({
-                "start_sec": cursor,
-                "end_sec": mid,
-                "text": f"这一部分重点探讨「{tp}」的核心定义、产生背景以及它在课程体系中的位置。",
-            })
-            synthesized.append({
-                "start_sec": mid,
-                "end_sec": nxt,
-                "text": f"在掌握「{tp}」时，请注意边界条件推导与工程落地中的复杂度权衡。",
-            })
-            cursor = nxt
-        return synthesized, True
-
-    @staticmethod
-    def _extract_key_phrase(text: str, video_title: str, order_idx: int, hints: list[str]) -> str:
-        if order_idx - 1 < len(hints) and hints[order_idx - 1]:
-            return hints[order_idx - 1]
-        quoted = re.findall(r"[「“\"]([^」”\"]{2,18})[」”\"]", text)
-        if quoted:
-            return quoted[0]
-        clean = re.sub(r"^(各位同学好，|接下来我们|接下来|接着|这一部分|我们看|同学们好，|首先我们|最后)", "", text).strip()
-        first_clause = re.split(r"[，。；,.;?!？！]", clean)[0].strip()
-        if 3 <= len(first_clause) <= 22:
-            return first_clause
-        return f"{video_title}核心要点 ({order_idx})"
+        raise AppError(
+            "EMPTY_VIDEO_TRANSCRIPT",
+            "未能从视频中识别出有效语音内容，且未提供字幕文件或讲稿文本，无法生成章节提纲。",
+            status_code=400,
+        )

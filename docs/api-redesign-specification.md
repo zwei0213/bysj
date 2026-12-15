@@ -45,7 +45,7 @@
 | 内部回调平面 | `/internal/v1/webhooks/ai-jobs` | `X-Webhook-Signature` (HMAC-SHA256) + `X-Webhook-Timestamp` + `Idempotency-Key` | 接收 AI 服务异步章节化/索引任务完成通知，幂等更新业务库与章节草稿版本 |
 | 认证与当前用户 | `/api/v1/auth/tokens`, `/api/v1/users/me` | Bearer JWT | 登录签发令牌、获取当前登录角色与权限信息 |
 | 公共与学生学习域 | `/api/v1/courses/*`, `/api/v1/tutor-threads/*`, `/api/v1/quiz-sessions/*`, `/api/v1/users/me/*` | Bearer JWT (`student` / `teacher` / `admin`) | 选课、视频已发布章节与文字稿、边看边问对话、章节自测/个性化测验、错题本、时间戳笔记、个人学习仪表盘与推荐 |
-| 教师教学与校准域 | `/api/v1/teacher/courses/*`, `/api/v1/teacher/videos/*` | Bearer JWT (`teacher` / `admin`) | 课程与班级管理、视频/文档上传与 AI 任务触发、大纲多版本人工校准（拆/合/改/回滚/发布）、AI 批量出题与逐题审题组卷、未解答问题收件箱（一键回流知识库）、助教策略配置、学情看板 |
+| 教师教学与校准域 | `/api/v1/teacher/courses/*`, `/api/v1/teacher/videos/*` | Bearer JWT (`teacher` / `admin`) | 课程与班级管理、视频/文档上传与 AI 任务触发、大纲多版本人工校准（拆/合/改/回滚/发布）、AI 批量出题与逐题审题发布、未解答问题收件箱（一键回流知识库）、助教策略配置、学情看板 |
 | 管理与 AI 治理域 | `/api/v1/admin/*` | Bearer JWT (`admin`) | 域 1 组织与账号权限、域 2 课程审核上下架、域 3 AI 生产监控台（代理 `/v1/ops`）、域 4 AI 质量抽检与问题样本队列、域 5 平台数据看板与报表导出、域 6 全站公告/反馈工单/操作审计日志 |
 
 ---

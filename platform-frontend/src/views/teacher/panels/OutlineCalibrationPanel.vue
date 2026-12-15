@@ -15,6 +15,7 @@ const outlineVersions = ref([])
 const editableChapters = ref([])
 const changeNote = ref('教师人工微调章节标题、提要与跳转时间戳')
 const syncingJob = ref(false)
+const retryingJob = ref(false)
 const jobProgress = ref(0)
 const savingVersion = ref(false)
 const regeneratingIdx = ref(-1)
@@ -29,6 +30,8 @@ const submittingQuality = ref(false)
 let pollTimer = null
 let isUnmounted = false
 let selectSeq = 0
+let pollErrorCount = 0
+let localChapterSeed = 0
 
 const isProcessing = computed(() => videoMeta.value?.outline_status === 'processing')
 
@@ -48,6 +51,7 @@ onUnmounted(() => {
 function decorateChapters(rawChapters) {
   return JSON.parse(JSON.stringify(rawChapters || [])).map((ch) => ({
     ...ch,
+    _localKey: ch.chapter_id || `loc_${++localChapterSeed}`,
     knowledge_points: Array.isArray(ch.knowledge_points) ? ch.knowledge_points : [],
     _kpStr: (ch.knowledge_points || []).join(', '),
     _instruction: '',
@@ -65,6 +69,7 @@ async function selectVideo(vid) {
   const seq = ++selectSeq
   selectedVideoId.value = vid
   clearPoll()
+  pollErrorCount = 0
   jobProgress.value = 0
   failedErrorMsg.value = ''
   regenErrorMsg.value = ''
@@ -106,6 +111,24 @@ async function selectVideo(vid) {
   }
 }
 
+async function handleRetryVideoJob() {
+  const targetVid = selectedVideoId.value
+  if (!targetVid || retryingJob.value) return
+  retryingJob.value = true
+  failedErrorMsg.value = ''
+  actionErrorMsg.value = ''
+  try {
+    await teacherApi.retryVideoJob(targetVid)
+    emit('notify', '已重新提交视频智能章节化任务，正在后台处理...')
+    emit('refresh-courses')
+    await selectVideo(targetVid)
+  } catch (err) {
+    actionErrorMsg.value = err.message || '重新提交章节化任务失败'
+  } finally {
+    retryingJob.value = false
+  }
+}
+
 async function pollVideoJob() {
   const targetVid = selectedVideoId.value
   const seq = selectSeq
@@ -114,6 +137,7 @@ async function pollVideoJob() {
   try {
     const syncRes = await teacherApi.syncVideoJob(targetVid)
     if (isUnmounted || seq !== selectSeq || selectedVideoId.value !== targetVid) return
+    pollErrorCount = 0
     jobProgress.value = Math.max(0, Math.min(100, Number(syncRes?.progress ?? 0)))
     if (syncRes.outline_status !== 'processing') {
       clearPoll()
@@ -130,7 +154,12 @@ async function pollVideoJob() {
     }
   } catch (err) {
     if (!isUnmounted && seq === selectSeq) {
+      pollErrorCount += 1
       actionErrorMsg.value = err.message || '同步视频处理进度失败'
+      if (pollErrorCount >= 5) {
+        clearPoll()
+        actionErrorMsg.value = `${actionErrorMsg.value}（多次同步失败，已暂停自动轮询，请点击手动重试）`
+      }
     }
   } finally {
     syncingJob.value = false
@@ -178,6 +207,7 @@ function addEmptyChapter() {
   const endSec = Math.max(startSec + 60, maxDur)
   editableChapters.value.push({
     chapter_id: '',
+    _localKey: `loc_${++localChapterSeed}`,
     order_index: editableChapters.value.length + 1,
     title: `新增第 ${editableChapters.value.length + 1} 节`,
     summary: '',
@@ -199,9 +229,17 @@ function deleteChapter(idx) {
 function splitChapter(idx) {
   const ch = editableChapters.value[idx]
   syncKpArray(ch)
-  const mid = Math.floor((Number(ch.start_sec) + Number(ch.end_sec)) / 2)
+  const start = Number(ch.start_sec || 0)
+  const end = Number(ch.end_sec || start)
+  if (end - start < 2) {
+    actionErrorMsg.value = '当前章节时长不足 2 秒，无法继续拆分'
+    return
+  }
+  actionErrorMsg.value = ''
+  const mid = Math.floor((start + end) / 2)
   editableChapters.value.splice(idx + 1, 0, {
     chapter_id: '',
+    _localKey: `loc_${++localChapterSeed}`,
     order_index: idx + 2,
     title: `${ch.title}（续）`,
     summary: ch.summary,
@@ -212,6 +250,9 @@ function splitChapter(idx) {
     _instruction: '',
   })
   ch.end_sec = mid
+  editableChapters.value.forEach((c, i) => {
+    c.order_index = i + 1
+  })
 }
 
 function mergeWithNext(idx) {
@@ -226,6 +267,9 @@ function mergeWithNext(idx) {
   cur.knowledge_points = Array.from(new Set([...(cur.knowledge_points || []), ...(nxt.knowledge_points || [])]))
   cur._kpStr = cur.knowledge_points.join(', ')
   editableChapters.value.splice(idx + 1, 1)
+  editableChapters.value.forEach((c, i) => {
+    c.order_index = i + 1
+  })
 }
 
 async function regenerateSingleChapter(idx) {
@@ -424,12 +468,21 @@ function formatChangeNote(note) {
       </div>
 
       <!-- 智能切分、重生成或保存发布报错提示条 -->
-      <div v-if="failedErrorMsg || regenErrorMsg || actionErrorMsg" class="callout" style="margin-top: 16px; border-color: #ef4444; background: #fef2f2; color: #991b1b;">
+      <div v-if="failedErrorMsg || regenErrorMsg || actionErrorMsg" class="callout" style="margin-top: 16px; border-color: #ef4444; background: #fef2f2; color: #991b1b; align-items: center;">
         <span class="callout-icon" aria-hidden="true">!</span>
         <div class="block-body">
           <strong>{{ actionErrorMsg ? '操作失败' : '智能生成失败' }}</strong>
           <div style="margin-top: 4px; font-size: 13px;">{{ actionErrorMsg || failedErrorMsg || regenErrorMsg }}</div>
         </div>
+        <button
+          v-if="videoMeta?.outline_status === 'failed' && !actionErrorMsg"
+          type="button"
+          class="btn btn-sm btn-outline"
+          :disabled="retryingJob"
+          @click="handleRetryVideoJob"
+        >
+          {{ retryingJob ? '重试提交中...' : '重新生成提纲' }}
+        </button>
       </div>
     </section>
 
@@ -483,7 +536,7 @@ function formatChangeNote(note) {
       <div v-if="editableChapters.length" class="chapter-editor-list">
         <div
           v-for="(ch, idx) in editableChapters"
-          :key="idx"
+          :key="ch._localKey || ch.chapter_id || idx"
           class="block-row editor-block"
           draggable="true"
           @dragstart="onDragStart(idx)"

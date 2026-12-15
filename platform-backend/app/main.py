@@ -72,7 +72,7 @@ async def sync_backend_ai_model_config() -> None:
 
     patch_payload: dict[str, object] = {}
     prov = settings.ai_provider.strip().lower()
-    if prov in ("local", "openai", "gemini"):
+    if prov in ("openai", "gemini"):
         patch_payload["active_provider"] = prov
     if gw_patch:
         patch_payload["model_gateway"] = gw_patch

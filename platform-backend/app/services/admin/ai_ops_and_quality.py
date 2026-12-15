@@ -36,6 +36,8 @@ async def list_admin_ai_jobs(
     if start_time or end_time:
         s_dt = parse_flexible_datetime(start_time)
         e_dt = parse_flexible_datetime(end_time)
+        if e_dt is not None and end_time and re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_time.strip()):
+            e_dt = e_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
         filtered: list[dict[str, Any]] = []
         for job in items:
             j_ts = job.get("created_at") or job.get("updated_at")
@@ -373,6 +375,7 @@ async def create_spot_check(
     db.add(sample)
     db.flush()
     if clean_correction:
+        db.commit()
         res = await ai_client.ops_submit_feedback_sample(
             {
                 "sample_id": sample.id,

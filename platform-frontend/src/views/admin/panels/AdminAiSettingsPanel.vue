@@ -14,7 +14,7 @@ const DASHSCOPE_DEFAULT_ASR_MODEL = 'paraformer-v2'
 const DASHSCOPE_DEFAULT_OCR_MODEL = 'qwen-vl-ocr'
 
 const localConfig = ref({
-  active_provider: 'local',
+  active_provider: 'openai',
   asr_provider: 'dashscope',
   confidence_threshold: 0.28,
   student_rate_limit: 30,
@@ -27,6 +27,11 @@ const localConfig = ref({
   openai_embedding_model: '',
   openai_asr_model: '',
   openai_ocr_model: '',
+  gemini_api_key_input: '',
+  gemini_api_key_masked: '',
+  has_gemini_api_key: false,
+  gemini_model: '',
+  gemini_embedding_model: '',
   input_filter_enabled: true,
   output_filter_enabled: true,
 })
@@ -50,7 +55,7 @@ watch(
     const gw = cfg?.model_gateway || {}
     const sf = cfg?.safety_filter || {}
     localConfig.value = {
-      active_provider: cfg?.active_provider || 'local',
+      active_provider: cfg?.active_provider && cfg.active_provider !== 'local' ? cfg.active_provider : 'openai',
       asr_provider: (gw.asr_provider && gw.asr_provider !== 'gemini') ? gw.asr_provider : ((cfg?.asr_provider && cfg.asr_provider !== 'gemini') ? cfg.asr_provider : 'dashscope'),
       confidence_threshold: cfg?.confidence_threshold ?? 0.28,
       student_rate_limit: Number(stuLimit || 30),
@@ -63,6 +68,11 @@ watch(
       openai_embedding_model: gw.openai_embedding_model ?? cfg?.openai_embedding_model ?? '',
       openai_asr_model: gw.openai_asr_model ?? cfg?.openai_asr_model ?? '',
       openai_ocr_model: gw.openai_ocr_model ?? cfg?.openai_ocr_model ?? '',
+      gemini_api_key_input: '',
+      gemini_api_key_masked: gw.gemini_api_key_masked || '',
+      has_gemini_api_key: Boolean(gw.has_gemini_api_key),
+      gemini_model: gw.gemini_model ?? cfg?.gemini_model ?? 'gemini-2.5-flash',
+      gemini_embedding_model: gw.gemini_embedding_model ?? cfg?.gemini_embedding_model ?? 'text-embedding-004',
       input_filter_enabled: sf.input_filter_enabled !== false,
       output_filter_enabled: sf.output_filter_enabled !== false,
     }
@@ -94,6 +104,8 @@ async function saveRuntimeConfig() {
       openai_embedding_model: String(localConfig.value.openai_embedding_model || '').trim(),
       openai_asr_model: String(localConfig.value.openai_asr_model || '').trim(),
       openai_ocr_model: String(localConfig.value.openai_ocr_model || '').trim(),
+      gemini_model: String(localConfig.value.gemini_model || '').trim(),
+      gemini_embedding_model: String(localConfig.value.gemini_embedding_model || '').trim(),
     }
     if (String(localConfig.value.asr_provider || '').trim()) {
       modelGateway.asr_provider = String(localConfig.value.asr_provider).trim()
@@ -101,9 +113,12 @@ async function saveRuntimeConfig() {
     if ((localConfig.value.openai_api_key_input || '').trim()) {
       modelGateway.openai_api_key = localConfig.value.openai_api_key_input.trim()
     }
+    if ((localConfig.value.gemini_api_key_input || '').trim()) {
+      modelGateway.gemini_api_key = localConfig.value.gemini_api_key_input.trim()
+    }
 
     await adminApi.patchAiRuntimeConfig({
-      active_provider: localConfig.value.active_provider || 'local',
+      active_provider: localConfig.value.active_provider && localConfig.value.active_provider !== 'local' ? localConfig.value.active_provider : 'openai',
       confidence_threshold: Number(localConfig.value.confidence_threshold),
       model_gateway: modelGateway,
       rate_limit_per_minute: {
@@ -117,6 +132,7 @@ async function saveRuntimeConfig() {
       },
     })
     localConfig.value.openai_api_key_input = ''
+    localConfig.value.gemini_api_key_input = ''
     emit('notify', '模型网关配置、密钥与安全限额已在线保存并即时生效。')
     emit('refresh')
   } catch (err) {
@@ -148,7 +164,6 @@ async function saveRuntimeConfig() {
           <div class="field">
             <label class="label-text" for="ai-active-provider">主推理引擎通道 (Active Provider)</label>
             <select id="ai-active-provider" v-model="localConfig.active_provider" class="select">
-              <option value="local">本地离线混合引擎 (local)</option>
               <option value="openai">OpenAI 兼容接口 / 百炼 (openai)</option>
               <option value="gemini">Google Gemini 多模态接口 (gemini)</option>
             </select>
@@ -205,6 +220,37 @@ async function saveRuntimeConfig() {
           </div>
         </div>
 
+        <div v-if="localConfig.active_provider === 'gemini'" class="grid-2">
+          <div class="field">
+            <label class="label-text" for="gemini-api-key">
+              Google Gemini API Key
+              <span v-if="localConfig.has_gemini_api_key" class="badge badge-success" style="margin-left: 6px;">
+                已配置（{{ localConfig.gemini_api_key_masked }}）
+              </span>
+              <span v-else class="badge badge-warning" style="margin-left: 6px;">尚未配置密钥</span>
+            </label>
+            <input
+              id="gemini-api-key"
+              v-model="localConfig.gemini_api_key_input"
+              type="password"
+              autocomplete="new-password"
+              class="input"
+              :placeholder="localConfig.has_gemini_api_key ? '留空保持原密钥不变，输入新密钥将覆盖更新...' : '请输入 Gemini API Key (AIza...)...'"
+            />
+          </div>
+          <div class="field">
+            <label class="label-text" for="gemini-model">Gemini 对话与出题模型</label>
+            <input id="gemini-model" v-model="localConfig.gemini_model" class="input" placeholder="例如：gemini-2.5-flash" />
+          </div>
+        </div>
+
+        <div v-if="localConfig.active_provider === 'gemini'" class="grid-2">
+          <div class="field">
+            <label class="label-text" for="gemini-embed-model">Gemini 向量嵌入模型（选填）</label>
+            <input id="gemini-embed-model" v-model="localConfig.gemini_embedding_model" class="input" placeholder="例如：text-embedding-004" />
+          </div>
+        </div>
+
         <div class="grid-2">
           <div class="field">
             <label class="label-text" for="ali-asr-model">视频语音识别模型 (ASR Model)</label>
@@ -242,6 +288,17 @@ async function saveRuntimeConfig() {
             <label class="label-text" for="rl-teacher">授课教师每分钟智能服务调用限额（次/分钟）</label>
             <input id="rl-teacher" v-model.number="localConfig.teacher_rate_limit" type="number" min="1" max="1200" class="input" />
           </div>
+        </div>
+
+        <div class="grid-2">
+          <label class="check-row">
+            <input type="checkbox" v-model="localConfig.input_filter_enabled" />
+            <span>启用输入提问敏感词拦截</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" v-model="localConfig.output_filter_enabled" />
+            <span>启用输出回答敏感词脱敏</span>
+          </label>
         </div>
 
         <div class="field">
@@ -282,5 +339,14 @@ async function saveRuntimeConfig() {
   display: flex;
   flex-direction: column;
   gap: var(--spacing-4);
+}
+
+.check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-label);
+  color: var(--color-ink);
+  cursor: pointer;
 }
 </style>

@@ -204,18 +204,6 @@ class V1CourseRagEngine:
                 }
             )
 
-        if corrected_refs:
-            raw_fb = self._compose_correction_fallback(question=question, corrected_refs=corrected_refs, tone=tone)
-        else:
-            raw_fb = self._compose_grounded_answer(
-                question=question,
-                hits=qualified_hits or hits,
-                quick_action=quick_action,
-                video_ctx=video_ctx,
-                tone=tone,
-            )
-        fallback_answer, _ = telemetry_store.sanitize_output_text(raw_fb)
-
         correction_block = _format_correction_block(corrected_refs)
         context_block = "\n\n".join(
             f"[资料{i + 1}: {h['title']}"
@@ -241,7 +229,6 @@ class V1CourseRagEngine:
         effective_score = max(top_score, corrected_refs[0]["score"] if corrected_refs else 0.0)
         return {
             "citations": citations,
-            "fallback_answer": fallback_answer,
             "sys_prompt": sys_prompt,
             "usr_prompt": usr_prompt,
             "followups": self._build_followups(primary_title, quick_action),
@@ -268,7 +255,7 @@ class V1CourseRagEngine:
             latency_ms=elapsed_ms,
             prompt_tokens=len(question),
             completion_tokens=len(answer),
-            provider="local-guardrail",
+            provider="course-guardrail",
             degraded=False,
         )
         return {
@@ -346,14 +333,6 @@ class V1CourseRagEngine:
                 )
 
             # 开放超纲解答模式（allow_out_of_syllabus=True 或 strict_course_only=False）
-            fallback_oos = self._compose_out_of_syllabus_answer(
-                question=question,
-                quick_action=quick_action,
-                video_ctx=video_ctx,
-                tone=tone,
-            )
-            fallback_oos, _ = telemetry_store.sanitize_output_text(fallback_oos)
-
             llm_res = await llm_client.complete_text(
                 system_prompt=(
                     f"你是本课程 AI 助教（语气风格：{tone}）。当前课程讲义未直接覆盖该问题，"
@@ -361,7 +340,6 @@ class V1CourseRagEngine:
                     f"{action_hint}"
                 ),
                 user_prompt=f"{history_block}学生提问：{question}",
-                fallback_text=fallback_oos,
             )
             final_oos, _ = telemetry_store.sanitize_output_text(llm_res.content)
 
@@ -409,7 +387,6 @@ class V1CourseRagEngine:
         llm_res = await llm_client.complete_text(
             system_prompt=prepared["sys_prompt"],
             user_prompt=prepared["usr_prompt"],
-            fallback_text=prepared["fallback_answer"],
         )
 
         final_answer, _ = telemetry_store.sanitize_output_text(llm_res.content)
@@ -500,19 +477,9 @@ class V1CourseRagEngine:
             yield {"event": "done", "data": guardrail_block}
             return
 
-        # 若为允许离线回退的 local 模式，直接走确定性结果并分片打字机流式推送
-        if not llm_client.is_api_configured():
-            result = await self.generate_reply(payload)
-            text = result["answer"]
-            step = 14
-            for i in range(0, len(text), step):
-                yield {"event": "delta", "delta": text[i : i + step]}
-                await asyncio.sleep(0.015)
-            yield {"event": "done", "data": result}
-            return
-
-        # 云端 LLM 真实流式路径：使用共享的指代消解双路检索 -> 跨 token 滑动窗口脱敏 -> 实时流式推送与遥测
+        # 云端 LLM 真实流式路径：校验 API 配置 -> 指代消解双路检索 -> 跨 token 滑动窗口脱敏 -> 实时流式推送与遥测
         try:
+            llm_client.ensure_api_configured()
             hits = await self._retrieve_context_hits(
                 course_id=course_id,
                 question=question,
@@ -566,18 +533,12 @@ class V1CourseRagEngine:
                     corrected_refs=corrected_refs,
                 )
                 citations = prepared["citations"]
-                fallback_txt = prepared["fallback_answer"]
                 sys_prompt = prepared["sys_prompt"]
                 usr_prompt = prepared["usr_prompt"]
                 followups = prepared["followups"]
                 confidence = prepared["confidence"]
             else:
                 citations = []
-                fallback_txt = telemetry_store.sanitize_output_text(
-                    self._compose_out_of_syllabus_answer(
-                        question=question, quick_action=quick_action, video_ctx=video_ctx, tone=tone
-                    )
-                )[0]
                 sys_prompt = (
                     f"你是本课程 AI 助教（语气风格：{tone}）。当前课程讲义未直接覆盖该问题，"
                     f"允许结合学科通用原理严谨作答，但必须在回答中明确注明“该部分属于课程讲义外的拓展补充”。{action_hint}"
@@ -602,7 +563,6 @@ class V1CourseRagEngine:
             async for delta in llm_client.stream_text(
                 sys_prompt,
                 usr_prompt,
-                fallback_text=fallback_txt,
                 state_out=stream_state,
             ):
                 if not delta:
@@ -667,112 +627,6 @@ class V1CourseRagEngine:
                 "suggested_followups": followups,
             },
         }
-
-    @staticmethod
-    def _compose_out_of_syllabus_answer(
-        *,
-        question: str,
-        quick_action: str | None,
-        video_ctx: dict[str, Any] | None,
-        tone: str,
-    ) -> str:
-        greeting = "同学你好！" if tone != "strict" else ""
-        ctx_prefix = ""
-        if video_ctx and video_ctx.get("timestamp_sec") is not None:
-            ctx_prefix = f"结合您当前在 `{_format_mmss(video_ctx['timestamp_sec'])}` 处的延伸思考，"
-
-        topic_focus = question[:28]
-        notice = "（注：**该部分属于课程讲义外的拓展补充**，仅供课外延伸理解参考，不纳入本课必考讲义范围。）"
-
-        if quick_action == "explain_simply":
-            return (
-                f"{greeting}{ctx_prefix}关于「{topic_focus}」的直观理解如下：\n\n"
-                f"从学科通用原理来看，我们可以把它类比为“明确基本假设 -> 建立结构化映射 -> 校验适用边界”的三步机制。"
-                f"抓住其解决的核心矛盾与输入输出约束，就能建立清晰直觉。\n\n{notice}"
-            )
-        if quick_action == "give_example":
-            return (
-                f"{greeting}{ctx_prefix}围绕「{topic_focus}」给出一个通用学科场景示例：\n\n"
-                f"1. **原理抽象**：先界定系统的状态变量与核心约束条件；\n"
-                f"2. **实例推演**：在小规模标准输入下验证性质是否成立，再观察大规模或边界退化情况下的复杂度与稳定性表现。\n\n{notice}"
-            )
-        if quick_action == "summarize_key_points":
-            return (
-                f"{greeting}{ctx_prefix}为您梳理「{topic_focus}」的通用核心要点：\n\n"
-                f"- **要点 1（核心定义）**：明确概念解决的根本问题与数学/工程前提；\n"
-                f"- **要点 2（关键机制）**：理清核心变换步骤及与其他方法的主要区别；\n"
-                f"- **要点 3（适用边界）**：关注计算开销、近似假设及极端输入下的局限性。\n\n{notice}"
-            )
-
-        return (
-            f"{greeting}{ctx_prefix}针对您提出的「{topic_focus}」，从学科通用原理来看：\n\n"
-            f"该问题通常需要从**基本定义与前置假设**、**核心推导或演化机制**以及**实际应用中的复杂度/边界权衡**三个维度综合分析。"
-            f"建议在理解通用框架后，再与本门课程已学的核心模型方法进行对比印证。\n\n{notice}"
-        )
-
-    @staticmethod
-    def _compose_grounded_answer(
-        *,
-        question: str,
-        hits: list[dict[str, Any]],
-        quick_action: str | None,
-        video_ctx: dict[str, Any] | None,
-        tone: str,
-    ) -> str:
-        primary = hits[0]
-        time_ref = (
-            f"（对应视频时间点 `{_format_mmss(primary['timestamp_sec'])}`）"
-            if primary.get("timestamp_sec") is not None
-            else ""
-        )
-        ctx_prefix = ""
-        if video_ctx and video_ctx.get("timestamp_sec") is not None:
-            ctx_prefix = f"结合您正在观看的「{video_ctx.get('chapter_title') or '当前片段'}」（`{_format_mmss(video_ctx['timestamp_sec'])}`），"
-
-        if quick_action == "explain_simply":
-            return (
-                f"{ctx_prefix}我们用更直观的方式来理解：\n\n"
-                f"可以把该知识点想象成“先筛选关键线索、再按权重综合决策”的过程。"
-                f"根据课程资料《{primary['title']}》{time_ref}的核心阐述：\n"
-                f"> {primary['snippet']}\n\n"
-                f"简单来说，抓住输入条件、核心变换与适用边界这三步，就能轻松掌握「{question[:24]}」。"
-            )
-        if quick_action == "give_example":
-            return (
-                f"{ctx_prefix}下面结合《{primary['title']}》{time_ref}给出一个具体实例：\n\n"
-                f"1. **课程原理解析**：{primary['snippet']}\n"
-                f"2. **典型应用场景**：在实际做题或工程实现中，先检查输入维度/边界约束，再代入上述核心公式或流程逐步验证，即可避免常见失分点。"
-            )
-        if quick_action == "summarize_key_points":
-            bullets = "\n".join(f"- **要点 {i + 1}**（源自《{h['title']}》）：{h['snippet'][:90]}" for i, h in enumerate(hits))
-            return f"{ctx_prefix}为您提炼本问题关联的核心复习要点：\n\n{bullets}"
-
-        supporting = ""
-        if len(hits) > 1:
-            supporting = f"\n\n此外，参考《{hits[1]['title']}》的补充说明：{hits[1]['snippet'][:120]}"
-
-        greeting = "同学你好！" if tone != "strict" else ""
-        return (
-            f"{greeting}{ctx_prefix}根据课程资料《{primary['title']}》{time_ref}：\n\n"
-            f"{primary['snippet']}"
-            f"{supporting}\n\n"
-            f"您可以点击下方引用来源一键跳转至对应视频位置或讲义段落进行对照验证。"
-        )
-
-    @staticmethod
-    def _compose_correction_fallback(
-        *,
-        question: str,
-        corrected_refs: list[dict[str, Any]],
-        tone: str,
-    ) -> str:
-        primary = corrected_refs[0]
-        greeting = "同学你好！" if tone != "strict" else ""
-        return (
-            f"{greeting}针对您提出的「{question[:32]}」，结合课程人工核准纠偏标准解答如下：\n\n"
-            f"{primary['expected_correction']}\n\n"
-            f"（以上解答依据《课程人工纠偏标准库》核准结论生成。）"
-        )
 
     @staticmethod
     def _build_followups(source_title: str, quick_action: str | None) -> list[str]:

@@ -39,10 +39,9 @@ def _setup_dual_apps(tmp_path: Path):
     ai_cfg.settings.ai_service_key = PROD_SVC_KEY
     ai_cfg.settings.ai_ops_key = PROD_OPS_KEY
     ai_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
-    ai_cfg.settings.ai_provider = "local"
-    ai_cfg.settings.openai_api_key = ""
+    ai_cfg.settings.ai_provider = "openai"
+    ai_cfg.settings.openai_api_key = "sk-test-offline-mock-key"
     ai_cfg.settings.gemini_api_key = ""
-    ai_cfg.settings.allow_local_fallback = True
     ai_cfg.settings.data_dir = str(tmp_path / "ai_runtime")
 
     ai_asr_mod = importlib.import_module("app.providers.asr_provider")
@@ -75,6 +74,7 @@ def _setup_dual_apps(tmp_path: Path):
     plat_cfg.settings.bootstrap_admin_username = "admin"
     plat_cfg.settings.bootstrap_admin_password = ADMIN_PWD
     plat_cfg.settings.cors_allowed_origins = "https://learn.cracmheart.com"
+    plat_cfg.settings.platform_callback_url = ""
 
     xlsx_mod = importlib.import_module("app.services.xlsx_service")
     plat_main = importlib.import_module("app.main")
@@ -311,7 +311,13 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         comp = client.post(
             f"/api/v1/teacher/video-uploads/{upload_id}/complete",
             headers=tea_h,
-            json={"title": "投机采样分片合并视频", "knowledge_points": ["Draft Model", "Rejection Sampling"], "run_inline": True},
+            json={
+                "title": "投机采样分片合并视频",
+                "knowledge_points": ["Draft Model", "Rejection Sampling"],
+                "subtitle_filename": "spec.srt",
+                "subtitle_text": "1\n00:00:00,000 --> 00:00:02,000\n本节介绍 Draft Model 起草模型与异步校验流程。\n\n2\n00:00:02,000 --> 00:00:04,000\n重点讲解 Rejection Sampling 的无损接收特性与加速收益。\n",
+                "run_inline": True,
+            },
         )
         assert comp.status_code == 202, comp.text
         vid_id = comp.json()["data"]["video_id"]
@@ -320,7 +326,13 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         comp_retry = client.post(
             f"/api/v1/teacher/video-uploads/{upload_id}/complete",
             headers=tea_h,
-            json={"title": "投机采样分片合并视频", "knowledge_points": ["Draft Model", "Rejection Sampling"], "run_inline": True},
+            json={
+                "title": "投机采样分片合并视频",
+                "knowledge_points": ["Draft Model", "Rejection Sampling"],
+                "subtitle_filename": "spec.srt",
+                "subtitle_text": "1\n00:00:00,000 --> 00:00:02,000\n本节介绍 Draft Model 起草模型与异步校验流程。\n\n2\n00:00:02,000 --> 00:00:04,000\n重点讲解 Rejection Sampling 的无损接收特性与加速收益。\n",
+                "run_inline": True,
+            },
         )
         assert comp_retry.status_code == 202, comp_retry.text
         assert comp_retry.json()["data"]["video_id"] == vid_id
@@ -367,7 +379,7 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         assert client.get(f"/api/v1/teacher/videos/{del_vid_id}/outline-versions", headers=tea_h).status_code == 404
         assert not any(c["source_type"] == "video_transcript" and del_vid_id in c["source_id"] for c in ai_kb_store.list_course_chunks(course_id))
 
-        # 6. 班级分班分组、手动出题/编辑选项答案、组卷班级与次数限制校验
+        # 6. 班级分班分组、手动出题/编辑选项答案、测验班级与次数限制校验
         cls_a = client.post(
             f"/api/v1/teacher/courses/{course_id}/classes",
             headers=tea_h,
