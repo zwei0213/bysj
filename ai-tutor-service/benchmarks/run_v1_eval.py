@@ -1,5 +1,5 @@
 """
-AI 助教服务 (v1.0) 内置基础自测与量化评估脚本（方案 3.2-#3 交付物）。
+AI 助教服务 (v1.0) 内置基础自测与量化评估脚本。
 
 设计说明：
 - 采用纯同步协程驱动器 `_drive_coroutine_sync` 执行真实业务策略（零 `asyncio.new_event_loop` / 零 loopback socketpair），
@@ -658,7 +658,7 @@ def format_markdown_report(report: dict[str, Any]) -> str:
 
     return f"""# 智能学习平台 AI 助教服务 (v1.0) —— 基础自测数据集与量化评估报告
 
-> **对应合作方案交付项**：第 3.2 节 #3《内置基础自测数据集与量化评测基线（支撑 V1 交付验收与 V2 Harness 回归对比）》  
+> **评测基线说明**：内置自测数据集与量化评测基线（支撑 V1 回归验收与 V2 策略对比）  
 > **实测执行时间**：`{report['evaluated_at']}`  
 > **评测运行模式**：`{report['runtime_mode']}`  
 > **评测总耗时**：`{report['total_elapsed_ms']} ms`  

@@ -157,11 +157,24 @@ class LlmProviderClient:
                 stream=True,
                 **call_kwargs,
             )
+            thinking_emitted = False
             async for chunk in stream:
-                delta = getattr(chunk.choices[0].delta, "content", None) if chunk.choices else None
+                delta_obj = chunk.choices[0].delta if getattr(chunk, "choices", None) else None
+                if delta_obj is None:
+                    continue
+                delta = getattr(delta_obj, "content", None)
                 if delta:
+                    if state_out is not None:
+                        state_out["phase"] = "answering"
                     emitted = True
                     yield delta
+                    continue
+                reasoning_delta = getattr(delta_obj, "reasoning_content", None)
+                if reasoning_delta and not thinking_emitted:
+                    thinking_emitted = True
+                    if state_out is not None:
+                        state_out["phase"] = "thinking"
+                    yield ""
             if not emitted:
                 raise AppError(
                     "AI_PROVIDER_EMPTY_RESPONSE",

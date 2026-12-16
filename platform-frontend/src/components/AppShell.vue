@@ -344,7 +344,7 @@ function formatNotifContent(text) {
                 :class="{ active: currentTeacherTab === 'questions' }"
                 @click="mobileNavOpen = false"
               >
-                <span>题库审阅与管理</span>
+                <span>题库与测验</span>
               </router-link>
               <router-link
                 :to="{ path: '/teacher', query: { tab: 'operations' } }"

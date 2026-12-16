@@ -20,7 +20,6 @@ class V1KnowledgeQuizGenerator:
 
     async def generate_questions(self, payload: dict[str, Any]) -> dict[str, Any]:
         started = time.perf_counter()
-        llm_client.ensure_api_configured()
         course_id: str = payload["course_id"]
         mode: str = payload.get("mode", "chapter_practice")
         scope: dict[str, Any] = payload.get("scope") or {}
@@ -51,13 +50,24 @@ class V1KnowledgeQuizGenerator:
                 for topic, score in low_mastery:
                     if score < 0.7 and topic not in target_topics:
                         target_topics.append(topic)
+                if not target_topics and low_mastery:
+                    for topic, _score in low_mastery[:3]:
+                        if topic not in target_topics:
+                            target_topics.append(topic)
             for wrong_stem in (learner_profile.get("recent_wrong_question_stems") or [])[:2]:
                 if wrong_stem:
                     target_topics.append(wrong_stem[:18])
             for asked_q in (learner_profile.get("recent_asked_questions") or [])[:2]:
                 if asked_q and asked_q[:18] not in target_topics:
                     target_topics.append(asked_q[:18])
+            for watched in (learner_profile.get("watched_topics") or [])[:3]:
+                if watched and watched not in target_topics:
+                    target_topics.append(watched)
         target_topics.extend(scope.get("knowledge_points") or [])
+
+        if mode == "personalized_diagnostic" and not target_topics:
+            raise AppError("NO_LEARNING_HISTORY", "请进行课程学习", status_code=400)
+        llm_client.ensure_api_configured()
 
         course_chunks = await knowledge_store.list_course_chunks_async(course_id)
         if video_ids:
@@ -84,7 +94,7 @@ class V1KnowledgeQuizGenerator:
             if filtered:
                 course_chunks = filtered
 
-        if not target_topics:
+        if not target_topics and mode != "personalized_diagnostic":
             target_topics = (
                 [c["title"].split("-")[-1].strip() for c in course_chunks[:count] if c.get("title")]
                 or ([video_title] if video_title else ["课程核心概念", "关键机制与边界条件"])

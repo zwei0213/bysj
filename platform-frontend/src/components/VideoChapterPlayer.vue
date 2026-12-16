@@ -6,6 +6,8 @@ import { studentApi } from '../api/modules/student'
 const props = defineProps({
   playback: { type: Object, required: true },
   courseId: { type: String, required: true },
+  launchingQuiz: { type: Boolean, default: false },
+  savedPracticeSessions: { type: Array, default: () => [] },
 })
 
 const emit = defineEmits(['context-change', 'ask-at-current', 'start-chapter-quiz', 'media-error'])
@@ -55,6 +57,19 @@ const activeChapter = computed(() => {
     chapters.value.find((ch) => currentSec.value >= ch.start_sec && currentSec.value < ch.end_sec) ||
     chapters.value[chapters.value.length - 1] ||
     null
+  )
+})
+
+const currentSavedQuiz = computed(() => {
+  const vid = props.playback?.video_id || null
+  const chId = activeChapter.value?.chapter_id || null
+  return (
+    props.savedPracticeSessions.find(
+      (s) =>
+        s.session_type === 'chapter_practice' &&
+        (s.video_id || null) === vid &&
+        (s.chapter_id || null) === chId
+    ) || null
   )
 })
 
@@ -493,12 +508,16 @@ defineExpose({ seekTo })
             边看边问智能助教（{{ formatSeconds(currentSec) }}）
           </button>
           <button
-            v-if="activeChapter"
             type="button"
             class="btn btn-outline"
-            @click="emit('start-chapter-quiz', activeChapter)"
+            :disabled="launchingQuiz"
+            @click="emit('start-chapter-quiz', activeChapter || { chapter_id: null, title: playback?.title || '' })"
           >
-            本节随堂测验
+            <template v-if="launchingQuiz">正在生成测验...</template>
+            <template v-else-if="currentSavedQuiz">
+              {{ activeChapter ? (currentSavedQuiz.status === 'submitted' ? '查看本节测验' : '继续本节测验') : (currentSavedQuiz.status === 'submitted' ? '查看本讲测验' : '继续本讲测验') }}
+            </template>
+            <template v-else>{{ activeChapter ? '本节随堂测验' : '本讲随堂测验' }}</template>
           </button>
         </div>
       </div>

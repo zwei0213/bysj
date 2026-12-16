@@ -13,7 +13,7 @@ _INSECURE_DEFAULTS = {
 
 class AiServiceSettings(BaseSettings):
     """
-    AI 助教服务生产级配置中心。
+    AI 助教服务配置中心。
     - `APP_ENV=production` 时强制校验跨服务鉴权密钥与 Webhook 签名密钥强度，杜绝弱口令上线；
     - 配置云端大模型 Key 后启用「Qdrant 稠密向量 + 稀疏词法双路检索」与「云端推理/ASR」；生产环境严格要求配置外部大模型 Key。
     """
@@ -95,7 +95,7 @@ class AiServiceSettings(BaseSettings):
         if weak_fields:
             raise RuntimeError(
                 f"[SECURITY_FATAL] 生产环境 (APP_ENV=production) 检测到未配置或过弱的安全密钥: {', '.join(weak_fields)}。"
-                "请先运行 `python scripts/init-prod-env.py` 生成高强度商业部署密钥！"
+                "请先运行 `python scripts/init-prod-env.py` 生成生产环境密钥！"
             )
 
 

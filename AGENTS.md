@@ -1,12 +1,12 @@
-# AGENTS.md — 智能学习平台 (Smart Learning Platform v1.0) 协作与架构守则
+# AGENTS.md — 智能学习平台 (Smart Learning Platform v1.0) 架构与开发规范
 
-本仓库实现了《智能学习网站项目 —— 技术与合作方案 (v1.0)》中**工程团队**与**高校 AI 团队**的全部基础版交付物，遵循 **AI-as-a-Service（AI 能力服务化）** 与 **契约先行（Contract-First）** 架构原则。
+本仓库实现了智能学习平台的业务前后端与独立 AI 助教微服务，遵循 **AI-as-a-Service（AI 能力服务化）** 与 **契约先行（Contract-First）** 架构原则。
 
-## 1. 团队物理边界与解耦铁律（严禁打破）
+## 1. 服务物理边界与解耦规范
 
 1. **双服务物理隔离**：
-   - `platform-backend/` 与 `platform-frontend/` 属于**工程团队**：独占业务数据库（用户、权限、课程、大纲版本、题库、学习行为历史、错题本、工单与审计日志）。
-   - `ai-tutor-service/` 属于**AI 技术团队**：独占模型推理、ASR/章节切分流水线、课程级向量知识库、AI 异步任务队列与运营遥测指标。
+   - `platform-backend/` 与 `platform-frontend/` 为**业务系统**：独占业务数据库（用户、权限、课程、大纲版本、题库、学习行为历史、错题本、工单与审计日志）。
+   - `ai-tutor-service/` 为**AI 推理微服务**：独占模型推理、ASR/章节切分流水线、课程级向量知识库、AI 异步任务队列与运营遥测指标。
 2. **严禁跨库直连**：
    - `ai-tutor-service` **绝不读写**业务数据库，也不持久化学生的业务历史；个性化测验与推荐所需的学习历史一律由 `platform-backend` 在请求体中按需传入（保持 AI 服务无业务状态，随时可容器热替换）。
    - 管理端（域 3 生产监控、域 4 质量治理）**绝不直连** AI 内部存储，必须且仅能通过 `platform-backend/app/clients/ai_service_client.py` 调用 `/v1/ops/*` 独立鉴权接口。

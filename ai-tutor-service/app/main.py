@@ -82,7 +82,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Smart Learning AI Tutor Service",
         version=settings.version,
-        description="高校 AI 团队交付：无业务状态的独立 AI 助教与智能内容生成服务 (v1.0)",
+        description="无业务状态的独立 AI 助教与智能内容生成服务 (v1.0)",
         lifespan=lifespan,
     )
 

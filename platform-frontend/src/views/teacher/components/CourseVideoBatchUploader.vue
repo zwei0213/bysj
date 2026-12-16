@@ -371,7 +371,7 @@ async function handleVideoBatchSubmit() {
 
       <div class="file-row">
         <label class="label-text">可选预设核心知识点（逗号分隔，引导 AI 章节化聚焦）</label>
-        <input v-model="batchKnowledgePointsStr" class="input" placeholder="如：注意力机制, 残差连接, 层归一化" />
+        <input v-model="batchKnowledgePointsStr" class="input" placeholder="输入核心知识点，多个用逗号分隔（选填）" />
       </div>
 
       <div class="file-row">

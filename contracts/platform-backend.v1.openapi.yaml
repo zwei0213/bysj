@@ -3,7 +3,7 @@ info:
   title: Smart Learning Platform Business Backend API
   version: 1.0.0
   description: >-
-    工程团队交付的网站业务层 HTTP API 完整契约规范（v1.0）。
+    智能学习平台业务后端 HTTP API 契约规范（v1.0）。
     覆盖公共认证与通知中心、学生学习域、教师教学与人工校准域、管理端六大治理域、Prometheus 监控探针，以及接收 AI 助教服务异步任务回调的内部签名 Webhook 接口。
 servers:
   - url: http://localhost:8000
@@ -148,9 +148,6 @@ components:
       required: [question]
       properties:
         question: { type: string, minLength: 1, maxLength: 2000 }
-        quick_action:
-          type: [string, "null"]
-          enum: [explain_simply, give_example, summarize_key_points, null]
         video_context: { type: [object, "null"] }
 
     MessageFeedbackRequest:
@@ -165,8 +162,9 @@ components:
       properties:
         session_type:
           type: string
-          enum: [chapter_practice, personalized, wrong_retry]
+          enum: [chapter_practice, personalized, wrong_retry, teacher_exam]
           default: chapter_practice
+        exam_id: { type: [string, "null"] }
         video_id: { type: [string, "null"] }
         chapter_id: { type: [string, "null"] }
         wrong_record_ids:
@@ -340,6 +338,42 @@ components:
         video_id: { type: [string, "null"] }
         chapter_id: { type: [string, "null"] }
         review_status: { type: [string, "null"], enum: [pending_review, approved, rejected, null] }
+
+    CourseExamCreateRequest:
+      type: object
+      required: [title, question_ids]
+      properties:
+        title: { type: string, minLength: 2, maxLength: 160 }
+        description: { type: string, default: "" }
+        question_ids:
+          type: array
+          minItems: 1
+          items: { type: string }
+        duration_minutes: { type: [integer, "null"], minimum: 0, maximum: 600 }
+        start_at: { type: [string, "null"] }
+        end_at: { type: [string, "null"] }
+        target_class_ids:
+          type: array
+          items: { type: string }
+        max_attempts: { type: integer, minimum: 0, maximum: 50, default: 1 }
+        publish_immediately: { type: boolean, default: false }
+
+    CourseExamPatchRequest:
+      type: object
+      properties:
+        title: { type: [string, "null"], minLength: 2, maxLength: 160 }
+        description: { type: [string, "null"] }
+        question_ids:
+          type: [array, "null"]
+          items: { type: string }
+        duration_minutes: { type: [integer, "null"], minimum: 0, maximum: 600 }
+        start_at: { type: [string, "null"] }
+        end_at: { type: [string, "null"] }
+        target_class_ids:
+          type: [array, "null"]
+          items: { type: string }
+        max_attempts: { type: [integer, "null"], minimum: 0, maximum: 50 }
+        status: { type: [string, "null"], enum: [draft, published, closed, null] }
 
     TutorThreadPatchRequest:
       type: object
@@ -620,7 +654,7 @@ paths:
     post:
       tags: [Auth]
       security: []
-      summary: 商业门户自助注册账号（学生即开即用；教师注册后默认进入 pending 待审状态）
+      summary: 门户自助注册账号（学生即开即用；教师注册后默认进入 pending 待审状态）
       requestBody:
         required: true
         content:
@@ -992,7 +1026,29 @@ paths:
       responses:
         "200": { description: 反馈已记录 }
 
+  /api/v1/courses/{course_id}/exams:
+    get:
+      tags: [StudentLearning]
+      summary: 获取学生当前课程可见的已发布测验试卷（自动按班级过滤并计算开放时间与剩余次数）
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 可参加或历史作答过的测验试卷列表 }
+
   /api/v1/courses/{course_id}/quiz-sessions:
+    get:
+      tags: [StudentLearning]
+      summary: 获取当前学生在指定课程已保存的自测与测验历史记录（支持反复打开作答与查看解析）
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 已保存的课程测验场次列表 }
     post:
       tags: [StudentLearning]
       summary: 发起章节自测、正式试卷考试（校验开放时间/目标班级/最大次数）、个性化薄弱点测验或错题本重练
@@ -1010,6 +1066,18 @@ paths:
         "201": { description: 返回测验场次、题目快照与考试限时/限次元数据 }
         "400": { description: 考试未开放或已达最大作答次数 }
         "403": { description: 不在目标考试班级 }
+
+  /api/v1/quiz-sessions/{session_id}:
+    get:
+      tags: [StudentLearning]
+      summary: 获取单场已保存测验的完整题目与已交卷解析（支持重复查看）
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 测验场次详情与（已交卷时的）判分解析 }
 
   /api/v1/quiz-sessions/{session_id}/submissions:
     post:
@@ -1643,6 +1711,72 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: 题目已删除 }
+
+  /api/v1/teacher/courses/{course_id}/exams:
+    get:
+      tags: [TeacherStudio]
+      summary: 查询课程已组卷试卷列表（含作答人次与平均分统计）
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 课程试卷列表 }
+    post:
+      tags: [TeacherStudio]
+      summary: 从题库选题组卷并设定时间、适用对象与次数限制
+      parameters:
+        - name: course_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CourseExamCreateRequest" }
+      responses:
+        "201": { description: 试卷创建成功 }
+
+  /api/v1/teacher/exams/{exam_id}:
+    patch:
+      tags: [TeacherStudio]
+      summary: 更新试卷配置、选题、时间范围、班级对象或作答次数限制
+      parameters:
+        - name: exam_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CourseExamPatchRequest" }
+      responses:
+        "200": { description: 试卷已更新 }
+    delete:
+      tags: [TeacherStudio]
+      summary: 删除指定试卷
+      parameters:
+        - name: exam_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 试卷已删除 }
+
+  /api/v1/teacher/exams/{exam_id}/publications:
+    post:
+      tags: [TeacherStudio]
+      summary: 校准并正式发布试卷面向目标班级开放作答
+      parameters:
+        - name: exam_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: 试卷已发布 }
 
   /api/v1/teacher/courses/{course_id}/unanswered-questions:
     get:

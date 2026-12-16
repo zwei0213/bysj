@@ -2,12 +2,17 @@
 import { ref, computed, watch } from 'vue'
 import { studentApi } from '../../../api/modules/student'
 import { teacherApi } from '../../../api/modules/teacher'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   courseId: { type: String, required: true },
 })
 const emit = defineEmits(['notify'])
 
+const PRESET_TONES = ['encouraging_academic', 'socratic', 'strict']
+const toneMode = ref('encouraging_academic')
+const customToneText = ref('')
 const inboxItems = ref([])
 const replyDrafts = ref({})
 const tutorConfig = ref({
@@ -99,8 +104,17 @@ async function loadPanelData() {
     }
 
     if (cfgRes.status === 'fulfilled' && cfgRes.value) {
+      const loadedTone = String(cfgRes.value.tone || 'encouraging_academic').trim() || 'encouraging_academic'
+      if (PRESET_TONES.includes(loadedTone)) {
+        toneMode.value = loadedTone
+        customToneText.value = ''
+      } else {
+        toneMode.value = '__custom__'
+        customToneText.value = loadedTone
+      }
       tutorConfig.value = {
         ...cfgRes.value,
+        tone: loadedTone,
         forbidden_str: (cfgRes.value.forbidden_topics || []).join(', '),
       }
     } else if (cfgRes.status === 'rejected') {
@@ -206,14 +220,21 @@ async function removeFaq(fq) {
 }
 
 async function saveConfig() {
+  const effectiveTone =
+    toneMode.value === '__custom__' ? customToneText.value.trim() : toneMode.value
+  if (!effectiveTone) {
+    emit('notify', '请填写自定义回答语气风格内容。')
+    return
+  }
   try {
     const forbidden = tutorConfig.value.forbidden_str.split(/[,，]/).map((s) => s.trim()).filter(Boolean)
     await teacherApi.saveTutorConfig(props.courseId, {
       strict_course_only: tutorConfig.value.strict_course_only,
       allow_out_of_syllabus: tutorConfig.value.allow_out_of_syllabus,
-      tone: tutorConfig.value.tone,
+      tone: effectiveTone,
       forbidden_topics: forbidden,
     })
+    tutorConfig.value.tone = effectiveTone
     emit('notify', '助教行为规范配置已保存。')
   } catch (err) {
     emit('notify', `保存助教策略失败：${err.message || '请稍后重试'}`)
@@ -230,6 +251,28 @@ function formatAccuracyPct(row) {
   const raw = row.accuracy_pct ?? (row.correct_rate !== undefined ? Number(row.correct_rate) * 100 : 0)
   return Math.round(Number(raw || 0) * 10) / 10
 }
+
+const {
+  page: inboxPage,
+  totalPages: inboxTotalPages,
+  totalItems: inboxTotalItems,
+  pagedItems: pagedInboxItems,
+  setPage: setInboxPage,
+} = usePagination(() => inboxItems.value, 6)
+const {
+  page: faqPage,
+  totalPages: faqTotalPages,
+  totalItems: faqTotalItems,
+  pagedItems: pagedFaqs,
+  setPage: setFaqPage,
+} = usePagination(() => faqs.value, 6)
+const {
+  page: qaAccPage,
+  totalPages: qaAccTotalPages,
+  totalItems: qaAccTotalItems,
+  pagedItems: pagedQuestionAccuracyRows,
+  setPage: setQaAccPage,
+} = usePagination(() => questionAccuracyRows.value, 8)
 </script>
 
 <template>
@@ -241,7 +284,7 @@ function formatAccuracyPct(row) {
       </div>
 
       <div v-if="inboxItems.length" class="inbox-list">
-        <div v-for="item in inboxItems" :key="item.id" class="inbox-entry">
+        <div v-for="item in pagedInboxItems" :key="item.id" class="inbox-entry">
           <div class="inbox-head">
             <strong>学生提问：{{ item.question }}</strong>
             <span class="badge">{{ item.status === 'resolved' ? '已回流知识库' : '待解答' }}</span>
@@ -268,6 +311,13 @@ function formatAccuracyPct(row) {
             </div>
           </div>
         </div>
+        <PaginationBar
+          :page="inboxPage"
+          :total-pages="inboxTotalPages"
+          :total-items="inboxTotalItems"
+          unit-label="条"
+          @update:page="setInboxPage"
+        />
       </div>
 
       <p v-else class="muted-text">当前收件箱暂无待解答的学生提问。</p>
@@ -300,7 +350,7 @@ function formatAccuracyPct(row) {
       </div>
 
       <div v-if="faqs.length" class="block-list">
-        <div v-for="fq in faqs" :key="fq.id" class="block-row faq-row">
+        <div v-for="fq in pagedFaqs" :key="fq.id" class="block-row faq-row">
           <span class="block-handle" aria-hidden="true">⋮⋮</span>
           <div class="block-body">
             <template v-if="editingFaqId === fq.id">
@@ -338,6 +388,13 @@ function formatAccuracyPct(row) {
             </template>
           </div>
         </div>
+        <PaginationBar
+          :page="faqPage"
+          :total-pages="faqTotalPages"
+          :total-items="faqTotalItems"
+          unit-label="条"
+          @update:page="setFaqPage"
+        />
       </div>
       <div v-else class="empty-state empty-state-compact">
         <div class="empty-state-title">暂未沉淀课程精选问答</div>
@@ -363,11 +420,21 @@ function formatAccuracyPct(row) {
 
         <div class="field">
           <label class="label-text">回答语气风格</label>
-          <select v-model="tutorConfig.tone" class="select">
+          <select v-model="toneMode" class="select" aria-label="选择回答语气风格">
             <option value="encouraging_academic">严谨且鼓励引导（默认）</option>
             <option value="socratic">苏格拉底启发式提问</option>
             <option value="strict">简明学术定义模式</option>
+            <option value="__custom__">自定义语气风格...</option>
           </select>
+          <input
+            v-if="toneMode === '__custom__'"
+            v-model="customToneText"
+            class="input"
+            maxlength="200"
+            style="margin-top: 8px;"
+            placeholder="输入自定义语气风格，例如：亲切自然、多用生活类比、分点精炼总结..."
+            aria-label="自定义回答语气风格"
+          />
         </div>
 
         <div class="field">
@@ -455,7 +522,7 @@ function formatAccuracyPct(row) {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(qa, qidx) in questionAccuracyRows" :key="qa.question_id || qidx">
+              <tr v-for="(qa, qidx) in pagedQuestionAccuracyRows" :key="qa.question_id || qidx">
                 <td>{{ qa.stem }}</td>
                 <td><span class="badge">{{ qa.knowledge_point || '核心概念' }}</span></td>
                 <td class="num-col">{{ qa.attempt_count ?? qa.total_attempts ?? qa.attempts ?? 0 }}</td>
@@ -471,6 +538,13 @@ function formatAccuracyPct(row) {
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          :page="qaAccPage"
+          :total-pages="qaAccTotalPages"
+          :total-items="qaAccTotalItems"
+          unit-label="题"
+          @update:page="setQaAccPage"
+        />
       </div>
 
       <!-- 4.4 学生提问高频盲区聚类 -->

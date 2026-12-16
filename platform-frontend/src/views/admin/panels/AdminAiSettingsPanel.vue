@@ -269,6 +269,12 @@ async function saveRuntimeConfig() {
             <input id="ali-confidence" v-model.number="localConfig.confidence_threshold" type="number" step="0.05" min="0.05" max="0.95" class="input" />
           </div>
         </div>
+
+        <div>
+          <button type="button" class="btn btn-primary" :disabled="saving" @click="saveRuntimeConfig">
+            {{ saving ? '保存中...' : '保存运行时配置' }}
+          </button>
+        </div>
       </div>
     </section>
 

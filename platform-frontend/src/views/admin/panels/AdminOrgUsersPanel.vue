@@ -2,6 +2,8 @@
 import { ref, computed, watch } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
 import { formatRole, formatOrgType, formatStatus } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 import AdminOrgTreeAndAssign from '../components/AdminOrgTreeAndAssign.vue'
 import AdminPermissionsMatrix from '../components/AdminPermissionsMatrix.vue'
 
@@ -199,6 +201,15 @@ async function handleBatchImport() {
     importingUsers.value = false
   }
 }
+
+const {
+  page: userPage,
+  totalPages: userTotalPages,
+  totalItems: userTotalItems,
+  pagedItems: pagedUsers,
+  setPage: setUserPage,
+} = usePagination(() => displayedUsers.value, 10)
+watch([filterRole, filterKeyword], () => setUserPage(1))
 </script>
 
 <template>
@@ -255,7 +266,7 @@ async function handleBatchImport() {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="u in displayedUsers" :key="u.id">
+            <tr v-for="u in pagedUsers" :key="u.id">
               <td>
                 <code>{{ u.username }}</code>
                 <div v-if="u.email" class="label-text">{{ u.email }}</div>
@@ -290,6 +301,13 @@ async function handleBatchImport() {
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        :page="userPage"
+        :total-pages="userTotalPages"
+        :total-items="userTotalItems"
+        unit-label="人"
+        @update:page="setUserPage"
+      />
     </section>
 
     <!-- 2. 批量导入师生账号 -->

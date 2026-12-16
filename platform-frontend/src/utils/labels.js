@@ -41,6 +41,7 @@ const STATUS_LABELS = {
   running: '正在执行',
   succeeded: '执行成功',
   failed: '执行失败',
+  dead_letter: '死信告警',
 
   // 问题样本与质检状态
   corrected: '已修正生效',
@@ -135,27 +136,6 @@ const DIALECT_LABELS = {
   postgresql: '企业级关系数据库',
 }
 
-const STRATEGY_KEY_LABELS = {
-  chapterizer: '视频章节切分',
-  rag: '课程知识检索答疑',
-  rag_engine: '课程知识检索答疑',
-  assessment: '结构化智能命题',
-  quiz_generator: '结构化智能命题',
-  recommender: '个性化内容推荐',
-  question_clusterer: '学情高频问题聚类',
-  clustering: '学情高频问题聚类',
-}
-
-const STRATEGY_NAME_LABELS = {
-  v1_semantic_window_chapterizer: '一阶段语义时间窗切分策略',
-  v1_course_isolated_rag: '一阶段课程隔离混合检索策略',
-  v1_knowledge_driven_quiz_generator: '一阶段知识点驱动命题策略',
-  v1_explainable_rule_recommender: '一阶段可解释多因子推荐策略',
-  v1_rule_and_topic_similarity: '一阶段可解释多因子推荐策略',
-  v1_topic_aligned_question_clusterer: '一阶段知识点对齐聚类策略',
-  v1_keyword_semantic_clusterer: '一阶段知识点对齐聚类策略',
-}
-
 const AUDIT_ACTION_LABELS = {
   SELF_REGISTER: '用户自助注册',
   CHANGE_PASSWORD: '自主修改登录密码',
@@ -221,6 +201,10 @@ const AUDIT_ACTION_LABELS = {
   AI_GENERATE_QUESTIONS: '批量生成候选试题',
   REVIEW_QUESTION: '审核与校对题库试题',
   DELETE_QUESTION: '删除题库试题',
+  CREATE_COURSE_EXAM: '新建组卷测验',
+  UPDATE_COURSE_EXAM: '更新组卷测验',
+  PUBLISH_COURSE_EXAM: '发布组卷测验',
+  DELETE_COURSE_EXAM: '删除组卷测验',
   RESOLVE_UNANSWERED_QUESTION: '解答疑问并回流知识库',
   UPDATE_TUTOR_CONFIG: '更新课程助教行为策略',
   CREATE_COURSE_FAQ: '新增课程精选问答',
@@ -243,6 +227,7 @@ const TARGET_TYPE_LABELS = {
   outline_version: '章节提纲版本',
   course_document: '课程讲义',
   question_bank_item: '题库试题',
+  course_exam: '测验试卷',
   unanswered_question: '待解答疑问',
   course_faq: '精选问答',
   ai_job: '智能异步任务',
@@ -317,16 +302,6 @@ export function formatProvider(val) {
 export function formatDialect(val) {
   if (!val) return '关系型数据库'
   return DIALECT_LABELS[String(val).toLowerCase()] || val
-}
-
-export function formatStrategyKey(val) {
-  if (!val) return '智能策略'
-  return STRATEGY_KEY_LABELS[val] || val
-}
-
-export function formatStrategyName(val) {
-  if (!val) return '标准基准策略'
-  return STRATEGY_NAME_LABELS[val] || val
 }
 
 export function formatAuditAction(val) {

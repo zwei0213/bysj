@@ -9,6 +9,7 @@
 """
 from app.models.account import Organization, RolePermissionConfig, User, UserNotification
 from app.models.assessment import (
+    CourseExam,
     LearningEvent,
     QuestionBankItem,
     QuizSession,
@@ -48,6 +49,7 @@ __all__ = [
     "Course",
     "CourseCategory",
     "CourseDocument",
+    "CourseExam",
     "CourseFaq",
     "CourseTutorConfig",
     "Enrollment",

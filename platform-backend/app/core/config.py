@@ -17,7 +17,7 @@ _INSECURE_DEFAULTS = {
 
 class PlatformSettings(BaseSettings):
     """
-    智能学习平台业务后端商业生产配置中心。
+    智能学习平台业务后端配置中心。
     - 空库启动仅初始化根租户组织与唯一超级管理员，绝不写入任何虚拟课程或测试账号；
     - `app_env="production"` 时启动阶段强制校验 JWT / 跨服务密钥 / CORS 与初始管理员凭证。
     """
@@ -33,7 +33,7 @@ class PlatformSettings(BaseSettings):
     db_pool_size: int = 10
     db_max_overflow: int = 20
 
-    # CORS 允许的前端商业域名列表（逗号分隔，生产环境严禁通配符 *）
+    # CORS 允许的前端域名列表（逗号分隔，生产环境严禁通配符 *）
     cors_allowed_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     # 对象存储目录与上传配额上限
@@ -127,8 +127,8 @@ class PlatformSettings(BaseSettings):
             issues.append("CORS_ALLOWED_ORIGINS (生产环境禁止配置通配符 '*')")
         if issues:
             raise RuntimeError(
-                f"[SECURITY_FATAL] 商业生产环境配置校验未通过: {', '.join(issues)}。"
-                "请先执行 `python scripts/init-prod-env.py` 初始化生产级 `.env` 配置文件！"
+                f"[SECURITY_FATAL] 生产环境配置校验未通过: {', '.join(issues)}。"
+                "请先执行 `python scripts/init-prod-env.py` 初始化 `.env` 配置文件！"
             )
 
 

@@ -3,8 +3,8 @@ info:
   title: Smart Learning AI Tutor Service API (Contract Layer)
   version: 1.0.0
   description: >-
-    高校 AI 团队交付的独立「AI 助教服务」HTTP 契约规范（v1.0 完整契约版，预留 V2 策略扩展点）。
-    严格无业务用户状态：所有学生历史数据由网站工程后端按需传入；业务调用与管理端运营治理调用采用双密钥物理隔离鉴权。
+    独立「AI 助教服务」HTTP 契约规范（v1.0，预留 V2 策略扩展点）。
+    严格无业务用户状态：所有学生历史数据由业务后端按需传入；业务调用与管理端运营治理调用采用双密钥物理隔离鉴权。
 servers:
   - url: http://localhost:8001
     description: Local Development / Docker Internal AI Service
@@ -227,9 +227,6 @@ components:
       properties:
         course_id: { type: string }
         question: { type: string, minLength: 1, maxLength: 2000 }
-        quick_action:
-          type: [string, "null"]
-          enum: [explain_simply, give_example, summarize_key_points, null]
         video_context:
           type: [object, "null"]
           properties:
@@ -270,7 +267,7 @@ components:
         score: { type: number }
     TutorReplyResponse:
       type: object
-      required: [answer, confidence, needs_teacher_review, degraded, citations, suggested_followups]
+      required: [answer, confidence, needs_teacher_review, degraded, citations]
       properties:
         answer: { type: string }
         confidence: { type: number }
@@ -281,9 +278,6 @@ components:
         citations:
           type: array
           items: { $ref: "#/components/schemas/CitationItem" }
-        suggested_followups:
-          type: array
-          items: { type: string }
     AssessmentGenerationRequest:
       type: object
       required: [course_id]
@@ -322,6 +316,7 @@ components:
             weak_knowledge_points: { type: array, items: { type: string } }
             recent_wrong_question_stems: { type: array, items: { type: string } }
             recent_asked_questions: { type: array, items: { type: string } }
+            watched_topics: { type: array, items: { type: string } }
             mastery_by_topic:
               type: object
               additionalProperties: { type: number }
@@ -383,6 +378,7 @@ components:
               chapter_id: { type: [string, "null"] }
               start_sec: { type: [integer, "null"] }
               title: { type: string }
+              summary: { type: string }
               knowledge_points:
                 type: array
                 items: { type: string }

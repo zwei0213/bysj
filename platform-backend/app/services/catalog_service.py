@@ -109,7 +109,7 @@ def register_user_account(
         role=UserRole.TEACHER if is_teacher else UserRole.STUDENT,
         org_id=default_org.id if default_org else None,
         is_active=True,
-        # 商业合规：自主申请教师身份默认进入待管理员审核状态，学生注册即开通
+        # 自主申请教师身份默认进入待管理员审核状态，学生注册即开通
         teacher_approved=not is_teacher,
         teacher_status=TeacherApprovalStatus.PENDING if is_teacher else TeacherApprovalStatus.APPROVED,
         reject_reason="",

@@ -13,7 +13,7 @@ class CourseTutorConfig(Base):
     course_id: Mapped[str] = mapped_column(String(40), ForeignKey("courses.id"), primary_key=True)
     strict_course_only: Mapped[bool] = mapped_column(Boolean, default=True)
     allow_out_of_syllabus: Mapped[bool] = mapped_column(Boolean, default=False)
-    tone: Mapped[str] = mapped_column(String(40), default="encouraging_academic")
+    tone: Mapped[str] = mapped_column(String(200), default="encouraging_academic")
     forbidden_topics_json: Mapped[list[str]] = mapped_column(JSON, default=list)
     updated_at: Mapped[str] = mapped_column(String(40), default=utc_now_iso)
 
@@ -39,7 +39,6 @@ class TutorMessage(Base):
     role: Mapped[str] = mapped_column(String(20), nullable=False)  # user | assistant
     content: Mapped[str] = mapped_column(Text, nullable=False)
     citations_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
-    followups_json: Mapped[list[str]] = mapped_column(JSON, default=list)
     video_context_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     confidence: Mapped[float] = mapped_column(Float, default=1.0)
     needs_teacher_review: Mapped[bool] = mapped_column(Boolean, default=False)

@@ -44,10 +44,17 @@ class QuestionReviewStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class ExamPaperStatus(StrEnum):
+    DRAFT = "draft"
+    PUBLISHED = "published"
+    CLOSED = "closed"
+
+
 class QuizSessionType(StrEnum):
     CHAPTER_PRACTICE = "chapter_practice"
     PERSONALIZED = "personalized"
     WRONG_RETRY = "wrong_retry"
+    TEACHER_EXAM = "teacher_exam"
 
 
 class QuizSessionStatus(StrEnum):
@@ -95,6 +102,25 @@ TEACHER_APPROVAL_LABELS: dict[str, str] = {
 }
 
 
+AUDIT_STATUS_LABELS: dict[str, str] = {
+    **COURSE_STATUS_LABELS,
+    **TICKET_STATUS_LABELS,
+    "approved": "已采纳通过",
+    "pending": "待处理",
+    "draft_review": "待教师校准",
+    "processing": "正在处理",
+    "corrected": "已修正生效",
+    "blocked": "已合规屏蔽",
+    "synced_eval": "已修正生效",
+    "queued_for_harness_eval": "已纳入纠偏池",
+    "queued": "排队等待中",
+    "running": "正在执行",
+    "succeeded": "执行成功",
+    "failed": "执行失败",
+    "dead_letter": "死信告警",
+}
+
+
 def zh_course_status(status: str | None) -> str:
     val = str(status or "").strip()
     return COURSE_STATUS_LABELS.get(val, val)
@@ -103,3 +129,8 @@ def zh_course_status(status: str | None) -> str:
 def zh_ticket_status(status: str | None) -> str:
     val = str(status or "").strip()
     return TICKET_STATUS_LABELS.get(val, val)
+
+
+def zh_audit_status(status: str | None) -> str:
+    val = str(status or "").strip()
+    return AUDIT_STATUS_LABELS.get(val, val)

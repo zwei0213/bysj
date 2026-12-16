@@ -15,6 +15,8 @@ from app.schemas.teacher import (
     ClassCreateDTO,
     ClassPatchDTO,
     CourseCreateDTO,
+    CourseExamCreateDTO,
+    CourseExamPatchDTO,
     CoursePatchDTO,
     DocumentUploadDTO,
     EnrollmentPatchDTO,
@@ -34,11 +36,13 @@ from app.services.teacher_service import (
     build_teacher_course_analytics,
     complete_chunk_video_upload,
     create_class_for_course,
+    create_course_exam,
     create_manual_question,
     create_new_course,
     create_pinned_faq,
     delete_course_class,
     delete_course_document,
+    delete_course_exam,
     delete_course_faq,
     delete_course_question,
     delete_course_video,
@@ -49,6 +53,8 @@ from app.services.teacher_service import (
     import_course_students_tabular,
     import_course_students_text,
     init_chunk_video_upload,
+    list_course_exams,
+    publish_course_exam,
     publish_outline_version,
     query_course_faqs,
     query_course_questions,
@@ -66,6 +72,7 @@ from app.services.teacher_service import (
     submit_teacher_quality_feedback,
     sync_video_ai_job,
     update_course_class,
+    update_course_exam,
     update_course_faq,
     update_course_video,
     update_question_review,
@@ -770,6 +777,87 @@ async def delete_question_endpoint(
     teacher: User = Depends(require_permission("question:review")),
 ):
     return ok_response(delete_course_question(db, teacher=teacher, question_id=question_id), request)
+
+
+@router.get("/courses/{course_id}/exams")
+async def get_course_exams_endpoint(
+    course_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("question:review")),
+):
+    return ok_response({"items": list_course_exams(db, teacher=teacher, course_id=course_id)}, request)
+
+
+@router.post("/courses/{course_id}/exams", status_code=201)
+async def create_course_exam_endpoint(
+    course_id: str,
+    body: CourseExamCreateDTO,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("question:review")),
+):
+    data = create_course_exam(
+        db,
+        teacher=teacher,
+        course_id=course_id,
+        title=body.title,
+        description=body.description,
+        question_ids=body.question_ids,
+        duration_minutes=body.duration_minutes,
+        start_at=body.start_at,
+        end_at=body.end_at,
+        target_class_ids=body.target_class_ids,
+        max_attempts=body.max_attempts,
+        publish_immediately=body.publish_immediately,
+    )
+    return ok_response(data, request, status_code=201)
+
+
+@router.patch("/exams/{exam_id}")
+async def update_course_exam_endpoint(
+    exam_id: str,
+    body: CourseExamPatchDTO,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("question:review")),
+):
+    data = update_course_exam(
+        db,
+        teacher=teacher,
+        exam_id=exam_id,
+        title=body.title,
+        description=body.description,
+        question_ids=body.question_ids,
+        duration_minutes=body.duration_minutes,
+        start_at=body.start_at,
+        end_at=body.end_at,
+        target_class_ids=body.target_class_ids,
+        max_attempts=body.max_attempts,
+        status=body.status,
+        fields_set=set(body.model_fields_set),
+    )
+    return ok_response(data, request)
+
+
+@router.post("/exams/{exam_id}/publications")
+async def publish_course_exam_endpoint(
+    exam_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("question:review")),
+):
+    return ok_response(publish_course_exam(db, teacher=teacher, exam_id=exam_id), request)
+
+
+@router.delete("/exams/{exam_id}")
+async def delete_course_exam_endpoint(
+    exam_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_permission("question:review")),
+):
+    return ok_response(delete_course_exam(db, teacher=teacher, exam_id=exam_id), request)
 
 
 @router.get("/courses/{course_id}/unanswered-questions")

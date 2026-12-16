@@ -2,6 +2,8 @@
 import { ref, computed, watch } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
 import { formatStatus, formatJobType, formatCapability, formatLocalDateTime } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   aiJobs: { type: Array, required: true },
@@ -142,6 +144,22 @@ async function handleRebuild(courseId) {
     emit('notify', `重建知识库索引失败：${err.message}`)
   }
 }
+
+const {
+  page: jobPage,
+  totalPages: jobTotalPages,
+  totalItems: jobTotalItems,
+  pagedItems: pagedJobs,
+  setPage: setJobPage,
+} = usePagination(() => displayedJobs.value, 8)
+const {
+  page: indexPage,
+  totalPages: indexTotalPages,
+  totalItems: indexTotalItems,
+  pagedItems: pagedIndexes,
+  setPage: setIndexPage,
+} = usePagination(() => mergedIndexRows.value, 8)
+watch(() => [jobFilters.value.status, jobFilters.value.courseId, jobFilters.value.startTime, jobFilters.value.endTime], () => setJobPage(1))
 </script>
 
 <template>
@@ -193,8 +211,9 @@ async function handleRebuild(courseId) {
         </div>
       </div>
 
-      <div v-if="displayedJobs.length" class="table-scroll" style="margin-top: 12px;">
-        <table class="data-table">
+      <template v-if="displayedJobs.length">
+        <div class="table-scroll" style="margin-top: 12px;">
+          <table class="data-table">
             <thead>
               <tr>
                 <th>任务编号 / 创建时间</th>
@@ -205,7 +224,7 @@ async function handleRebuild(courseId) {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="j in displayedJobs" :key="j.job_id">
+              <tr v-for="j in pagedJobs" :key="j.job_id">
                 <td>
                   <code>{{ j.job_id }}</code>
                   <div v-if="j.created_at" class="label-text">{{ formatLocalDateTime(j.created_at) }}</div>
@@ -234,8 +253,16 @@ async function handleRebuild(courseId) {
                 </td>
               </tr>
             </tbody>
-          </table>
-        </div>
+            </table>
+          </div>
+          <PaginationBar
+            :page="jobPage"
+            :total-pages="jobTotalPages"
+            :total-items="jobTotalItems"
+            unit-label="条"
+            @update:page="setJobPage"
+          />
+        </template>
         <div v-else class="empty-state empty-state-compact" style="margin-top: 12px;">
           <div class="empty-state-title">未查询到异步任务记录</div>
           <p class="empty-state-desc">调整状态、课程或时间范围，或点击「重置」查看全部任务队列。</p>
@@ -248,8 +275,9 @@ async function handleRebuild(courseId) {
         <h2 class="section-title">课程知识库索引健康度</h2>
       </div>
 
-      <div v-if="mergedIndexRows.length" class="table-scroll">
-        <table class="data-table">
+      <template v-if="mergedIndexRows.length">
+        <div class="table-scroll">
+          <table class="data-table">
             <thead>
               <tr>
                 <th>课程名称</th>
@@ -259,7 +287,7 @@ async function handleRebuild(courseId) {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="ix in mergedIndexRows" :key="ix.course_id">
+              <tr v-for="ix in pagedIndexes" :key="ix.course_id">
                 <td>
                   <div v-if="ix.course_title"><strong>{{ ix.course_title }}</strong></div>
                   <code v-else>{{ ix.course_id }}</code>
@@ -277,8 +305,16 @@ async function handleRebuild(courseId) {
                 </td>
               </tr>
             </tbody>
-          </table>
-        </div>
+            </table>
+          </div>
+          <PaginationBar
+            :page="indexPage"
+            :total-pages="indexTotalPages"
+            :total-items="indexTotalItems"
+            unit-label="门"
+            @update:page="setIndexPage"
+          />
+        </template>
         <div v-else class="empty-state empty-state-compact">
           <div class="empty-state-title">暂无课程与检索索引记录</div>
         </div>
@@ -298,7 +334,6 @@ async function handleRebuild(courseId) {
                 <th class="num-col">调用次数</th>
                 <th class="num-col">平均耗时</th>
                 <th class="num-col">累计词元消耗</th>
-                <th class="num-col">算力估算费用（美元）</th>
               </tr>
             </thead>
             <tbody>
@@ -307,7 +342,6 @@ async function handleRebuild(courseId) {
                 <td class="num-col">{{ cap.call_count }} 次</td>
                 <td class="num-col">{{ cap.avg_latency_ms }} 毫秒</td>
                 <td class="num-col">{{ cap.total_tokens }}</td>
-                <td class="num-col">{{ cap.estimated_cost_usd }}</td>
               </tr>
             </tbody>
           </table>

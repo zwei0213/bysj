@@ -25,6 +25,16 @@ const sending = ref(false)
 const loadingThreads = ref(false)
 const errorTip = ref('')
 const inputEl = ref(null)
+const streamListEl = ref(null)
+
+function scrollStreamToBottom() {
+  nextTick(() => {
+    const el = streamListEl.value
+    if (el) {
+      el.scrollTop = el.scrollHeight
+    }
+  })
+}
 
 // 举报原因输入状态
 const reportingMsgId = ref('')
@@ -165,17 +175,21 @@ async function handleDeleteThread() {
   }
 }
 
-async function sendQuestion(customText = null, quickAction = null) {
-  const q = (customText ?? questionInput.value).trim()
+const FOLLOWUP_SUGGESTIONS = ['用更通俗的方式讲一遍', '举个例子']
+
+async function sendQuestion(overrideQuestion = '') {
+  const isSuggested = typeof overrideQuestion === 'string' && overrideQuestion.length > 0
+  const q = (isSuggested ? overrideQuestion : questionInput.value.trim())
   if (!q || sending.value) return
   viewMode.value = 'chat'
   sending.value = true
   errorTip.value = ''
-  if (!customText) questionInput.value = ''
+  if (!isSuggested) {
+    questionInput.value = ''
+  }
 
   const body = {
     question: q,
-    quick_action: quickAction,
     video_context: attachVideoCtx.value ? props.videoContext : null,
   }
 
@@ -187,18 +201,19 @@ async function sendQuestion(customText = null, quickAction = null) {
     role: 'assistant',
     content: '',
     citations: [],
-    suggested_followups: [],
     confidence: 0,
     needs_teacher_review: false,
     is_bookmarked: false,
     is_blocked: false,
     feedback_vote: null,
     _streaming: true,
+    _statusText: '正在检索课程知识库...',
   }
   messages.value.push(
     { id: tempUserId, role: 'user', content: q, created_at: new Date().toISOString() },
     streamingMsg
   )
+  scrollStreamToBottom()
 
   const isNewThread = !activeThreadId.value
   const sendThreadSeq = threadSelectSeq
@@ -214,11 +229,16 @@ async function sendQuestion(customText = null, quickAction = null) {
       if (!target) return
       if (eventName === 'meta' && payload?.thread_id) {
         activeThreadId.value = payload.thread_id
+      } else if (eventName === 'status' && payload?.message) {
+        target._statusText = payload.message
       } else if (eventName === 'delta' && payload?.delta) {
+        target._statusText = ''
         target.content += payload.delta
+        scrollStreamToBottom()
       } else if (eventName === 'done' && payload?.assistant_message) {
         if (payload.thread_id) activeThreadId.value = payload.thread_id
-        Object.assign(target, payload.assistant_message, { _streaming: false })
+        Object.assign(target, payload.assistant_message, { _streaming: false, _statusText: '' })
+        scrollStreamToBottom()
       }
     }
 
@@ -234,11 +254,18 @@ async function sendQuestion(customText = null, quickAction = null) {
       await selectThread(activeThreadId.value)
     }
   } catch (streamErr) {
-    messages.value = messages.value.filter((m) => m.id !== tempUserId && m.id !== tempAsstId)
     if (streamErr?.name === 'AbortError') {
-      if (isNewThread && sendThreadSeq === threadSelectSeq) activeThreadId.value = ''
+      const target = messages.value.find((m) => m.id === tempAsstId)
+      if (target && target.content) {
+        target._streaming = false
+        target._statusText = ''
+      } else {
+        messages.value = messages.value.filter((m) => m.id !== tempUserId && m.id !== tempAsstId)
+        if (isNewThread && sendThreadSeq === threadSelectSeq) activeThreadId.value = ''
+      }
       return
     }
+    messages.value = messages.value.filter((m) => m.id !== tempUserId && m.id !== tempAsstId)
 
     const isStructuredError = Boolean(
       streamErr?.isStreamEventError ||
@@ -248,7 +275,7 @@ async function sendQuestion(customText = null, quickAction = null) {
 
     if (!canFallbackToSync) {
       if (isNewThread) activeThreadId.value = ''
-      if (!customText && !questionInput.value.trim()) questionInput.value = q
+      if (!isSuggested && !questionInput.value.trim()) questionInput.value = q
       errorTip.value = streamErr.message || '智能助教响应失败，请稍后重试'
     } else {
       // 仅当 SSE 端点本身不受支持或在流开始前传输失败时降级至标准同步问答接口
@@ -266,7 +293,7 @@ async function sendQuestion(customText = null, quickAction = null) {
         }
       } catch (err) {
         if (isNewThread) activeThreadId.value = ''
-        if (!customText && !questionInput.value.trim()) questionInput.value = q
+        if (!isSuggested && !questionInput.value.trim()) questionInput.value = q
         errorTip.value = err.message || streamErr.message || '智能助教响应失败，请稍后重试'
       }
     }
@@ -276,6 +303,31 @@ async function sendQuestion(customText = null, quickAction = null) {
     }
     sending.value = false
   }
+}
+
+function dedupeCitations(list) {
+  if (!Array.isArray(list) || !list.length) return []
+  const seen = new Set()
+  const out = []
+  for (const cit of list) {
+    if (!cit || typeof cit !== 'object') continue
+    const sourceType = String(cit.source_type || '')
+    let key = ''
+    if (sourceType === 'video_transcript') {
+      const targetId = String(cit.video_id || cit.source_id || cit.title || '')
+      const hasTs = cit.timestamp_sec !== null && cit.timestamp_sec !== undefined && cit.timestamp_sec !== ''
+      const loc = hasTs
+        ? `ts:${Math.floor(Number(cit.timestamp_sec))}`
+        : `ch:${cit.chapter_id || cit.source_id || cit.title || ''}`
+      key = `${sourceType}|${targetId}|${loc}`
+    } else {
+      key = `${sourceType}|${cit.source_id || cit.title || ''}`
+    }
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(cit)
+  }
+  return out
 }
 
 function handleCitationClick(cit) {
@@ -458,7 +510,7 @@ defineExpose({ focusWithPrompt })
           <div class="label-text" style="margin-bottom: 6px;">引用来源</div>
           <div class="cit-list">
             <div
-              v-for="(cit, cidx) in bm.citations"
+              v-for="(cit, cidx) in dedupeCitations(bm.citations)"
               :key="cidx"
               class="cit-card"
               tabindex="0"
@@ -483,7 +535,7 @@ defineExpose({ focusWithPrompt })
         <span>{{ errorTip }}</span>
       </div>
 
-      <div class="qa-stream">
+      <div ref="streamListEl" class="qa-stream">
         <p v-if="loadingThreads" class="muted-text">正在加载历史问答记录...</p>
 
         <div v-else-if="!messages.length" class="empty-state empty-state-compact" style="margin: auto 0;">
@@ -524,7 +576,7 @@ defineExpose({ focusWithPrompt })
 
           <template v-else>
             <div v-if="m.role === 'assistant'" class="qa-body md-content">
-              <div v-html="getRenderedMarkdown(m.id, m.content, m._streaming ? '正在检索课程知识库...' : '')"></div>
+              <div v-html="getRenderedMarkdown(m.id, m.content, m._streaming ? (m._statusText || '正在检索课程知识库...') : '')"></div>
               <span v-if="m._streaming" class="stream-cursor" aria-hidden="true">▍</span>
             </div>
             <div v-else class="qa-body">{{ m.content }}</div>
@@ -534,7 +586,7 @@ defineExpose({ focusWithPrompt })
               <div class="label-text" style="margin-bottom: 6px;">引用来源</div>
               <div class="cit-list">
                 <div
-                  v-for="(cit, cidx) in m.citations"
+                  v-for="(cit, cidx) in dedupeCitations(m.citations)"
                   :key="cidx"
                   class="cit-card"
                   tabindex="0"
@@ -552,15 +604,6 @@ defineExpose({ focusWithPrompt })
 
             <!-- 工具栏：细分 有帮助 / 答非所问 / 内容举报（流式生成期间隐藏，防止对临时 ID 提交反馈报错） -->
             <div v-if="m.role === 'assistant' && !m._streaming && !String(m.id || '').startsWith('tmp_')" class="qa-toolbar">
-              <button type="button" class="btn btn-sm" :disabled="sending" @click="sendQuestion('请把刚才的回答用更通俗易懂的方式讲一遍', 'explain_simply')">
-                通俗解释
-              </button>
-              <button type="button" class="btn btn-sm" :disabled="sending" @click="sendQuestion('请针对刚才的知识点举一个具体例子', 'give_example')">
-                举例说明
-              </button>
-              <button type="button" class="btn btn-sm" :disabled="sending" @click="sendQuestion('请提炼刚才回答的核心要点', 'summarize_key_points')">
-                总结要点
-              </button>
               <button type="button" class="btn btn-sm" @click="handleFeedback(m, { bookmarked: !m.is_bookmarked })">
                 {{ m.is_bookmarked ? '★ 已收藏' : '☆ 收藏' }}
               </button>
@@ -590,6 +633,24 @@ defineExpose({ focusWithPrompt })
               </button>
             </div>
 
+            <!-- 每轮回答后的追问与引导（仅原样发送指定文本） -->
+            <div
+              v-if="m.role === 'assistant' && !m._streaming && !String(m.id || '').startsWith('tmp_') && !m.needs_teacher_review"
+              class="followup-bar"
+            >
+              <span class="followup-label">建议追问：</span>
+              <button
+                v-for="item in FOLLOWUP_SUGGESTIONS"
+                :key="item"
+                type="button"
+                class="followup-chip"
+                :disabled="sending"
+                @click="sendQuestion(item)"
+              >
+                {{ item }}
+              </button>
+            </div>
+
             <!-- 内容举报填写原因行 -->
             <div v-if="reportingMsgId === m.id" class="report-box">
               <input
@@ -600,20 +661,6 @@ defineExpose({ focusWithPrompt })
               />
               <button type="button" class="btn btn-sm" @click="reportingMsgId = ''">取消</button>
               <button type="button" class="btn btn-primary btn-sm" @click="submitReport(m)">提交</button>
-            </div>
-
-            <!-- 延伸追问 -->
-            <div v-if="m.suggested_followups?.length" class="followup-list">
-              <button
-                v-for="fq in m.suggested_followups"
-                :key="fq"
-                type="button"
-                class="followup-link"
-                :disabled="sending"
-                @click="sendQuestion(fq)"
-              >
-                ↳ {{ fq }}
-              </button>
             </div>
           </template>
         </article>
@@ -639,10 +686,15 @@ defineExpose({ focusWithPrompt })
         ></textarea>
 
         <div class="ask-actions">
-          <span class="label-text">{{ sending ? '生成中...' : '' }}</span>
-          <button type="button" class="btn btn-primary btn-sm" :disabled="sending || !questionInput.trim()" @click="sendQuestion()">
-            {{ sending ? '生成中...' : '发送提问' }}
-          </button>
+          <span class="label-text">{{ sending ? '流式生成中...' : '' }}</span>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <button v-if="sending" type="button" class="btn btn-outline btn-sm" @click="abortActiveStream">
+              停止生成
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="sending || !questionInput.trim()" @click="sendQuestion()">
+              {{ sending ? '生成中...' : '发送提问' }}
+            </button>
+          </div>
         </div>
       </div>
     </template>
@@ -930,6 +982,42 @@ defineExpose({ focusWithPrompt })
   border-top: 1px solid var(--color-hairline);
 }
 
+.followup-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.followup-label {
+  font-size: var(--text-xs);
+  color: var(--color-ink-muted);
+}
+
+.followup-chip {
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--surface-subtle);
+  color: var(--color-ink-secondary);
+  border-radius: var(--radius-pills);
+  padding: 3px 10px;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.followup-chip:hover:not(:disabled) {
+  background-color: var(--surface-sidebar);
+  border-color: var(--brand-500);
+  color: var(--color-ink);
+}
+
+.followup-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .report-box {
   display: flex;
   align-items: center;
@@ -945,31 +1033,6 @@ defineExpose({ focusWithPrompt })
   background-color: var(--color-active-grey);
   color: var(--color-ink);
   font-weight: var(--font-weight-semibold);
-}
-
-.followup-list {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--spacing-4);
-  margin-top: var(--spacing-12);
-}
-
-.followup-link {
-  border: 1px solid var(--color-hairline);
-  background: var(--surface-subtle);
-  padding: 6px 10px;
-  border-radius: var(--radius-md);
-  font-size: var(--text-label);
-  color: var(--color-brand);
-  cursor: pointer;
-  text-align: left;
-  transition: background-color 150ms ease, border-color 150ms ease;
-}
-
-.followup-link:hover:not(:disabled) {
-  background-color: var(--brand-100);
-  border-color: var(--brand-300);
 }
 
 .ask-composer {

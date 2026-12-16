@@ -1,13 +1,15 @@
 """教师题库管理与 AI 批量出题服务。"""
 
+from datetime import datetime, timezone
 from typing import Any
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import QuestionReviewStatus
-from app.core.errors import PlatformError
-from app.models.entities import OutlineVersion, QuestionBankItem, User, VideoResource
+from app.core.enums import ExamPaperStatus, QuestionReviewStatus, QuizSessionStatus, zh_audit_status
+from app.core.errors import PlatformError, utc_now_iso
+from app.models.entities import ClassGroup, CourseExam, OutlineVersion, QuestionBankItem, QuizSession, User, VideoResource
 from app.services.audit_helper import record_audit
+from app.services.student.study import parse_flexible_datetime
 
 from app.services.teacher.courses import ensure_course_owner_or_admin
 
@@ -337,7 +339,7 @@ def update_question_review(
         action="REVIEW_QUESTION",
         target_type="question_bank_item",
         target_id=q.id,
-        detail=f"编辑/审题状态更新为 {q.review_status}",
+        detail=f"编辑/审题状态更新为 {zh_audit_status(q.review_status)}",
     )
     db.commit()
     return _serialize_question_item(q, _build_chapter_to_video_map(db, q.course_id))
@@ -359,3 +361,324 @@ def delete_course_question(db: Session, *, teacher: User, question_id: str) -> d
     )
     db.commit()
     return {"deleted": True, "id": question_id}
+
+
+def _normalize_exam_time_str(raw: str | None, *, field_label: str) -> tuple[str | None, datetime | None]:
+    if raw is None or not str(raw).strip():
+        return None, None
+    dt = parse_flexible_datetime(raw)
+    if dt is None:
+        raise PlatformError("INVALID_EXAM_TIME_RANGE", f"{field_label}格式无效", status_code=400)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z"), dt
+
+
+def _validate_exam_questions_and_classes(
+    db: Session,
+    *,
+    course_id: str,
+    question_ids: list[str],
+    target_class_ids: list[str],
+    require_approved: bool,
+) -> tuple[list[str], list[dict[str, Any]], list[str]]:
+    unique_qids = list(dict.fromkeys(str(q).strip() for q in question_ids if str(q).strip()))
+    if not unique_qids:
+        raise PlatformError("INVALID_EXAM_QUESTIONS", "请至少选择一道试题组卷", status_code=400)
+
+    q_rows = db.scalars(
+        select(QuestionBankItem).where(
+            QuestionBankItem.course_id == course_id,
+            QuestionBankItem.id.in_(unique_qids),
+        )
+    ).all()
+    q_map = {q.id: q for q in q_rows}
+    missing = [qid for qid in unique_qids if qid not in q_map]
+    if missing:
+        raise PlatformError("INVALID_EXAM_QUESTIONS", "所选试题不存在或不属于当前课程", status_code=400)
+
+    if require_approved:
+        unapproved = [qid for qid in unique_qids if q_map[qid].review_status != QuestionReviewStatus.APPROVED]
+        if unapproved:
+            raise PlatformError("UNAPPROVED_EXAM_QUESTIONS", "仅已采纳（审核通过）的试题可用于组卷或发布", status_code=400)
+
+    snapshots = [
+        {
+            "id": q_map[qid].id,
+            "question_type": q_map[qid].question_type,
+            "stem": q_map[qid].stem,
+            "options": q_map[qid].options_json,
+            "answer": q_map[qid].answer_json,
+            "explanation": q_map[qid].explanation,
+            "difficulty": q_map[qid].difficulty,
+            "knowledge_point": q_map[qid].knowledge_point,
+            "chapter_id": q_map[qid].chapter_id,
+        }
+        for qid in unique_qids
+    ]
+
+    unique_cids = list(dict.fromkeys(str(cid).strip() for cid in target_class_ids if str(cid).strip()))
+    if unique_cids:
+        valid_cids = set(
+            db.scalars(
+                select(ClassGroup.id).where(ClassGroup.course_id == course_id, ClassGroup.id.in_(unique_cids))
+            ).all()
+        )
+        if any(cid not in valid_cids for cid in unique_cids):
+            raise PlatformError("INVALID_CLASS_ID", "所选教学班级不存在或不属于当前课程", status_code=400)
+
+    return unique_qids, snapshots, unique_cids
+
+
+def _serialize_teacher_exam(
+    exam: CourseExam,
+    *,
+    class_name_map: dict[str, str],
+    attempt_stats: tuple[int, int, float | None] = (0, 0, None),
+) -> dict[str, Any]:
+    total_attempts, submitted_count, avg_score = attempt_stats
+    target_classes = [
+        {"id": cid, "name": class_name_map.get(cid, cid)}
+        for cid in (exam.target_class_ids_json or [])
+    ]
+    return {
+        "id": exam.id,
+        "course_id": exam.course_id,
+        "title": exam.title,
+        "description": exam.description,
+        "question_ids": exam.question_ids_json or [],
+        "question_count": len(exam.questions_snapshot_json or exam.question_ids_json or []),
+        "duration_minutes": exam.duration_minutes,
+        "start_at": exam.start_at,
+        "end_at": exam.end_at,
+        "target_class_ids": exam.target_class_ids_json or [],
+        "target_classes": target_classes,
+        "max_attempts": int(exam.max_attempts if exam.max_attempts is not None else 1),
+        "status": exam.status,
+        "published_at": exam.published_at,
+        "created_at": exam.created_at,
+        "updated_at": exam.updated_at,
+        "attempt_count": total_attempts,
+        "submitted_count": submitted_count,
+        "avg_score": avg_score,
+    }
+
+
+def _load_exam_stats_and_classes(db: Session, course_id: str, exam_ids: list[str]) -> tuple[dict[str, str], dict[str, tuple[int, int, float | None]]]:
+    class_name_map = {
+        cl.id: cl.name
+        for cl in db.scalars(select(ClassGroup).where(ClassGroup.course_id == course_id)).all()
+    }
+    stats: dict[str, tuple[int, int, float | None]] = {}
+    if exam_ids:
+        sessions = db.scalars(
+            select(QuizSession).where(QuizSession.course_id == course_id, QuizSession.exam_id.in_(exam_ids))
+        ).all()
+        grouped: dict[str, list[QuizSession]] = {}
+        for s in sessions:
+            if s.exam_id:
+                grouped.setdefault(s.exam_id, []).append(s)
+        for eid, rows in grouped.items():
+            submitted = [r for r in rows if r.status == QuizSessionStatus.SUBMITTED and r.score is not None]
+            avg = round(sum(float(r.score or 0.0) for r in submitted) / len(submitted), 1) if submitted else None
+            stats[eid] = (len(rows), len(submitted), avg)
+    return class_name_map, stats
+
+
+def list_course_exams(db: Session, *, teacher: User, course_id: str) -> list[dict[str, Any]]:
+    ensure_course_owner_or_admin(db, course_id, teacher)
+    exams = db.scalars(
+        select(CourseExam).where(CourseExam.course_id == course_id).order_by(CourseExam.created_at.desc())
+    ).all()
+    class_map, stats = _load_exam_stats_and_classes(db, course_id, [e.id for e in exams])
+    return [_serialize_teacher_exam(e, class_name_map=class_map, attempt_stats=stats.get(e.id, (0, 0, None))) for e in exams]
+
+
+def create_course_exam(
+    db: Session,
+    *,
+    teacher: User,
+    course_id: str,
+    title: str,
+    description: str = "",
+    question_ids: list[str],
+    duration_minutes: int | None = None,
+    start_at: str | None = None,
+    end_at: str | None = None,
+    target_class_ids: list[str] | None = None,
+    max_attempts: int = 1,
+    publish_immediately: bool = False,
+) -> dict[str, Any]:
+    ensure_course_owner_or_admin(db, course_id, teacher)
+    start_iso, start_dt = _normalize_exam_time_str(start_at, field_label="开放开始时间")
+    end_iso, end_dt = _normalize_exam_time_str(end_at, field_label="截止时间")
+    if start_dt and end_dt and end_dt <= start_dt:
+        raise PlatformError("INVALID_EXAM_TIME_RANGE", "截止时间必须晚于开放开始时间", status_code=400)
+
+    qids, snapshots, cids = _validate_exam_questions_and_classes(
+        db,
+        course_id=course_id,
+        question_ids=question_ids,
+        target_class_ids=target_class_ids or [],
+        require_approved=True,
+    )
+    now_iso = utc_now_iso()
+    dur_val = int(duration_minutes) if (duration_minutes is not None and int(duration_minutes) > 0) else None
+    exam = CourseExam(
+        course_id=course_id,
+        teacher_id=teacher.id,
+        title=title.strip(),
+        description=(description or "").strip(),
+        question_ids_json=qids,
+        questions_snapshot_json=snapshots,
+        duration_minutes=dur_val,
+        start_at=start_iso,
+        end_at=end_iso,
+        target_class_ids_json=cids,
+        max_attempts=int(max_attempts),
+        status=ExamPaperStatus.PUBLISHED if publish_immediately else ExamPaperStatus.DRAFT,
+        published_at=now_iso if publish_immediately else None,
+        created_at=now_iso,
+        updated_at=now_iso,
+    )
+    db.add(exam)
+    db.flush()
+    record_audit(
+        db,
+        actor=teacher,
+        action="CREATE_COURSE_EXAM",
+        target_type="course_exam",
+        target_id=exam.id,
+        detail=f"组卷《{exam.title}》（{len(qids)} 题，状态：{zh_audit_status(exam.status)}）",
+    )
+    db.commit()
+    class_map, stats = _load_exam_stats_and_classes(db, course_id, [exam.id])
+    return _serialize_teacher_exam(exam, class_name_map=class_map, attempt_stats=stats.get(exam.id, (0, 0, None)))
+
+
+def update_course_exam(
+    db: Session,
+    *,
+    teacher: User,
+    exam_id: str,
+    title: str | None = None,
+    description: str | None = None,
+    question_ids: list[str] | None = None,
+    duration_minutes: int | None = None,
+    start_at: str | None = None,
+    end_at: str | None = None,
+    target_class_ids: list[str] | None = None,
+    max_attempts: int | None = None,
+    status: str | None = None,
+    fields_set: set[str] | None = None,
+) -> dict[str, Any]:
+    exam = db.get(CourseExam, exam_id)
+    if not exam:
+        raise PlatformError("EXAM_NOT_FOUND", "测验试卷不存在", status_code=404)
+    ensure_course_owner_or_admin(db, exam.course_id, teacher)
+
+    provided = fields_set if fields_set is not None else set()
+    if title is not None:
+        exam.title = title.strip()
+    if description is not None:
+        exam.description = description.strip()
+    if "duration_minutes" in provided or duration_minutes is not None:
+        exam.duration_minutes = int(duration_minutes) if (duration_minutes is not None and int(duration_minutes) > 0) else None
+    if "start_at" in provided or start_at is not None:
+        start_iso, _ = _normalize_exam_time_str(start_at, field_label="开放开始时间")
+        exam.start_at = start_iso
+    if "end_at" in provided or end_at is not None:
+        end_iso, _ = _normalize_exam_time_str(end_at, field_label="截止时间")
+        exam.end_at = end_iso
+
+    _, cur_start = _normalize_exam_time_str(exam.start_at, field_label="开放开始时间")
+    _, cur_end = _normalize_exam_time_str(exam.end_at, field_label="截止时间")
+    if cur_start and cur_end and cur_end <= cur_start:
+        raise PlatformError("INVALID_EXAM_TIME_RANGE", "截止时间必须晚于开放开始时间", status_code=400)
+
+    if question_ids is not None or target_class_ids is not None:
+        qids, snapshots, cids = _validate_exam_questions_and_classes(
+            db,
+            course_id=exam.course_id,
+            question_ids=question_ids if question_ids is not None else (exam.question_ids_json or []),
+            target_class_ids=target_class_ids if target_class_ids is not None else (exam.target_class_ids_json or []),
+            require_approved=(question_ids is not None),
+        )
+        if question_ids is not None:
+            exam.question_ids_json = qids
+            exam.questions_snapshot_json = snapshots
+        if target_class_ids is not None:
+            exam.target_class_ids_json = cids
+
+    if max_attempts is not None:
+        exam.max_attempts = int(max_attempts)
+    if status is not None:
+        exam.status = status
+        if status == ExamPaperStatus.PUBLISHED and not exam.published_at:
+            exam.published_at = utc_now_iso()
+
+    exam.updated_at = utc_now_iso()
+    record_audit(
+        db,
+        actor=teacher,
+        action="UPDATE_COURSE_EXAM",
+        target_type="course_exam",
+        target_id=exam.id,
+        detail=f"更新试卷《{exam.title}》（状态：{zh_audit_status(exam.status)}）",
+    )
+    db.commit()
+    class_map, stats = _load_exam_stats_and_classes(db, exam.course_id, [exam.id])
+    return _serialize_teacher_exam(exam, class_name_map=class_map, attempt_stats=stats.get(exam.id, (0, 0, None)))
+
+
+def publish_course_exam(db: Session, *, teacher: User, exam_id: str) -> dict[str, Any]:
+    exam = db.get(CourseExam, exam_id)
+    if not exam:
+        raise PlatformError("EXAM_NOT_FOUND", "测验试卷不存在", status_code=404)
+    ensure_course_owner_or_admin(db, exam.course_id, teacher)
+
+    qids, snapshots, cids = _validate_exam_questions_and_classes(
+        db,
+        course_id=exam.course_id,
+        question_ids=exam.question_ids_json or [],
+        target_class_ids=exam.target_class_ids_json or [],
+        require_approved=True,
+    )
+    now_iso = utc_now_iso()
+    exam.question_ids_json = qids
+    exam.questions_snapshot_json = snapshots
+    exam.target_class_ids_json = cids
+    exam.status = ExamPaperStatus.PUBLISHED
+    exam.published_at = now_iso
+    exam.updated_at = now_iso
+    record_audit(
+        db,
+        actor=teacher,
+        action="PUBLISH_COURSE_EXAM",
+        target_type="course_exam",
+        target_id=exam.id,
+        detail=f"发布试卷《{exam.title}》（{len(qids)} 题）",
+    )
+    db.commit()
+    class_map, stats = _load_exam_stats_and_classes(db, exam.course_id, [exam.id])
+    return _serialize_teacher_exam(exam, class_name_map=class_map, attempt_stats=stats.get(exam.id, (0, 0, None)))
+
+
+def delete_course_exam(db: Session, *, teacher: User, exam_id: str) -> dict[str, Any]:
+    exam = db.get(CourseExam, exam_id)
+    if not exam:
+        raise PlatformError("EXAM_NOT_FOUND", "测验试卷不存在", status_code=404)
+    ensure_course_owner_or_admin(db, exam.course_id, teacher)
+    db.delete(exam)
+    record_audit(
+        db,
+        actor=teacher,
+        action="DELETE_COURSE_EXAM",
+        target_type="course_exam",
+        target_id=exam_id,
+        detail=f"删除试卷《{exam.title}》",
+    )
+    db.commit()
+    return {"deleted": True, "id": exam_id}

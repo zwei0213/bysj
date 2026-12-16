@@ -3,6 +3,8 @@ import { ref, computed, watch, onMounted } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
 import { teacherApi } from '../../../api/modules/teacher'
 import { formatOrgType } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   orgs: { type: Array, required: true },
@@ -25,6 +27,13 @@ const assignForm = ref({
 })
 
 const studentUsers = computed(() => (props.users || []).filter((u) => u.role === 'student'))
+const {
+  page: stuPickPage,
+  totalPages: stuPickTotalPages,
+  totalItems: stuPickTotalItems,
+  pagedItems: pagedStudentUsers,
+  setPage: setStuPickPage,
+} = usePagination(() => studentUsers.value, 12)
 const selectedAssignCourseClasses = computed(() => {
   const found = studioCourses.value.find((c) => c.id === assignForm.value.course_id)
   return found?.classes || []
@@ -244,11 +253,19 @@ onMounted(loadStudioCoursesWithClasses)
         <input v-model="assignForm.group_name" class="input" placeholder="选填：统一分配学习小组名称..." />
 
         <div v-if="studentUsers.length" class="student-pick-grid">
-          <label v-for="stu in studentUsers" :key="stu.id" class="stu-chk">
+          <label v-for="stu in pagedStudentUsers" :key="stu.id" class="stu-chk">
             <input type="checkbox" :value="stu.id" v-model="assignForm.selectedStudentIds" />
             <span>{{ stu.display_name }}（<code>{{ stu.username }}</code>）</span>
           </label>
         </div>
+        <PaginationBar
+          v-if="studentUsers.length"
+          :page="stuPickPage"
+          :total-pages="stuPickTotalPages"
+          :total-items="stuPickTotalItems"
+          unit-label="人"
+          @update:page="setStuPickPage"
+        />
 
         <input v-model="assignForm.usernamesText" class="input" placeholder="或直接输入学生登录账号列表（以逗号或换行分隔）..." />
 

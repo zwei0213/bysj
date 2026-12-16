@@ -64,7 +64,6 @@ def get_tutor_thread_detail(db: Session, *, user: User, thread_id: str) -> dict[
                 "role": m.role,
                 "content": BLOCKED_MESSAGE_PLACEHOLDER if m.is_blocked else m.content,
                 "citations": [] if m.is_blocked else _refresh_citation_urls(m.citations_json),
-                "suggested_followups": [] if m.is_blocked else m.followups_json,
                 "video_context": m.video_context_json,
                 "confidence": m.confidence,
                 "needs_teacher_review": m.needs_teacher_review,
@@ -186,7 +185,6 @@ def _persist_assistant_reply(
         role="assistant",
         content=ai_reply.get("answer") or fallback_answer,
         citations_json=_refresh_citation_urls(ai_reply.get("citations", [])),
-        followups_json=ai_reply.get("suggested_followups", []),
         video_context_json=video_context,
         confidence=float(ai_reply.get("confidence", 0.0)),
         needs_teacher_review=bool(ai_reply.get("needs_teacher_review", False)),
@@ -221,7 +219,6 @@ async def ask_tutor_in_thread(
     course_id: str | None,
     thread_id: str | None,
     question: str,
-    quick_action: str | None = None,
     video_context: dict[str, Any] | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
@@ -241,7 +238,6 @@ async def ask_tutor_in_thread(
             {
                 "course_id": resolved_course_id,
                 "question": question.strip(),
-                "quick_action": quick_action,
                 "video_context": video_context,
                 "conversation_history": history_payload,
                 "tutor_policy": policy,
@@ -275,7 +271,6 @@ async def ask_tutor_in_thread(
             "routed_inbox_id": inbox_item_id,
             "degraded": bool(ai_reply.get("degraded", False)),
             "citations": assistant_msg.citations_json,
-            "suggested_followups": assistant_msg.followups_json,
             "created_at": assistant_msg.created_at,
         },
     }
@@ -330,7 +325,6 @@ async def iterate_tutor_stream(
     user: User,
     prepared: tuple[TutorThread, str, list[dict[str, str]], dict[str, Any], TutorMessage, bool],
     question: str,
-    quick_action: str | None = None,
     video_context: dict[str, Any] | None = None,
     request_id: str | None = None,
 ) -> AsyncIterator[str]:
@@ -346,7 +340,6 @@ async def iterate_tutor_stream(
             {
                 "course_id": resolved_course_id,
                 "question": question.strip(),
-                "quick_action": quick_action,
                 "video_context": video_context,
                 "conversation_history": history_payload,
                 "tutor_policy": policy,
@@ -355,7 +348,9 @@ async def iterate_tutor_stream(
             caller_role=user.role,
             caller_id=user.id,
         ):
-            if ev.get("event") == "delta":
+            if ev.get("event") == "status":
+                yield f"event: status\ndata: {json.dumps({'status': ev.get('status'), 'message': ev.get('message')}, ensure_ascii=False)}\n\n"
+            elif ev.get("event") == "delta":
                 delta = str(ev.get("delta") or "")
                 if delta:
                     acc_text.append(delta)
@@ -379,7 +374,6 @@ async def iterate_tutor_stream(
         "confidence": 0.0,
         "needs_teacher_review": False,
         "citations": [],
-        "suggested_followups": [],
         "degraded": True,
     }
     assistant_msg, inbox_item_id = _persist_assistant_reply(
@@ -405,7 +399,6 @@ async def iterate_tutor_stream(
             "routed_inbox_id": inbox_item_id,
             "degraded": bool(ai_reply.get("degraded", False)),
             "citations": assistant_msg.citations_json,
-            "suggested_followups": assistant_msg.followups_json,
             "is_bookmarked": False,
             "is_blocked": False,
             "feedback_vote": None,
@@ -422,7 +415,6 @@ async def stream_tutor_in_thread(
     course_id: str | None,
     thread_id: str | None,
     question: str,
-    quick_action: str | None = None,
     video_context: dict[str, Any] | None = None,
     request_id: str | None = None,
 ) -> AsyncIterator[str]:
@@ -439,7 +431,6 @@ async def stream_tutor_in_thread(
         user=user,
         prepared=prepared,
         question=question,
-        quick_action=quick_action,
         video_context=video_context,
         request_id=request_id,
     ):

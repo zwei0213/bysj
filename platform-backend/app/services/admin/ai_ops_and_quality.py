@@ -462,13 +462,15 @@ async def resolve_sample_item(
             request_id=request_id,
         )
 
+    from app.core.enums import zh_audit_status
+
     record_audit(
         db,
         actor=admin,
         action="RESOLVE_QUALITY_SAMPLE",
         target_type="quality_sample",
         target_id=sample.id,
-        detail=f"处置为 {sample.status} (message_blocked={blocked_message})",
+        detail=f"处置为 {zh_audit_status(sample.status)}（前台回答屏蔽：{'是' if blocked_message else '否'}）",
     )
     db.commit()
     return {

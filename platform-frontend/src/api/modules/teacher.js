@@ -246,6 +246,31 @@ export const teacherApi = {
       method: 'DELETE',
     })
   },
+  fetchCourseExams(courseId) {
+    return apiRequest(`/api/v1/teacher/courses/${encodeURIComponent(courseId)}/exams`)
+  },
+  createCourseExam(courseId, payload) {
+    return apiRequest(`/api/v1/teacher/courses/${encodeURIComponent(courseId)}/exams`, {
+      method: 'POST',
+      body: payload,
+    })
+  },
+  updateCourseExam(examId, payload) {
+    return apiRequest(`/api/v1/teacher/exams/${encodeURIComponent(examId)}`, {
+      method: 'PATCH',
+      body: payload,
+    })
+  },
+  publishCourseExam(examId) {
+    return apiRequest(`/api/v1/teacher/exams/${encodeURIComponent(examId)}/publications`, {
+      method: 'POST',
+    })
+  },
+  deleteCourseExam(examId) {
+    return apiRequest(`/api/v1/teacher/exams/${encodeURIComponent(examId)}`, {
+      method: 'DELETE',
+    })
+  },
   fetchUnansweredInbox(courseId) {
     return apiRequest(`/api/v1/teacher/courses/${encodeURIComponent(courseId)}/unanswered-questions`)
   },

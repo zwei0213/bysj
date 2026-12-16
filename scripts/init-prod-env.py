@@ -1,12 +1,12 @@
 """
-商业生产环境高强度密钥与 `.env` 初始化工具。
+生产环境密钥与 `.env` 初始化工具。
 
 用途：
 1. 服务器 Docker Compose 部署初始化：
    `python3 scripts/init-prod-env.py --domain https://learn.yourcompany.com`
    在仓库根目录生成 `.env`（含 256-bit 随机 JWT、双平面隔离 AI 密钥、Webhook HMAC 密钥、PostgreSQL 密码与初始超级管理员密码）。
 
-2. 本地商业模式联调初始化（供进程直接启动）：
+2. 本地运行模式初始化（供进程直接启动）：
    `python scripts/init-prod-env.py --local`
    同时生成匹配一致的 `ai-tutor-service/.env` 与 `platform-backend/.env`，开启 `APP_ENV=production` 强校验。
 """
@@ -54,8 +54,8 @@ def _pick_existing(key: str, *maps: dict[str, str]) -> str | None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="初始化智能学习平台商业生产环境密钥 (.env)")
-    parser.add_argument("--domain", default="http://localhost", help="前端商业访问域名，如 https://learn.example.com")
+    parser = argparse.ArgumentParser(description="初始化智能学习平台生产环境密钥 (.env)")
+    parser.add_argument("--domain", default="http://localhost", help="前端访问域名，如 https://learn.example.com")
     parser.add_argument("--admin-user", default="admin", help="首次空库初始化的超级管理员用户名")
     parser.add_argument("--admin-email", default="admin@learning-platform.com", help="超级管理员联系邮箱")
     parser.add_argument("--local", action="store_true", help="同时生成本地直跑所需的子服务 .env 文件")
@@ -69,7 +69,7 @@ def main() -> None:
     if not args.force:
         if args.local and ai_env.exists() and plat_env.exists():
             existing = _read_env_map(plat_env)
-            print("[INFO] 检测到本地商业配置文件已存在（未覆盖）：")
+            print("[INFO] 检测到本地配置文件已存在（未覆盖）：")
             print(f"  - {ai_env}")
             print(f"  - {plat_env}")
             print(f"  - 初始超级管理员账号: {existing.get('BOOTSTRAP_ADMIN_USERNAME', 'admin')}")
@@ -116,7 +116,7 @@ def main() -> None:
     if args.local:
         cors_origins = "http://localhost:5173,http://127.0.0.1:5173"
 
-    root_content = f"""# 自动生成的商业生产环境配置（请妥善保管，严禁提交至公开代码库）
+    root_content = f"""# 自动生成的生产环境配置（请妥善保管，严禁提交至代码库）
 HTTP_PORT=80
 CORS_ALLOWED_ORIGINS={cors_origins}
 
@@ -244,7 +244,7 @@ WHISPER_MODEL_SIZE=
             preserved_files.append(plat_env)
 
     print("=" * 72)
-    print("[SUCCESS] 商业生产级高强度安全配置初始化完成！")
+    print("[SUCCESS] 安全配置初始化完成！")
     for fpath in written_files:
         print(f"  - 已生成配置: {fpath}")
     for fpath in preserved_files:

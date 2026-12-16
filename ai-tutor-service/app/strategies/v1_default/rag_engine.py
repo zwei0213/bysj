@@ -23,6 +23,8 @@ _COREFERENCE_MARKERS = (
     "前文",
     "继续",
     "再讲",
+    "讲一遍",
+    "通俗",
     "展开",
     "举例",
     "例子",
@@ -34,6 +36,18 @@ _COREFERENCE_MARKERS = (
     "that",
     "they",
 )
+
+
+_TONE_LABELS = {
+    "encouraging_academic": "严谨学术且鼓励引导，耐心剖析核心原理",
+    "socratic": "苏格拉底启发式提问，先引导思考再总结要点",
+    "strict": "简明严谨学术定义模式，直击核心概念与推导",
+}
+
+
+def _resolve_tone_instruction(raw_tone: Any) -> str:
+    s = str(raw_tone or "encouraging_academic").strip() or "encouraging_academic"
+    return _TONE_LABELS.get(s, s)
 
 
 def _format_mmss(seconds: float | int | None) -> str:
@@ -74,6 +88,16 @@ def _format_correction_block(corrected_refs: list[dict[str, Any]]) -> str:
         for i, ref in enumerate(corrected_refs)
     ]
     return "【已核准标准纠偏参考（优先级最高，回答同一或相近问题时必须优先遵循）】\n" + "\n\n".join(lines) + "\n\n"
+
+
+def _citation_dedup_key(cit: dict[str, Any]) -> tuple[str, ...]:
+    source_type = str(cit.get("source_type") or "")
+    if source_type == "video_transcript":
+        target_id = str(cit.get("video_id") or cit.get("source_id") or cit.get("title") or "")
+        ts = cit.get("timestamp_sec")
+        loc = f"ts:{int(ts)}" if ts is not None else f"ch:{cit.get('chapter_id') or cit.get('source_id') or cit.get('title') or ''}"
+        return (source_type, target_id, loc)
+    return (source_type, str(cit.get("source_id") or cit.get("title") or ""))
 
 
 def _build_correction_citations(corrected_refs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -123,16 +147,19 @@ class V1CourseRagEngine:
                 for m in reversed(history_turns)
                 if m["role"] == "user" and m["content"] != question
             ]
+            # 连续点击追问短语（如“用更通俗的方式讲一遍”后再点“举个例子”）时，优先回溯最近的实体问题以保持检索焦点
+            generic_followups = {"用更通俗的方式讲一遍", "举个例子"}
+            topic_q = next((q for q in prev_user_qs if q not in generic_followups), prev_user_qs[0] if prev_user_qs else "")
             prev_asst_msgs = [
                 m["content"]
                 for m in reversed(history_turns)
                 if m["role"] == "assistant" and "暂未检索到" not in m["content"]
             ]
-            if prev_user_qs:
-                anchor_context_q = prev_user_qs[0]
+            if topic_q:
+                anchor_context_q = topic_q
                 if prev_asst_msgs:
                     anchor_context_q = f"{anchor_context_q} {prev_asst_msgs[0][:140]}"
-                search_query = f"{prev_user_qs[0]} {search_query}"
+                search_query = f"{topic_q} {search_query}"
 
         if video_ctx and video_ctx.get("chapter_title"):
             search_query = f"{search_query} {video_ctx['chapter_title']}"
@@ -172,17 +199,15 @@ class V1CourseRagEngine:
         self,
         *,
         question: str,
-        quick_action: str | None,
-        video_ctx: dict[str, Any] | None,
         tone: str,
         history_block: str,
-        action_hint: str,
         hits: list[dict[str, Any]],
         top_score: float,
         threshold: float,
         corrected_refs: list[dict[str, Any]],
     ) -> dict[str, Any]:
         citations = _build_correction_citations(corrected_refs)
+        seen_keys: set[tuple[str, ...]] = {_citation_dedup_key(c) for c in citations}
         qualified_hits = (
             [h for h in hits if float(h.get("score", 0.0)) >= threshold]
             if (hits and top_score >= threshold)
@@ -191,18 +216,21 @@ class V1CourseRagEngine:
         for h in qualified_hits:
             clean_title, _ = telemetry_store.sanitize_output_text(h["title"])
             clean_snippet, _ = telemetry_store.sanitize_output_text(h["snippet"][:180])
-            citations.append(
-                {
-                    "source_type": h["source_type"],
-                    "source_id": h["source_id"],
-                    "title": clean_title,
-                    "snippet": clean_snippet,
-                    "video_id": h.get("video_id"),
-                    "chapter_id": h.get("chapter_id"),
-                    "timestamp_sec": h.get("timestamp_sec"),
-                    "score": h["score"],
-                }
-            )
+            cit = {
+                "source_type": h["source_type"],
+                "source_id": h["source_id"],
+                "title": clean_title,
+                "snippet": clean_snippet,
+                "video_id": h.get("video_id"),
+                "chapter_id": h.get("chapter_id"),
+                "timestamp_sec": h.get("timestamp_sec"),
+                "score": h["score"],
+            }
+            key = _citation_dedup_key(cit)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            citations.append(cit)
 
         correction_block = _format_correction_block(corrected_refs)
         context_block = "\n\n".join(
@@ -218,20 +246,19 @@ class V1CourseRagEngine:
         )
         sys_prompt = (
             f"你是本课程专属 AI 助教（语气风格：{tone}）。"
-            f"{correction_rule}必须严格依据给定的课程资料作答。{action_hint}"
+            f"{correction_rule}必须严格依据给定的课程资料作答。"
+            "请条理清晰地解答，并明确指出参考了哪份课程资料或视频时间点。"
         )
         usr_prompt = (
             f"{history_block}{correction_block}"
             + (f"课程参考片段：\n{context_block}\n\n" if context_block else "")
             + f"学生提问：{question}"
         )
-        primary_title = citations[0]["title"] if citations else "课程核心资料"
         effective_score = max(top_score, corrected_refs[0]["score"] if corrected_refs else 0.0)
         return {
             "citations": citations,
             "sys_prompt": sys_prompt,
             "usr_prompt": usr_prompt,
-            "followups": self._build_followups(primary_title, quick_action),
             "confidence": round(min(0.98, max(0.55, effective_score + 0.25)), 3),
         }
 
@@ -266,10 +293,6 @@ class V1CourseRagEngine:
             "degraded": False,
             "strategy_used": self.strategy_name,
             "citations": [],
-            "suggested_followups": [
-                "本门课程目前已收录哪些核心章节？",
-                "请总结当前视频章节的主要内容",
-            ],
         }
 
     async def generate_reply(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -277,7 +300,6 @@ class V1CourseRagEngine:
         llm_client.ensure_api_configured()
         course_id: str = payload["course_id"]
         question: str = payload["question"].strip()
-        quick_action: str | None = payload.get("quick_action")
         video_ctx: dict[str, Any] | None = payload.get("video_context")
         policy: dict[str, Any] = payload.get("tutor_policy") or {}
         history_turns = _extract_recent_history(payload.get("conversation_history"))
@@ -297,7 +319,7 @@ class V1CourseRagEngine:
         runtime_cfg = telemetry_store.get_runtime_config()
         threshold = float(runtime_cfg.get("confidence_threshold", 0.28))
         strict_only = bool(policy.get("strict_course_only", True)) and not bool(policy.get("allow_out_of_syllabus", False))
-        tone = str(policy.get("tone") or "encouraging_academic")
+        tone = _resolve_tone_instruction(policy.get("tone"))
 
         history_block = ""
         if history_turns:
@@ -306,12 +328,6 @@ class V1CourseRagEngine:
                 for m in history_turns
             )
             history_block = f"最近多轮对话历史：\n{formatted_turns}\n\n"
-
-        action_hint = {
-            "explain_simply": "请用通俗易懂的生活类比重新解释，避免堆砌晦涩术语。",
-            "give_example": "请给出一个具体的数值计算或工程代码场景示例帮助理解。",
-            "summarize_key_points": "请用 3 条清晰的要点列表进行考前精炼总结。",
-        }.get(quick_action or "", "请条理清晰地解答，并明确指出参考了哪份课程资料或视频时间点。")
 
         top_score = hits[0]["score"] if hits else 0.0
         corrected_refs = telemetry_store.match_corrected_samples(
@@ -337,7 +353,7 @@ class V1CourseRagEngine:
                 system_prompt=(
                     f"你是本课程 AI 助教（语气风格：{tone}）。当前课程讲义未直接覆盖该问题，"
                     "允许结合学科通用原理严谨作答，但必须在回答中明确注明“该部分属于课程讲义外的拓展补充”。"
-                    f"{action_hint}"
+                    "请条理清晰地解答。"
                 ),
                 user_prompt=f"{history_block}学生提问：{question}",
             )
@@ -354,12 +370,6 @@ class V1CourseRagEngine:
                 degraded=llm_res.degraded,
             )
 
-            short_q, _ = telemetry_store.sanitize_output_text(question[:18])
-            oos_followups = [
-                f"「{short_q}」与本课程已学章节有哪些内在关联？",
-                f"能否围绕「{short_q}」再举一个具体应用案例？",
-                "回到本课核心讲义梳理重点概念",
-            ]
             return {
                 "answer": final_oos,
                 "confidence": round(max(0.52, min(0.78, top_score + 0.45)), 3),
@@ -368,17 +378,13 @@ class V1CourseRagEngine:
                 "degraded": llm_res.degraded,
                 "strategy_used": self.strategy_name,
                 "citations": [],
-                "suggested_followups": oos_followups,
             }
 
-        # 5. 组装引用溯源与风格化/快捷指令回答（含纠偏标准库优先注入 + 敏感词脱敏）
+        # 5. 组装引用溯源与回答（含纠偏标准库优先注入 + 敏感词脱敏）
         prepared = self._prepare_rag_prompts(
             question=question,
-            quick_action=quick_action,
-            video_ctx=video_ctx,
             tone=tone,
             history_block=history_block,
-            action_hint=action_hint,
             hits=hits,
             top_score=top_score,
             threshold=threshold,
@@ -410,7 +416,6 @@ class V1CourseRagEngine:
             "degraded": llm_res.degraded,
             "strategy_used": self.strategy_name,
             "citations": prepared["citations"],
-            "suggested_followups": prepared["followups"],
         }
 
     def _check_input_guardrails(
@@ -435,7 +440,6 @@ class V1CourseRagEngine:
                     "degraded": False,
                     "strategy_used": self.strategy_name,
                     "citations": [],
-                    "suggested_followups": ["本章节的核心知识点有哪些？", "请帮我梳理本节课的重点概念"],
                 }
         forbidden_topics: list[str] = policy.get("forbidden_topics") or []
         for topic in forbidden_topics:
@@ -451,7 +455,6 @@ class V1CourseRagEngine:
                     "degraded": False,
                     "strategy_used": self.strategy_name,
                     "citations": [],
-                    "suggested_followups": ["能提示一下相关的前置概念吗？", "这一章的基础定义是什么？"],
                 }
         return None
 
@@ -465,7 +468,6 @@ class V1CourseRagEngine:
         llm_client.ensure_api_configured()
         course_id: str = payload["course_id"]
         question: str = payload["question"].strip()
-        quick_action: str | None = payload.get("quick_action")
         video_ctx: dict[str, Any] | None = payload.get("video_context")
         policy: dict[str, Any] = payload.get("tutor_policy") or {}
         history_turns = _extract_recent_history(payload.get("conversation_history"))
@@ -473,13 +475,16 @@ class V1CourseRagEngine:
         # 快速前置拦截（同步覆盖历史轮次与禁答话题）
         guardrail_block = self._check_input_guardrails(question, history_turns, policy)
         if guardrail_block is not None:
-            yield {"event": "delta", "delta": guardrail_block["answer"]}
+            for i in range(0, len(guardrail_block["answer"]), 10):
+                yield {"event": "delta", "delta": guardrail_block["answer"][i : i + 10]}
+                await asyncio.sleep(0.015)
             yield {"event": "done", "data": guardrail_block}
             return
 
         # 云端 LLM 真实流式路径：校验 API 配置 -> 指代消解双路检索 -> 跨 token 滑动窗口脱敏 -> 实时流式推送与遥测
         try:
             llm_client.ensure_api_configured()
+            yield {"event": "status", "status": "retrieving", "message": "正在检索课程知识库..."}
             hits = await self._retrieve_context_hits(
                 course_id=course_id,
                 question=question,
@@ -504,29 +509,23 @@ class V1CourseRagEngine:
                     top_score=top_score,
                     started=started,
                 )
-                yield {"event": "delta", "delta": result["answer"]}
+                for i in range(0, len(result["answer"]), 10):
+                    yield {"event": "delta", "delta": result["answer"][i : i + 10]}
+                    await asyncio.sleep(0.015)
                 yield {"event": "done", "data": result}
                 return
 
-            tone = str(policy.get("tone") or "encouraging_academic")
+            tone = _resolve_tone_instruction(policy.get("tone"))
             history_block = ""
             if history_turns:
                 formatted = "\n".join(f"{'学生' if m['role'] == 'user' else '助教'}：{m['content'][:300]}" for m in history_turns)
                 history_block = f"最近多轮对话历史：\n{formatted}\n\n"
-            action_hint = {
-                "explain_simply": "请用通俗易懂的生活类比重新解释，避免堆砌晦涩术语。",
-                "give_example": "请给出一个具体的数值计算或工程代码场景示例帮助理解。",
-                "summarize_key_points": "请用 3 条清晰的要点列表进行考前精炼总结。",
-            }.get(quick_action or "", "请条理清晰地解答，并明确指出参考了哪份课程资料或视频时间点。")
 
             if (hits and top_score >= threshold) or corrected_refs:
                 prepared = self._prepare_rag_prompts(
                     question=question,
-                    quick_action=quick_action,
-                    video_ctx=video_ctx,
                     tone=tone,
                     history_block=history_block,
-                    action_hint=action_hint,
                     hits=hits,
                     top_score=top_score,
                     threshold=threshold,
@@ -535,21 +534,15 @@ class V1CourseRagEngine:
                 citations = prepared["citations"]
                 sys_prompt = prepared["sys_prompt"]
                 usr_prompt = prepared["usr_prompt"]
-                followups = prepared["followups"]
                 confidence = prepared["confidence"]
             else:
                 citations = []
                 sys_prompt = (
                     f"你是本课程 AI 助教（语气风格：{tone}）。当前课程讲义未直接覆盖该问题，"
-                    f"允许结合学科通用原理严谨作答，但必须在回答中明确注明“该部分属于课程讲义外的拓展补充”。{action_hint}"
+                    "允许结合学科通用原理严谨作答，但必须在回答中明确注明“该部分属于课程讲义外的拓展补充”。"
+                    "请条理清晰地解答。"
                 )
                 usr_prompt = f"{history_block}学生提问：{question}"
-                short_q, _ = telemetry_store.sanitize_output_text(question[:18])
-                followups = [
-                    f"「{short_q}」与本课程已学章节有哪些内在关联？",
-                    f"能否围绕「{short_q}」再举一个具体应用案例？",
-                    "回到本课核心讲义梳理重点概念",
-                ]
                 confidence = round(max(0.52, min(0.78, top_score + 0.45)), 3)
 
             out_filter_enabled, blocked_kws = telemetry_store.get_output_blocked_keywords()
@@ -559,6 +552,7 @@ class V1CourseRagEngine:
             pending_buf = ""
             emitted_chunks: list[str] = []
             stream_state: dict[str, Any] = {"provider": f"{settings.ai_provider}-stream", "degraded": False}
+            thinking_notified = False
 
             async for delta in llm_client.stream_text(
                 sys_prompt,
@@ -566,6 +560,9 @@ class V1CourseRagEngine:
                 state_out=stream_state,
             ):
                 if not delta:
+                    if stream_state.get("phase") == "thinking" and not thinking_notified:
+                        thinking_notified = True
+                        yield {"event": "status", "status": "thinking", "message": "正在深度思考整理回答..."}
                     continue
                 pending_buf += delta
                 if holdback == 0:
@@ -624,17 +621,5 @@ class V1CourseRagEngine:
                 "degraded": is_degraded,
                 "strategy_used": self.strategy_name,
                 "citations": citations,
-                "suggested_followups": followups,
             },
         }
-
-    @staticmethod
-    def _build_followups(source_title: str, quick_action: str | None) -> list[str]:
-        options = [
-            "能用更通俗的方式再讲一遍吗？",
-            "可以举一个具体的应用例子吗？",
-            f"围绕《{source_title}》常考的易错点有哪些？",
-        ]
-        if quick_action == "explain_simply":
-            options[0] = "请帮我提炼成 3 条考前复习要点"
-        return options

@@ -27,7 +27,6 @@ class NotePatchDTO(BaseModel):
 
 class TutorAskDTO(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
-    quick_action: Literal["explain_simply", "give_example", "summarize_key_points"] | None = None
     video_context: dict[str, Any] | None = None
 
 
@@ -38,7 +37,8 @@ class MessageFeedbackDTO(BaseModel):
 
 
 class QuizSessionStartDTO(BaseModel):
-    session_type: Literal["chapter_practice", "personalized", "wrong_retry"] = "chapter_practice"
+    session_type: Literal["chapter_practice", "personalized", "wrong_retry", "teacher_exam"] = "chapter_practice"
+    exam_id: str | None = None
     video_id: str | None = None
     chapter_id: str | None = None
     wrong_record_ids: list[str] = Field(default_factory=list)

@@ -1,8 +1,8 @@
 """
-商业生产模式端到端全链路契约联调测试 (Engineering Platform Backend <-> AI Tutor Service)。
-通过 httpx.ASGITransport 将工程后端的 AiServiceClient 直接挂载到真实 AI 助教服务 ASGI 实例，
+端到端全链路契约联调测试 (Platform Backend <-> AI Tutor Service)。
+通过 httpx.ASGITransport 将业务后端的 AiServiceClient 直接挂载到 AI 助教服务 ASGI 实例，
 在 `APP_ENV=production` 空库冷启动条件下完整验证：
-1. 空库仅初始化唯一超级管理员（零虚拟演示数据）、门户自助注册、教师资质待审拦截与管理员开通闭环；
+1. 空库仅初始化唯一超级管理员、门户自助注册、教师资质待审拦截与管理员开通闭环；
 2. Refresh Token 令牌轮换续期、用户自主修改强密码、管理员 CSV 批量导入师生账号；
 3. 三角色 RBAC 权限隔离与 Human-in-the-Loop 未发布内容保护；
 4. 场景 A：视频登记 -> AI 异步章节化 -> 教师人工校准版本演进 -> 发布前对学生隐藏 / 发布后秒级跳转可见；
@@ -102,7 +102,7 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
 
     with TestClient(platform_app) as client:
         # -----------------------------------------------------
-        # 0. 验证商业空库冷启动：未登录拒绝访问，登录后无任何虚拟课程，仅存在初始化管理员
+        # 0. 验证空库冷启动：未登录拒绝访问，登录后无预置课程，仅存在初始化管理员
         # -----------------------------------------------------
         assert client.get("/api/v1/courses").status_code == 401
 
@@ -202,7 +202,7 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
         assert client.post("/api/v1/auth/tokens", json={"username": "stu_chen", "password": "Student#2026Init"}).status_code == 401
         stu_h, _ = _login(client, "stu_chen", "Student#2026Updated")
 
-        # 教师创建正式商业课程并录入核心讲义，管理员审核上架，学生选课
+        # 教师创建课程并录入核心讲义，管理员审核上架，学生选课
         create_crs = client.post(
             "/api/v1/teacher/courses",
             headers=tea_h,
@@ -210,7 +210,7 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
                 "code": "CS-LLM-2026",
                 "title": "深度学习与大模型系统导论",
                 "category": "人工智能与系统",
-                "description": "面向商业生产的大模型训练与高性能推理系统课程",
+                "description": "大模型训练与高性能推理系统课程",
                 "submit_for_review": True,
             },
         )
@@ -500,8 +500,10 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
             json={"session_type": "chapter_practice", "video_id": vid2_id, "count": 2},
         )
         assert ch_vid2_quiz.status_code == 201
-        returned_ids = {q["id"] for q in ch_vid2_quiz.json()["data"]["questions"]}
-        assert returned_ids == vid2_qids
+        returned_qs = ch_vid2_quiz.json()["data"]["questions"]
+        returned_ids = {q["id"] for q in returned_qs}
+        assert len(returned_qs) == 2
+        assert returned_ids.isdisjoint(vid2_qids)
 
         # 上报真实观看时长事件（验证仪表盘按真实学习日志累计时长）
         ev = client.post(
@@ -510,6 +512,22 @@ def test_commercial_production_end_to_end_workflows(tmp_path: Path):
             json={"course_id": course_id, "video_id": new_vid_id, "position_sec": 180, "watched_seconds": 240},
         )
         assert ev.status_code == 201
+
+        # 验证冷启动无学习/提问/答题记录的学员直接提示“请进行课程学习”
+        reg_fresh = client.post(
+            "/api/v1/auth/registrations",
+            json={"username": "fresh_stu", "password": "Password123!", "display_name": "新学员", "email": "fresh@university.edu.cn", "role": "student"},
+        )
+        assert reg_fresh.status_code == 201, reg_fresh.text
+        fresh_h = {"Authorization": f"Bearer {reg_fresh.json()['data']['access_token']}"}
+        assert client.post(f"/api/v1/courses/{course_id}/enrollments", headers=fresh_h, json={}).status_code == 201
+        cold_quiz = client.post(
+            f"/api/v1/courses/{course_id}/quiz-sessions",
+            headers=fresh_h,
+            json={"session_type": "personalized", "count": 3},
+        )
+        assert cold_quiz.status_code == 400
+        assert cold_quiz.json()["error"]["message"] == "请进行课程学习"
 
         quiz_start = client.post(
             f"/api/v1/courses/{course_id}/quiz-sessions",
@@ -787,3 +805,213 @@ def test_v1_crud_permissions_and_governance_workflows(tmp_path: Path):
         del_crs = client.delete(f"/api/v1/teacher/courses/{cid}", headers=tea_h)
         assert del_crs.status_code == 200
         assert client.get(f"/api/v1/teacher/courses/{cid}", headers=tea_h).status_code == 404
+
+
+def test_teacher_exam_assembly_limits_and_student_participation(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    platform_app, _ = _load_isolated_apps(tmp_path)
+
+    with TestClient(platform_app) as client:
+        adm_h, _ = _login(client, "admin", ADMIN_BOOTSTRAP_PWD)
+        reg_tea = client.post(
+            "/api/v1/auth/registrations",
+            json={
+                "username": "exam_teacher",
+                "password": "Teacher#2026Strong",
+                "display_name": "考试教师",
+                "email": "exam_t@university.edu.cn",
+                "role": "teacher",
+            },
+        )
+        assert reg_tea.status_code == 201
+        tea_id = reg_tea.json()["data"]["user"]["id"]
+        tea_h = {"Authorization": f"Bearer {reg_tea.json()['data']['access_token']}"}
+        assert client.patch(f"/api/v1/admin/users/{tea_id}", headers=adm_h, json={"teacher_approved": True}).status_code == 200
+
+        # 创建课程并开设两个教学班：一班（目标对象）与二班（非目标对象）
+        crs_res = client.post(
+            "/api/v1/teacher/courses",
+            headers=tea_h,
+            json={"title": "编译原理测验专场", "category": "计算机", "submit_for_review": True},
+        )
+        assert crs_res.status_code == 201
+        cid = crs_res.json()["data"]["id"]
+        assert client.patch(f"/api/v1/admin/courses/{cid}/governance", headers=adm_h, json={"status": "published"}).status_code == 200
+
+        cls1 = client.post(f"/api/v1/teacher/courses/{cid}/classes", headers=tea_h, json={"name": "计科2601班"}).json()["data"]
+        cls2 = client.post(f"/api/v1/teacher/courses/{cid}/classes", headers=tea_h, json={"name": "计科2602班"}).json()["data"]
+
+        # 注册两名学员并分配到不同班级
+        s1_reg = client.post(
+            "/api/v1/auth/registrations",
+            json={"username": "stu_c1", "password": "Student#2026Strong", "display_name": "一班学员", "email": "s1@u.cn", "role": "student"},
+        )
+        s2_reg = client.post(
+            "/api/v1/auth/registrations",
+            json={"username": "stu_c2", "password": "Student#2026Strong", "display_name": "二班学员", "email": "s2@u.cn", "role": "student"},
+        )
+        s1_h = {"Authorization": f"Bearer {s1_reg.json()['data']['access_token']}"}
+        s2_h = {"Authorization": f"Bearer {s2_reg.json()['data']['access_token']}"}
+        assert client.post(
+            f"/api/v1/teacher/courses/{cid}/students/import",
+            headers=tea_h,
+            json={"class_id": cls1["id"], "usernames_or_csv": "stu_c1"},
+        ).status_code == 201
+        assert client.post(
+            f"/api/v1/teacher/courses/{cid}/students/import",
+            headers=tea_h,
+            json={"class_id": cls2["id"], "usernames_or_csv": "stu_c2"},
+        ).status_code == 201
+
+        # 新增 2 道已采纳试题 + 1 道待审核试题
+        q1 = client.post(
+            f"/api/v1/teacher/courses/{cid}/questions",
+            headers=tea_h,
+            json={
+                "question_type": "single_choice",
+                "stem": "词法分析的输出是什么？",
+                "options": [{"key": "A", "text": "Token 序列"}, {"key": "B", "text": "目标代码"}],
+                "answer": ["A"],
+                "explanation": "词法分析生成 Token 序列",
+                "difficulty": "easy",
+                "knowledge_point": "词法分析",
+            },
+        ).json()["data"]
+        q2 = client.post(
+            f"/api/v1/teacher/courses/{cid}/questions",
+            headers=tea_h,
+            json={
+                "question_type": "true_false",
+                "stem": "LL(1) 文法允许存在左递归。",
+                "options": [{"key": "A", "text": "正确"}, {"key": "B", "text": "错误"}],
+                "answer": ["B"],
+                "explanation": "LL(1) 不能包含左递归",
+                "difficulty": "medium",
+                "knowledge_point": "语法分析",
+            },
+        ).json()["data"]
+
+        # 非法时间范围被拒绝
+        now = datetime.now(timezone.utc)
+        bad_time = client.post(
+            f"/api/v1/teacher/courses/{cid}/exams",
+            headers=tea_h,
+            json={
+                "title": "时间倒挂试卷",
+                "question_ids": [q1["id"]],
+                "start_at": (now + timedelta(hours=2)).isoformat(),
+                "end_at": (now + timedelta(hours=1)).isoformat(),
+            },
+        )
+        assert bad_time.status_code == 400
+
+        # 创建草稿试卷，限定开放时间窗、目标班级 cls1、答题限时 25 分钟、允许 1 次作答
+        create_ex = client.post(
+            f"/api/v1/teacher/courses/{cid}/exams",
+            headers=tea_h,
+            json={
+                "title": "第一阶段闭卷测验",
+                "description": "仅计科2601班作答",
+                "question_ids": [q1["id"], q2["id"]],
+                "duration_minutes": 25,
+                "start_at": (now - timedelta(minutes=10)).isoformat(),
+                "end_at": (now + timedelta(hours=2)).isoformat(),
+                "target_class_ids": [cls1["id"]],
+                "max_attempts": 1,
+                "publish_immediately": False,
+            },
+        )
+        assert create_ex.status_code == 201, create_ex.text
+        exam_id = create_ex.json()["data"]["id"]
+        assert create_ex.json()["data"]["status"] == "draft"
+
+        # 未发布前学生不可见、不可启动
+        assert client.get(f"/api/v1/courses/{cid}/exams", headers=s1_h).json()["data"]["items"] == []
+        pre_start = client.post(
+            f"/api/v1/courses/{cid}/quiz-sessions",
+            headers=s1_h,
+            json={"session_type": "teacher_exam", "exam_id": exam_id, "count": 2},
+        )
+        assert pre_start.status_code == 400
+
+        # 正式发布
+        pub_res = client.post(f"/api/v1/teacher/exams/{exam_id}/publications", headers=tea_h)
+        assert pub_res.status_code == 200
+        assert pub_res.json()["data"]["status"] == "published"
+
+        # 二班学员看不到该试卷且强行请求返回 403
+        assert client.get(f"/api/v1/courses/{cid}/exams", headers=s2_h).json()["data"]["items"] == []
+        s2_forbidden = client.post(
+            f"/api/v1/courses/{cid}/quiz-sessions",
+            headers=s2_h,
+            json={"session_type": "teacher_exam", "exam_id": exam_id, "count": 2},
+        )
+        assert s2_forbidden.status_code == 403
+
+        # 一班学员可见并可发起测验，且返回倒计时元数据
+        s1_list = client.get(f"/api/v1/courses/{cid}/exams", headers=s1_h).json()["data"]["items"]
+        assert len(s1_list) == 1
+        assert s1_list[0]["can_start"] is True
+        assert s1_list[0]["question_count"] == 2
+
+        start_res = client.post(
+            f"/api/v1/courses/{cid}/quiz-sessions",
+            headers=s1_h,
+            json={"session_type": "teacher_exam", "exam_id": exam_id, "count": 2},
+        )
+        assert start_res.status_code == 201, start_res.text
+        sess_data = start_res.json()["data"]
+        assert sess_data["duration_minutes"] == 25
+        assert sess_data["remaining_seconds"] > 0
+        assert len(sess_data["questions"]) == 2
+
+        # 未交卷前再次发起应恢复同一进行中场次（不消耗次数）
+        resume_res = client.post(
+            f"/api/v1/courses/{cid}/quiz-sessions",
+            headers=s1_h,
+            json={"session_type": "teacher_exam", "exam_id": exam_id, "count": 2},
+        )
+        assert resume_res.json()["data"]["session_id"] == sess_data["session_id"]
+
+        # 提交答卷（全对得 100 分）
+        sub_res = client.post(
+            f"/api/v1/quiz-sessions/{sess_data['session_id']}/submissions",
+            headers=s1_h,
+            json={"answers": {q1["id"]: ["A"], q2["id"]: ["B"]}},
+        )
+        assert sub_res.status_code == 201
+        assert sub_res.json()["data"]["score"] == 100.0
+
+        # 次数上限（max_attempts=1）拦截第二次发起
+        s1_after = client.get(f"/api/v1/courses/{cid}/exams", headers=s1_h).json()["data"]["items"]
+        assert s1_after[0]["can_start"] is False
+        assert s1_after[0]["best_score"] == 100.0
+        second_try = client.post(
+            f"/api/v1/courses/{cid}/quiz-sessions",
+            headers=s1_h,
+            json={"session_type": "teacher_exam", "exam_id": exam_id, "count": 2},
+        )
+        assert second_try.status_code == 400
+
+        # 教师端列表可查看作答统计
+        t_exams = client.get(f"/api/v1/teacher/courses/{cid}/exams", headers=tea_h).json()["data"]["items"]
+        assert t_exams[0]["submitted_count"] == 1
+        assert t_exams[0]["avg_score"] == 100.0
+
+        # 修改为未到开始时间 -> 开放前拦截
+        assert client.patch(
+            f"/api/v1/teacher/exams/{exam_id}",
+            headers=tea_h,
+            json={"max_attempts": 3, "start_at": (now + timedelta(hours=1)).isoformat()},
+        ).status_code == 200
+        future_try = client.post(
+            f"/api/v1/courses/{cid}/quiz-sessions",
+            headers=s1_h,
+            json={"session_type": "teacher_exam", "exam_id": exam_id, "count": 2},
+        )
+        assert future_try.status_code == 400
+
+        # 删除试卷
+        assert client.delete(f"/api/v1/teacher/exams/{exam_id}", headers=tea_h).status_code == 200
+        assert client.get(f"/api/v1/teacher/courses/{cid}/exams", headers=tea_h).json()["data"]["items"] == []

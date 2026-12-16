@@ -2,16 +2,20 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { studentApi } from '../../api/modules/student'
-import { formatStatus } from '../../utils/labels'
+import { formatStatus, formatLocalDateTime } from '../../utils/labels'
 import VideoChapterPlayer from '../../components/VideoChapterPlayer.vue'
 import AiTutorPanel from '../../components/AiTutorPanel.vue'
+import PaginationBar from '../../components/PaginationBar.vue'
 import QuizRunnerModal from '../../components/QuizRunnerModal.vue'
+import { usePagination } from '../../composables/usePagination'
 
 const route = useRoute()
 const router = useRouter()
 const courseId = computed(() => String(route.params.courseId || ''))
 
 const course = ref(null)
+const courseExams = ref([])
+const savedQuizSessions = ref([])
 const loading = ref(true)
 const selectedVideoId = ref('')
 const playback = ref(null)
@@ -24,6 +28,86 @@ const highlightedDocId = ref('')
 const highlightedSnippet = ref('')
 const activeStudyTab = ref('video') // video | docs | faqs
 const tutorOpen = ref(true)
+const catalogOpen = ref(true)
+
+const {
+  page: videoPage,
+  pageSize: videoPageSize,
+  totalPages: videoTotalPages,
+  totalItems: videoTotalItems,
+  pagedItems: pagedVideos,
+  setPage: setVideoPage,
+} = usePagination(() => course.value?.videos || [], 8)
+
+const currentVideoIndex = computed(() => {
+  const vids = course.value?.videos || []
+  if (!vids.length || !selectedVideoId.value) return -1
+  return vids.findIndex((v) => v.id === selectedVideoId.value)
+})
+
+const currentVideo = computed(() => {
+  const vids = course.value?.videos || []
+  if (currentVideoIndex.value < 0) return null
+  return vids[currentVideoIndex.value] || null
+})
+
+function formatVideoDuration(sec) {
+  const total = Number(sec || 0)
+  if (!Number.isFinite(total) || total <= 0) return ''
+  const mins = Math.floor(total / 60)
+  const rem = Math.floor(total % 60)
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+}
+
+watch(selectedVideoId, (vid) => {
+  if (!vid) return
+  const vids = course.value?.videos || []
+  const idx = vids.findIndex((v) => v.id === vid)
+  if (idx >= 0) {
+    setVideoPage(Math.floor(idx / videoPageSize) + 1)
+  }
+})
+
+const {
+  page: docPage,
+  pageSize: docPageSize,
+  totalPages: docTotalPages,
+  totalItems: docTotalItems,
+  pagedItems: pagedDocuments,
+  setPage: setDocPage,
+} = usePagination(() => course.value?.documents || [], 8)
+
+const {
+  page: faqPage,
+  totalPages: faqTotalPages,
+  totalItems: faqTotalItems,
+  pagedItems: pagedFaqs,
+  setPage: setFaqPage,
+} = usePagination(() => course.value?.faqs || [], 6)
+
+const {
+  page: examPage,
+  totalPages: examTotalPages,
+  totalItems: examTotalItems,
+  pagedItems: pagedExams,
+  setPage: setExamPage,
+} = usePagination(() => courseExams.value, 6)
+
+const {
+  page: savedQuizPage,
+  totalPages: savedQuizTotalPages,
+  totalItems: savedQuizTotalItems,
+  pagedItems: pagedSavedQuizzes,
+  setPage: setSavedQuizPage,
+} = usePagination(() => savedQuizSessions.value, 6)
+
+const savedCoursePractice = computed(() => {
+  return (
+    savedQuizSessions.value.find(
+      (s) => s.session_type === 'chapter_practice' && !s.video_id && !s.chapter_id
+    ) || null
+  )
+})
 
 const playerSectionEl = ref(null)
 const docSectionEl = ref(null)
@@ -31,6 +115,7 @@ const playerRef = ref(null)
 const tutorRef = ref(null)
 const tutorSectionEl = ref(null)
 const errorBanner = ref('')
+const errorBannerEl = ref(null)
 const needsEnrollment = ref(false)
 const enrolling = ref(false)
 const launchingQuiz = ref(false)
@@ -85,6 +170,14 @@ async function loadCourse() {
     } else if (initialVid) {
       await selectVideo(initialVid, initialSeek)
     }
+    const [exRes, qzRes] = await Promise.all([
+      studentApi.fetchCourseExams(cid).catch(() => ({ items: [] })),
+      studentApi.fetchQuizSessions(cid).catch(() => ({ items: [] })),
+    ])
+    if (seq === loadCourseSeq) {
+      courseExams.value = exRes?.items || []
+      savedQuizSessions.value = qzRes?.items || []
+    }
   } catch (err) {
     if (seq !== loadCourseSeq) return
     errorBanner.value = err.message || '无法加载课程内容'
@@ -102,9 +195,15 @@ async function refreshCourseMeta() {
   const cid = courseId.value
   if (!cid) return
   try {
-    const detail = await studentApi.fetchCourseDetail(cid)
+    const [detail, exRes, qzRes] = await Promise.all([
+      studentApi.fetchCourseDetail(cid),
+      studentApi.fetchCourseExams(cid).catch(() => ({ items: courseExams.value })),
+      studentApi.fetchQuizSessions(cid).catch(() => ({ items: savedQuizSessions.value })),
+    ])
     if (courseId.value === cid) {
       course.value = detail
+      courseExams.value = exRes?.items || []
+      savedQuizSessions.value = qzRes?.items || []
     }
   } catch {
     // 静默忽略，避免打断当前弹窗内的判分解析展示
@@ -116,6 +215,8 @@ watch(courseId, (newId, oldId) => {
   clearAllTimers()
   selectVideoSeq += 1
   course.value = null
+  courseExams.value = []
+  savedQuizSessions.value = []
   needsEnrollment.value = false
   selectedVideoId.value = ''
   playback.value = null
@@ -125,6 +226,8 @@ watch(courseId, (newId, oldId) => {
   highlightedDocId.value = ''
   highlightedSnippet.value = ''
   activeStudyTab.value = 'video'
+  catalogOpen.value = true
+  setVideoPage(1)
   loadCourse()
 })
 
@@ -241,6 +344,8 @@ async function handleOpenDocument(cit) {
 
   if (target) {
     activeStudyTab.value = 'docs'
+    const targetIdx = docs.findIndex((d) => d.id === target.id)
+    if (targetIdx >= 0) setDocPage(Math.floor(targetIdx / docPageSize) + 1)
     expandedDocId.value = target.id
     highlightedDocId.value = target.id
     highlightedSnippet.value = (cit.snippet || '').trim()
@@ -279,17 +384,44 @@ async function launchQuiz(sessionType, extra = {}) {
   launchingQuiz.value = true
   errorBanner.value = ''
   try {
-    activeQuizSession.value = await studentApi.startQuizSession(courseId.value, {
+    const sess = await studentApi.startQuizSession(courseId.value, {
       session_type: sessionType,
+      exam_id: extra.exam_id || null,
       video_id: extra.video_id || null,
       chapter_id: extra.chapter_id || null,
-      count: 3,
+      count: extra.count || 3,
     })
+    activeQuizSession.value = sess
+    await refreshCourseMeta()
   } catch (err) {
     errorBanner.value = err.message || '当前课程暂无可用试题'
+    await nextTick()
+    scrollSmooth(errorBannerEl.value)
   } finally {
     launchingQuiz.value = false
   }
+}
+
+async function openSavedQuizSession(sessionId) {
+  if (!sessionId || launchingQuiz.value) return
+  launchingQuiz.value = true
+  errorBanner.value = ''
+  try {
+    activeQuizSession.value = await studentApi.fetchQuizSession(sessionId)
+  } catch (err) {
+    errorBanner.value = err.message || '加载已保存测试失败'
+    await nextTick()
+    scrollSmooth(errorBannerEl.value)
+  } finally {
+    launchingQuiz.value = false
+  }
+}
+
+function formatExamWindow(exam) {
+  if (!exam.start_at && !exam.end_at) return '发布后长期开放'
+  const s = exam.start_at ? formatLocalDateTime(exam.start_at) : '立即开放'
+  const e = exam.end_at ? formatLocalDateTime(exam.end_at) : '不限截止'
+  return `${s} ~ ${e}`
 }
 
 /**
@@ -354,9 +486,14 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <div v-if="errorBanner" class="callout callout-danger doc-section" role="alert">
+    <div v-if="errorBanner" ref="errorBannerEl" class="callout callout-danger doc-section" role="alert">
       <span class="callout-icon" aria-hidden="true">!</span>
       <span>{{ errorBanner }}</span>
+    </div>
+
+    <div v-if="launchingQuiz" class="callout doc-section" role="status" aria-live="polite">
+      <span class="callout-icon" aria-hidden="true">…</span>
+      <span>正在结合课程资料与您的薄弱点智能生成测验试卷，请稍候（约需数秒至数十秒）...</span>
     </div>
 
     <div v-if="loading" class="study-skeleton-wrap">
@@ -403,8 +540,8 @@ onUnmounted(() => {
             >
               {{ tutorOpen ? '收起 AI 助教（专注模式）' : '呼出 AI 助教' }}
             </button>
-            <button type="button" class="btn btn-primary" @click="launchQuiz('personalized')">
-              发起个性化薄弱点测验
+            <button type="button" class="btn btn-primary" :disabled="launchingQuiz" @click="launchQuiz('personalized')">
+              {{ launchingQuiz ? '正在生成测验...' : '发起个性化薄弱点测验' }}
             </button>
           </div>
           <div v-else class="header-actions">
@@ -449,6 +586,14 @@ onUnmounted(() => {
               课程讲义 ({{ course.documents?.length || 0 }})
             </button>
             <button
+              type="button"
+              class="tab-pill"
+              :class="{ active: activeStudyTab === 'exams' }"
+              @click="activeStudyTab = 'exams'"
+            >
+              课程测验{{ (courseExams.length + savedQuizSessions.length) ? ` (${courseExams.length + savedQuizSessions.length})` : '' }}
+            </button>
+            <button
               v-if="course.faqs?.length"
               type="button"
               class="tab-pill"
@@ -462,21 +607,62 @@ onUnmounted(() => {
           <!-- 1. 视频讲次与章节阅读 -->
           <section v-show="activeStudyTab === 'video'" ref="playerSectionEl" class="card study-section-card">
             <div class="section-header">
-              <h2 class="section-title">授课视频与章节提纲</h2>
-              <span v-if="course.videos?.length" class="badge">共 {{ course.videos.length }} 讲</span>
+              <h2 class="section-title">
+                {{ currentVideo ? `正在学习：${currentVideo.title}` : '授课视频与章节提纲' }}
+              </h2>
+              <span v-if="course.videos?.length" class="badge">
+                {{ currentVideoIndex >= 0 ? `第 ${currentVideoIndex + 1} / ${course.videos.length} 讲` : `共 ${course.videos.length} 讲` }}
+              </span>
             </div>
 
-            <div v-if="course.videos?.length" class="tabs-bar">
-              <button
-                v-for="v in course.videos"
-                :key="v.id"
-                type="button"
-                class="tab-pill"
-                :class="{ active: selectedVideoId === v.id }"
-                @click="selectVideo(v.id)"
-              >
-                {{ v.title }}
-              </button>
+            <!-- 播放器上方：可折叠、可分页的课程目录 -->
+            <div v-if="course.videos?.length" class="video-catalog-box">
+              <div class="video-catalog-header">
+                <div class="video-catalog-title-row">
+                  <h3 class="video-catalog-title">课程目录</h3>
+                  <span class="label-text">共 {{ course.videos.length }} 讲</span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-sm"
+                  :aria-expanded="catalogOpen"
+                  @click="catalogOpen = !catalogOpen"
+                >
+                  {{ catalogOpen ? '收起目录 ▲' : '展开目录 ▼' }}
+                </button>
+              </div>
+
+              <div v-show="catalogOpen" class="video-catalog-body">
+                <div class="video-catalog-list">
+                  <button
+                    v-for="(v, idx) in pagedVideos"
+                    :key="v.id"
+                    type="button"
+                    class="video-catalog-item"
+                    :class="{ active: selectedVideoId === v.id }"
+                    @click="selectVideo(v.id)"
+                  >
+                    <div class="video-catalog-item-left">
+                      <span class="video-catalog-idx">第 {{ (videoPage - 1) * videoPageSize + idx + 1 }} 讲</span>
+                      <span class="video-catalog-name">{{ v.title }}</span>
+                    </div>
+                    <div class="video-catalog-item-right">
+                      <span v-if="formatVideoDuration(v.duration_sec)" class="label-text video-catalog-dur">
+                        {{ formatVideoDuration(v.duration_sec) }}
+                      </span>
+                      <span v-if="selectedVideoId === v.id" class="badge badge-link">播放中</span>
+                    </div>
+                  </button>
+                </div>
+
+                <PaginationBar
+                  :page="videoPage"
+                  :total-pages="videoTotalPages"
+                  :total-items="videoTotalItems"
+                  unit-label="讲"
+                  @update:page="setVideoPage"
+                />
+              </div>
             </div>
 
             <VideoChapterPlayer
@@ -484,9 +670,11 @@ onUnmounted(() => {
               ref="playerRef"
               :playback="playback"
               :course-id="courseId"
+              :launching-quiz="launchingQuiz"
+              :saved-practice-sessions="savedQuizSessions"
               @context-change="liveVideoCtx = $event"
               @ask-at-current="handleAskAtCurrent"
-              @start-chapter-quiz="(ch) => launchQuiz('chapter_practice', { video_id: selectedVideoId, chapter_id: ch.chapter_id })"
+              @start-chapter-quiz="(ch) => launchQuiz('chapter_practice', { video_id: selectedVideoId, chapter_id: ch?.chapter_id || null })"
               @media-error="handleVideoMediaError"
             />
 
@@ -507,7 +695,7 @@ onUnmounted(() => {
 
             <div v-if="course.documents?.length" class="block-list">
               <div
-                v-for="doc in course.documents"
+                v-for="doc in pagedDocuments"
                 :key="doc.id"
                 class="doc-item-wrap"
                 :class="{ 'doc-highlighted': highlightedDocId === doc.id }"
@@ -551,6 +739,13 @@ onUnmounted(() => {
                   <pre class="doc-preview"><template v-for="(seg, sidx) in splitDocTextWithHighlight(doc)" :key="sidx"><mark v-if="seg.highlight" class="cit-mark">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></pre>
                 </div>
               </div>
+              <PaginationBar
+                :page="docPage"
+                :total-pages="docTotalPages"
+                :total-items="docTotalItems"
+                unit-label="份"
+                @update:page="setDocPage"
+              />
             </div>
             <div v-else class="empty-state empty-state-compact">
               <div class="empty-state-icon" aria-hidden="true">
@@ -567,7 +762,7 @@ onUnmounted(() => {
               <h2 class="section-title">教师精选问答</h2>
             </div>
             <div class="block-list">
-              <div v-for="fq in course.faqs" :key="fq.id" class="block-row">
+              <div v-for="fq in pagedFaqs" :key="fq.id" class="block-row">
                 <span class="block-handle" aria-hidden="true">⋮⋮</span>
                 <div class="block-body">
                   <div>
@@ -577,6 +772,141 @@ onUnmounted(() => {
                   <div class="muted-text" style="margin-top: 4px;">答：{{ fq.answer }}</div>
                 </div>
               </div>
+              <PaginationBar
+                :page="faqPage"
+                :total-pages="faqTotalPages"
+                :total-items="faqTotalItems"
+                unit-label="条"
+                @update:page="setFaqPage"
+              />
+            </div>
+          </section>
+
+          <!-- 4. 课程随堂测试（只生成一次后保存，可重复查看）与教师组卷测验 -->
+          <section v-show="activeStudyTab === 'exams'" class="card study-section-card">
+            <div class="section-header" style="flex-wrap: wrap; gap: 10px;">
+              <h2 class="section-title">课程随堂测试与测验</h2>
+              <button
+                v-if="!savedCoursePractice"
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="launchingQuiz"
+                @click="launchQuiz('chapter_practice', { video_id: null, chapter_id: null })"
+              >
+                {{ launchingQuiz ? '正在生成测验...' : '生成课程测试' }}
+              </button>
+            </div>
+
+            <div class="doc-section">
+              <div class="section-header" style="margin-bottom: 10px;">
+                <h3 class="section-title" style="font-size: 15px;">已保存的随堂测试（可重复查看）</h3>
+                <span class="badge">共 {{ savedQuizSessions.length }} 份</span>
+              </div>
+
+              <div v-if="savedQuizSessions.length" class="block-list">
+                <div v-for="sq in pagedSavedQuizzes" :key="sq.session_id" class="block-row exam-stu-row">
+                  <div class="block-body">
+                    <div class="doc-head">
+                      <strong>{{ sq.title }}</strong>
+                      <div class="doc-right">
+                        <span class="badge">共 {{ sq.question_count }} 题</span>
+                        <span
+                          class="badge"
+                          :class="sq.status === 'submitted' ? 'badge-success' : 'badge-warning'"
+                        >
+                          {{ sq.status === 'submitted' ? `已交卷 · ${sq.score ?? 0} 分` : '进行中（未交卷）' }}
+                        </span>
+                      </div>
+                    </div>
+                    <div class="label-text" style="margin-top: 4px;">
+                      生成时间：{{ formatLocalDateTime(sq.created_at) }}
+                      <span v-if="sq.submitted_at"> · 交卷时间：{{ formatLocalDateTime(sq.submitted_at) }}</span>
+                    </div>
+                  </div>
+                  <div style="flex-shrink: 0;">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :class="sq.status === 'submitted' ? 'btn-outline' : 'btn-primary'"
+                      :disabled="launchingQuiz"
+                      @click="openSavedQuizSession(sq.session_id)"
+                    >
+                      {{ sq.status === 'submitted' ? '查看测试' : '继续作答' }}
+                    </button>
+                  </div>
+                </div>
+                <PaginationBar
+                  :page="savedQuizPage"
+                  :total-pages="savedQuizTotalPages"
+                  :total-items="savedQuizTotalItems"
+                  unit-label="份"
+                  @update:page="setSavedQuizPage"
+                />
+              </div>
+              <p v-else class="muted-text" style="margin: 4px 0 0;">
+                暂无已保存的测试记录，可点击右上角「生成课程测试」或在视频下方点击「本节随堂测验」生成并保存。
+              </p>
+            </div>
+
+            <div class="doc-section" style="margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--color-hairline);">
+              <div class="section-header" style="margin-bottom: 10px;">
+                <h3 class="section-title" style="font-size: 15px;">教师发布的课程测验与考试</h3>
+                <span class="badge">共 {{ courseExams.length }} 场</span>
+              </div>
+
+              <div v-if="courseExams.length" class="block-list">
+                <div v-for="ex in pagedExams" :key="ex.id" class="block-row exam-stu-row">
+                  <div class="block-body">
+                    <div class="doc-head">
+                      <strong>{{ ex.title }}</strong>
+                      <div class="doc-right">
+                        <span class="badge">{{ ex.question_count }} 题</span>
+                        <span class="badge">{{ ex.duration_minutes ? `限时 ${ex.duration_minutes} 分钟` : '不限时' }}</span>
+                        <span v-if="ex.best_score !== null && ex.best_score !== undefined" class="badge badge-success">
+                          最高 {{ ex.best_score }} 分
+                        </span>
+                      </div>
+                    </div>
+                    <div v-if="ex.description" class="muted-text" style="font-size: 13px; margin-top: 4px;">
+                      {{ ex.description }}
+                    </div>
+                    <div class="label-text" style="margin-top: 6px; display: flex; gap: 14px; flex-wrap: wrap;">
+                      <span>开放时间：{{ formatExamWindow(ex) }}</span>
+                      <span>
+                        次数：已作答 {{ ex.my_attempts }} 次{{ ex.max_attempts > 0 ? ` / 限 ${ex.max_attempts} 次` : '（不限次）' }}
+                      </span>
+                      <span v-if="ex.target_classes?.length">
+                        适用班级：{{ ex.target_classes.map((c) => c.name).join('、') }}
+                      </span>
+                    </div>
+                  </div>
+                  <div style="flex-shrink: 0;">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :class="ex.can_start ? 'btn-primary' : 'btn-outline'"
+                      :disabled="!ex.can_start || launchingQuiz"
+                      @click="launchQuiz('teacher_exam', { exam_id: ex.id, count: ex.question_count || 1 })"
+                    >
+                      <template v-if="launchingQuiz">准备试卷中...</template>
+                      <template v-else-if="!ex.can_start">{{ ex.availability_reason || '暂不可作答' }}</template>
+                      <template v-else-if="ex.in_progress_session_id">继续作答</template>
+                      <template v-else-if="ex.my_attempts > 0">再次作答</template>
+                      <template v-else>开始测验</template>
+                    </button>
+                  </div>
+                </div>
+                <PaginationBar
+                  :page="examPage"
+                  :total-pages="examTotalPages"
+                  :total-items="examTotalItems"
+                  unit-label="场"
+                  @update:page="setExamPage"
+                />
+              </div>
+              <p v-else class="muted-text" style="margin: 4px 0 0;">
+                授课教师暂未发布统一测验，上方可随时生成并保存个人随堂测试。
+              </p>
             </div>
           </section>
         </div>
@@ -703,6 +1033,104 @@ onUnmounted(() => {
 
 .study-section-card {
   padding: 20px 22px;
+}
+
+.video-catalog-box {
+  margin-bottom: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--color-hairline);
+}
+
+.video-catalog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-12);
+  flex-wrap: wrap;
+}
+
+.video-catalog-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-8);
+}
+
+.video-catalog-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-ink);
+}
+
+.video-catalog-body {
+  margin-top: 12px;
+}
+
+.video-catalog-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.video-catalog-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-cards);
+  background-color: var(--surface-sidebar);
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.video-catalog-item:hover {
+  border-color: var(--color-border-strong);
+  background-color: var(--color-hover-grey);
+}
+
+.video-catalog-item.active {
+  background-color: var(--brand-100);
+  border-color: var(--brand-300);
+}
+
+.video-catalog-item-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.video-catalog-idx {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  color: var(--color-ink-secondary);
+}
+
+.video-catalog-name {
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.video-catalog-item-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.video-catalog-dur {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .study-tutor-aside {

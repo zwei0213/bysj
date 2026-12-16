@@ -43,6 +43,11 @@ from app.services.teacher.assessments import (
     generate_questions_for_bank,
     update_question_review,
     delete_course_question,
+    list_course_exams,
+    create_course_exam,
+    update_course_exam,
+    publish_course_exam,
+    delete_course_exam,
 )
 from app.services.teacher.inbox_and_analytics import (
     query_unanswered_inbox,

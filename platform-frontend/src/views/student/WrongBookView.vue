@@ -2,7 +2,9 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { studentApi } from '../../api/modules/student'
+import PaginationBar from '../../components/PaginationBar.vue'
 import QuizRunnerModal from '../../components/QuizRunnerModal.vue'
+import { usePagination } from '../../composables/usePagination'
 
 const router = useRouter()
 const records = ref([])
@@ -23,6 +25,13 @@ let searchTimer = null
 let savedNoteTimer = null
 
 const unmasteredCount = computed(() => records.value.filter((r) => !r.is_mastered).length)
+const {
+  page: wrongPage,
+  totalPages: wrongTotalPages,
+  totalItems: wrongTotalItems,
+  pagedItems: pagedRecords,
+  setPage: setWrongPage,
+} = usePagination(() => records.value, 8)
 
 function toggleExpand(id) {
   const next = new Set(expandedIds.value)
@@ -143,7 +152,7 @@ async function removeWrongQuestion(item) {
 }
 
 /**
- * 模式 1：原错题重做 (session_type: 'wrong_retry', wrong_record_ids: [...])
+ * 原错题重做 (session_type: 'wrong_retry', wrong_record_ids: [...])
  */
 async function startOriginalWrongRetry() {
   const cid = targetCourseId.value
@@ -164,27 +173,6 @@ async function startOriginalWrongRetry() {
     })
   } catch (err) {
     errorTip.value = err.message || '发起原错题重做失败'
-  } finally {
-    startingQuiz.value = false
-  }
-}
-
-/**
- * 模式 2：AI 举一反三变式测验 (session_type: 'personalized')
- */
-async function startVariantPractice() {
-  const cid = targetCourseId.value
-  if (!cid || startingQuiz.value) return
-  startingQuiz.value = true
-  errorTip.value = ''
-  try {
-    activeQuizCourseId.value = cid
-    activeQuiz.value = await studentApi.startQuizSession(cid, {
-      session_type: 'personalized',
-      count: 3,
-    })
-  } catch (err) {
-    errorTip.value = err.message || '发起智能变式测验失败'
   } finally {
     startingQuiz.value = false
   }
@@ -243,21 +231,12 @@ onUnmounted(() => {
         <div v-if="records.length" class="practice-actions">
           <button
             type="button"
-            class="btn btn-outline btn-sm"
+            class="btn btn-primary btn-sm"
             :disabled="startingQuiz"
             title="从当前课程的错题中抽取原题重做"
             @click="startOriginalWrongRetry"
           >
-            原错题重做
-          </button>
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            :disabled="startingQuiz"
-            title="根据薄弱知识点智能生成举一反三变式题"
-            @click="startVariantPractice"
-          >
-            {{ startingQuiz ? '准备试卷中...' : '开始智能变式测验' }}
+            {{ startingQuiz ? '准备试卷中...' : '原错题重做' }}
           </button>
         </div>
       </div>
@@ -304,7 +283,7 @@ onUnmounted(() => {
     <section v-else class="doc-section">
       <div v-if="records.length" class="wrong-stack">
         <div
-          v-for="item in records"
+          v-for="item in pagedRecords"
           :key="item.id"
           class="card wrong-card"
           :class="{ 'is-mastered': item.is_mastered }"
@@ -397,6 +376,13 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
+        <PaginationBar
+          :page="wrongPage"
+          :total-pages="wrongTotalPages"
+          :total-items="wrongTotalItems"
+          unit-label="题"
+          @update:page="setWrongPage"
+        />
       </div>
 
       <div v-else class="empty-state">
@@ -407,7 +393,7 @@ onUnmounted(() => {
           {{ hasActiveFilters ? '没有匹配当前筛选条件的错题' : '错题本目前为空' }}
         </div>
         <p class="empty-state-desc">
-          {{ hasActiveFilters ? '尝试清空关键词或切换课程筛选，查看全部归档错题。' : '随堂测验与自测中答错的题目会自动归档到这里，支持随时重做与智能举一反三。' }}
+          {{ hasActiveFilters ? '尝试清空关键词或切换课程筛选，查看全部归档错题。' : '随堂测验与自测中答错的题目会自动归档到这里，支持随时重做与复盘。' }}
         </p>
         <div class="empty-state-actions">
           <button v-if="hasActiveFilters" type="button" class="btn btn-outline" @click="resetWrongFilters">

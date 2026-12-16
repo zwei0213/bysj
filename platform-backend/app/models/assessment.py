@@ -3,7 +3,7 @@ from typing import Any
 from sqlalchemy import Boolean, Float, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
-from app.core.enums import QuestionReviewStatus, QuizSessionStatus, QuizSessionType
+from app.core.enums import ExamPaperStatus, QuestionReviewStatus, QuizSessionStatus, QuizSessionType
 from app.models.common import generate_uid, utc_now_iso
 
 
@@ -26,12 +26,38 @@ class QuestionBankItem(Base):
     created_at: Mapped[str] = mapped_column(String(40), default=utc_now_iso)
 
 
+class CourseExam(Base):
+    """教师组卷与发布测验试卷配置（含选题、时间窗口、班级对象与作答次数限制）。"""
+
+    __tablename__ = "course_exams"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: generate_uid("exm"))
+    course_id: Mapped[str] = mapped_column(String(40), ForeignKey("courses.id"), index=True)
+    teacher_id: Mapped[str] = mapped_column(String(40), ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    question_ids_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    questions_snapshot_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    start_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    end_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    target_class_ids_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(20), index=True, default=ExamPaperStatus.DRAFT)
+    published_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=utc_now_iso)
+    updated_at: Mapped[str] = mapped_column(String(40), default=utc_now_iso)
+
+
 class QuizSession(Base):
     __tablename__ = "quiz_sessions"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True, default=lambda: generate_uid("qzs"))
     course_id: Mapped[str] = mapped_column(String(40), ForeignKey("courses.id"), index=True)
     user_id: Mapped[str] = mapped_column(String(40), ForeignKey("users.id"), index=True)
+    exam_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    video_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    chapter_id: Mapped[str | None] = mapped_column(String(60), nullable=True, index=True)
     session_type: Mapped[str] = mapped_column(String(30), default=QuizSessionType.CHAPTER_PRACTICE)
     title: Mapped[str] = mapped_column(String(160), default="章节自测")
     questions_snapshot_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)

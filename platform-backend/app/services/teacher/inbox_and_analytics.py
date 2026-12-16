@@ -2,12 +2,13 @@
 
 from collections import Counter, defaultdict
 from typing import Any
+import re
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import InboxStatus, QuizSessionStatus
+from app.core.enums import InboxStatus, OutlineStatus, QuizSessionStatus, zh_audit_status
 from app.core.errors import PlatformError, utc_now_iso
-from app.models.entities import CourseFaq, CourseTutorConfig, Enrollment, LearningEvent, QualitySample, QuestionBankItem, QuizSession, TutorMessage, UnansweredQuestion, User, VideoResource, WrongQuestionRecord
+from app.models.entities import CourseDocument, CourseFaq, CourseTutorConfig, Enrollment, LearningEvent, OutlineVersion, QualitySample, QuestionBankItem, QuizSession, TutorMessage, UnansweredQuestion, User, VideoResource, WrongQuestionRecord
 from app.services.audit_helper import record_audit
 
 from app.services.teacher.courses import ensure_course_owner_or_admin
@@ -82,7 +83,7 @@ async def resolve_unanswered_inbox_item(
         action="RESOLVE_UNANSWERED_QUESTION",
         target_type="unanswered_question",
         target_id=item.id,
-        detail=f"教师回复收件箱问题并回流知识库={item.synced_to_kb}, 沉淀FAQ={pin_as_faq}",
+        detail=f"教师回复收件箱问题（回流知识库：{'是' if item.synced_to_kb else '否'}，沉淀精选问答：{'是' if pin_as_faq else '否'}）",
     )
     db.commit()
     return item
@@ -132,7 +133,7 @@ def upsert_tutor_config(
         action="UPDATE_TUTOR_CONFIG",
         target_type="course",
         target_id=course_id,
-        detail=f"更新助教边界策略 (strict={strict_course_only}, tone={tone})",
+        detail=f"更新助教边界策略（严格依讲义作答：{'开启' if strict_course_only else '关闭'}，回答语气：{tone}）",
     )
     db.commit()
 
@@ -339,41 +340,79 @@ async def build_teacher_course_analytics(
             "heatmap": heatmap,
         })
 
-    # 按会话内时间顺序精确配对每条学生提问与其紧随的助教回答
+    # 按会话内时间顺序精确配对每条学生提问与其紧随的助教回答，并识别追问的上文主题
     all_msgs = db.scalars(
         select(TutorMessage)
-        .where(TutorMessage.course_id == course_id)
+        .where(TutorMessage.course_id == course_id, TutorMessage.is_blocked.is_(False))
         .order_by(TutorMessage.created_at.asc())
     ).all()
     msgs_by_thread: dict[str, list[TutorMessage]] = defaultdict(list)
     for m in all_msgs:
         msgs_by_thread[m.thread_id].append(m)
 
+    followup_re = re.compile(
+        r"^(用更通俗的方式讲一遍|举个例子|请提炼刚才|请针对刚才|通俗解释|举例说明|总结要点|再讲一遍|继续|详细说说)"
+    )
+
     q_payload: list[dict[str, Any]] = []
     for thread_msgs in msgs_by_thread.values():
+        last_substantive_q = ""
+        last_chapter_title = ""
         for idx, m in enumerate(thread_msgs):
             if m.role != "user":
                 continue
+            raw_text = (m.content or "").strip()
+            ctx = m.video_context_json or {}
+            ch_title = str(ctx.get("chapter_title") or "").strip()
+            is_followup = bool(followup_re.search(raw_text))
+            if not is_followup and raw_text:
+                last_substantive_q = raw_text
+            if ch_title and not last_chapter_title:
+                last_chapter_title = ch_title
+
             paired_reply = (
                 thread_msgs[idx + 1]
                 if idx + 1 < len(thread_msgs) and thread_msgs[idx + 1].role == "assistant"
                 else None
             )
             q_payload.append({
-                "question": m.content,
+                "question": raw_text,
+                "context_question": last_substantive_q if is_followup and last_substantive_q else "",
+                "chapter_title": ch_title or last_chapter_title,
                 "confidence": paired_reply.confidence if paired_reply else 0.7,
                 "needs_teacher_review": paired_reply.needs_teacher_review if paired_reply else False,
             })
 
-    known_kps = list(
-        set(
-            db.scalars(
-                select(QuestionBankItem.knowledge_point).where(QuestionBankItem.course_id == course_id)
-            ).all()
-        )
-    )
+    known_kp_set: list[str] = []
+
+    def _add_known_kp(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s not in known_kp_set:
+            known_kp_set.append(s)
+
+    for kp in db.scalars(
+        select(QuestionBankItem.knowledge_point).where(QuestionBankItem.course_id == course_id)
+    ).all():
+        _add_known_kp(kp)
+
+    pub_ver_ids = [
+        v.published_version_id
+        for v in videos
+        if v.outline_status == OutlineStatus.PUBLISHED and v.published_version_id
+    ]
+    if pub_ver_ids:
+        for ver in db.scalars(select(OutlineVersion).where(OutlineVersion.id.in_(pub_ver_ids))).all():
+            for ch in ver.chapters_json or []:
+                for kp in ch.get("knowledge_points") or []:
+                    _add_known_kp(kp)
+                _add_known_kp(ch.get("title"))
+
+    for doc_title in db.scalars(select(CourseDocument.title).where(CourseDocument.course_id == course_id)).all():
+        cleaned_doc = re.sub(r"\.(pdf|docx?|pptx?|txt|md)$", "", str(doc_title or "").strip(), flags=re.IGNORECASE)
+        _add_known_kp(cleaned_doc)
+
     cluster_res = await ai_client.cluster_questions(
-        {"course_id": course_id, "questions": q_payload, "known_knowledge_points": known_kps},
+        {"course_id": course_id, "questions": q_payload, "known_knowledge_points": known_kp_set},
         request_id=request_id,
         caller_role=teacher.role,
         caller_id=teacher.id,

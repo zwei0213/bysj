@@ -3,6 +3,8 @@ import { ref, watch, onMounted } from 'vue'
 import { formatSeconds } from '../../../api/client'
 import { adminApi } from '../../../api/modules/admin'
 import { formatStatus } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   courses: { type: Array, required: true },
@@ -12,6 +14,13 @@ const emit = defineEmits(['notify', 'refresh'])
 const errorTip = ref('')
 const localCourses = ref([])
 const cleaningExpired = ref(false)
+const {
+  page: coursePage,
+  totalPages: courseTotalPages,
+  totalItems: courseTotalItems,
+  pagedItems: pagedCourses,
+  setPage: setCoursePage,
+} = usePagination(() => localCourses.value, 8)
 
 // 驳回课程弹窗
 const rejectTarget = ref(null)
@@ -303,7 +312,7 @@ async function removeCategory(cat) {
             </tr>
           </thead>
           <tbody>
-            <template v-for="c in localCourses" :key="c.id">
+            <template v-for="c in pagedCourses" :key="c.id">
               <tr>
                 <td>
                   <div><strong>{{ c.title }}</strong></div>
@@ -483,6 +492,14 @@ async function removeCategory(cat) {
           </tbody>
         </table>
       </div>
+      <PaginationBar
+        v-if="localCourses.length"
+        :page="coursePage"
+        :total-pages="courseTotalPages"
+        :total-items="courseTotalItems"
+        unit-label="门"
+        @update:page="setCoursePage"
+      />
 
       <p v-else class="muted-text">当前暂无待审核或已创建的课程。</p>
     </section>

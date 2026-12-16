@@ -2,6 +2,8 @@
 import { ref, computed, watch } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
 import { formatSampleType, formatSourceReason, formatLocalDateTime } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   samples: { type: Array, required: true },
@@ -222,6 +224,15 @@ async function handleDeleteSample(sample) {
     emit('notify', `删除样本失败：${err.message}`)
   }
 }
+
+const {
+  page: samplePage,
+  totalPages: sampleTotalPages,
+  totalItems: sampleTotalItems,
+  pagedItems: pagedSamples,
+  setPage: setSamplePage,
+} = usePagination(() => filteredSamples.value, 8)
+watch([activeTab, filterCourseId, filterType, filterReason], () => setSamplePage(1))
 </script>
 
 <template>
@@ -359,7 +370,7 @@ async function handleDeleteSample(sample) {
 
       <!-- 精简问题样本列表 -->
       <div v-if="filteredSamples.length" class="sample-list">
-        <div v-for="s in filteredSamples" :key="s.id" class="sample-entry">
+        <div v-for="s in pagedSamples" :key="s.id" class="sample-entry">
           <div class="sample-head">
             <div class="meta-badges">
               <span class="badge">{{ displaySourceReason(s.source_reason) }}</span>
@@ -448,6 +459,13 @@ async function handleDeleteSample(sample) {
             </button>
           </div>
         </div>
+        <PaginationBar
+          :page="samplePage"
+          :total-pages="sampleTotalPages"
+          :total-items="sampleTotalItems"
+          unit-label="条"
+          @update:page="setSamplePage"
+        />
       </div>
       <p v-else class="muted-text" style="margin: 12px 0 18px;">当前筛选条件下暂无问题样本。</p>
     </section>

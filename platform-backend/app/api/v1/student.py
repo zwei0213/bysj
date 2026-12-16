@@ -25,8 +25,11 @@ from app.services.student_service import (
     delete_tutor_thread,
     delete_user_note,
     get_student_video_playback,
+    get_student_quiz_session,
     get_tutor_thread_detail,
     iterate_tutor_stream,
+    list_student_course_exams,
+    list_student_course_quiz_sessions,
     list_user_tutor_threads,
     patch_wrong_question_record,
     delete_wrong_question_record,
@@ -183,7 +186,6 @@ async def create_thread_and_ask(
         course_id=course_id,
         thread_id=None,
         question=body.question,
-        quick_action=body.quick_action,
         video_context=body.video_context,
         request_id=get_request_id(request),
     )
@@ -216,7 +218,6 @@ async def create_thread_and_ask_stream(
             user=user,
             prepared=prepared,
             question=body.question,
-            quick_action=body.quick_action,
             video_context=body.video_context,
             request_id=req_id,
         ),
@@ -278,7 +279,6 @@ async def append_thread_message(
         course_id=None,
         thread_id=thread_id,
         question=body.question,
-        quick_action=body.quick_action,
         video_context=body.video_context,
         request_id=get_request_id(request),
     )
@@ -311,7 +311,6 @@ async def append_thread_message_stream(
             user=user,
             prepared=prepared,
             question=body.question,
-            quick_action=body.quick_action,
             video_context=body.video_context,
             request_id=req_id,
         ),
@@ -344,6 +343,38 @@ async def submit_message_feedback(
     return ok_response(res, request)
 
 
+@router.get("/courses/{course_id}/exams")
+async def get_student_course_exams(
+    course_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("quiz:participate")),
+):
+    items = list_student_course_exams(db, user=user, course_id=course_id)
+    return ok_response({"items": items}, request)
+
+
+@router.get("/courses/{course_id}/quiz-sessions")
+async def get_student_course_quiz_sessions(
+    course_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("quiz:participate")),
+):
+    items = list_student_course_quiz_sessions(db, user=user, course_id=course_id)
+    return ok_response({"items": items}, request)
+
+
+@router.get("/quiz-sessions/{session_id}")
+async def get_quiz_session_detail(
+    session_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("quiz:participate")),
+):
+    return ok_response(get_student_quiz_session(db, user=user, session_id=session_id), request)
+
+
 @router.post(
     "/courses/{course_id}/quiz-sessions",
     status_code=201,
@@ -361,13 +392,14 @@ async def create_quiz_session(
         user=user,
         course_id=course_id,
         session_type=body.session_type,
+        exam_id=body.exam_id,
         video_id=body.video_id,
         chapter_id=body.chapter_id,
         wrong_record_ids=body.wrong_record_ids,
         count=body.count,
         request_id=get_request_id(request),
     )
-    return ok_response(sanitize_session_for_student(session), request, status_code=201)
+    return ok_response(sanitize_session_for_student(session, db=db), request, status_code=201)
 
 
 @router.post("/quiz-sessions/{session_id}/submissions", status_code=201)

@@ -560,7 +560,7 @@ function formatChangeNote(note) {
             <input
               v-model="ch._kpStr"
               class="input"
-              placeholder="本节知识点（逗号分隔，如：注意力机制, QKV 投影）"
+              placeholder="本节知识点（多个用逗号分隔，选填）"
               @blur="syncKpArray(ch)"
             />
 

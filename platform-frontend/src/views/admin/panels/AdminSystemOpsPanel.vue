@@ -4,14 +4,15 @@ import { adminApi } from '../../../api/modules/admin'
 import {
   formatStatus,
   formatRole,
+  formatQuestionType,
   formatAuditAction,
   formatTargetType,
   formatProvider,
   formatDialect,
-  formatStrategyKey,
-  formatStrategyName,
   formatLocalDateTime,
 } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   tickets: { type: Array, required: true },
@@ -80,11 +81,33 @@ const AUDIT_SEARCH_ALIASES = {
   CREATE_COURSE: '新建课程 创建课程',
   UPDATE_COURSE: '修改课程 编辑课程',
   GOVERN_COURSE: '课程审核 上架 下架 精选 归档 驳回',
+  CREATE_COURSE_EXAM: '组卷 新建试卷 测验',
+  UPDATE_COURSE_EXAM: '更新试卷 截止 开放 测验',
+  PUBLISH_COURSE_EXAM: '发布试卷 测验',
+  DELETE_COURSE_EXAM: '删除试卷 测验',
   CREATE_USER: '新建账号 新建用户 开通账号',
   UPDATE_USER: '修改用户 教师审批 重置密码',
   UPDATE_USER_ACCESS: '修改用户 教师审批 重置密码',
   TAKEDOWN_DOCUMENT: '下架讲义 下架资料',
   TAKEDOWN_VIDEO: '下架视频',
+}
+
+const RUNTIME_KEY_LABELS = {
+  confidence_threshold: '置信度阈值',
+  safety_filter: '敏感词过滤',
+  rate_limit_per_minute: '每分钟配额限流',
+  active_provider: '模型推理通道',
+  model_gateway: '模型网关与密钥',
+  embedding_model: '向量嵌入模型',
+  asr_model: '语音识别模型',
+  llm_timeout_seconds: '大模型超时时长',
+  max_tokens: '最大输出词元',
+}
+
+const TONE_VALUE_LABELS = {
+  encouraging_academic: '严谨且鼓励引导',
+  socratic: '苏格拉底启发式提问',
+  strict: '简明学术定义模式',
 }
 
 const TICKET_CATEGORY_LABELS = {
@@ -114,14 +137,25 @@ function formatTicketCategory(val) {
 
 function formatAuditDetail(detail) {
   if (!detail) return '常规管理操作留痕'
+  const knownStatusRe = 'published|pending_review|draft|draft_review|rejected|closed|archived|takedown|approved|pending|corrected|blocked|synced_eval|queued_for_harness_eval|queued|running|succeeded|failed|dead_letter|open|in_progress|resolved|processing'
   return String(detail)
     .replace(/\brole=(\w+)/g, (_, r) => `角色：${formatRole(r)}`)
     .replace(/\bactive=(True|False|true|false)/g, (_, v) => `启用状态：${String(v).toLowerCase() === 'true' ? '正常' : '已停用'}`)
     .replace(/\bteacher_status=(\w+)/g, (_, s) => `教师资质：${formatStatus(s)}`)
     .replace(/\bstatus=(\w+)/g, (_, s) => `状态：${formatStatus(s)}`)
+    .replace(/\bstrict=(True|False|true|false)/g, (_, v) => `严格依讲义作答：${String(v).toLowerCase() === 'true' ? '开启' : '关闭'}`)
+    .replace(/\btone=([^,)]+)/g, (_, t) => `回答语气：${TONE_VALUE_LABELS[String(t).trim()] || String(t).trim()}`)
+    .replace(/\bsynced_to_kb=(True|False|true|false)/g, (_, v) => `回流知识库：${String(v).toLowerCase() === 'true' ? '是' : '否'}`)
+    .replace(/沉淀FAQ=(True|False|true|false)/g, (_, v) => `沉淀精选问答：${String(v).toLowerCase() === 'true' ? '是' : '否'}`)
     .replace(/\bassignee=([^,)]+)/g, '负责人：$1')
     .replace(/\(message_blocked=(True|False|true|false)\)/g, (_, v) => `（前台回答屏蔽：${String(v).toLowerCase() === 'true' ? '是' : '否'}）`)
-    .replace(/状态=(published|pending_review|draft|rejected|closed|archived|takedown)/g, (_, s) => `状态：${formatStatus(s)}`)
+    .replace(new RegExp(`(状态(?:更新为)?|重试后状态)\\s*[:：=]?\\s*(${knownStatusRe})`, 'g'), (_, prefix, s) => {
+      const sep = prefix.includes('更新为') ? ' ' : '：'
+      return `${prefix}${sep}${formatStatus(s)}`
+    })
+    .replace(new RegExp(`处置为\\s*(${knownStatusRe})`, 'g'), (_, s) => `处置为「${formatStatus(s)}」`)
+    .replace(/\b(single_choice|multiple_choice|true_false)\b/g, (_, qt) => formatQuestionType(qt))
+    .replace(/\b(confidence_threshold|safety_filter|rate_limit_per_minute|active_provider|model_gateway|embedding_model|asr_model|llm_timeout_seconds|max_tokens)\b/g, (k) => RUNTIME_KEY_LABELS[k] || k)
     .replace(/精品=(True|False|true|false)/g, (_, v) => `精选：${String(v).toLowerCase() === 'true' ? '是' : '否'}`)
     .replace(/(\d+(?:\.\d+)?)\s*MB\b/gi, '$1 兆')
     .replace(/\((student|teacher|admin)(?:,\s*(student|teacher|admin))*\)/g, (m) =>
@@ -133,7 +167,6 @@ function formatAuditDetail(detail) {
         .join('、') +
       '）'
     )
-    .replace(/处置为\s*(corrected|blocked|synced_eval|pending)/g, (_, s) => `处置为「${formatStatus(s)}」`)
 }
 
 const displayedAuditLogs = computed(() => {
@@ -302,6 +335,28 @@ function resetAudit() {
   auditFilters.value = { role: '', action: '', startDate: '', endDate: '' }
   queryAudit()
 }
+
+const {
+  page: annPage,
+  totalPages: annTotalPages,
+  totalItems: annTotalItems,
+  pagedItems: pagedAnnouncements,
+  setPage: setAnnPage,
+} = usePagination(() => announcements.value, 5)
+const {
+  page: ticketPage,
+  totalPages: ticketTotalPages,
+  totalItems: ticketTotalItems,
+  pagedItems: pagedTickets,
+  setPage: setTicketPage,
+} = usePagination(() => localTickets.value, 6)
+const {
+  page: auditPage,
+  totalPages: auditTotalPages,
+  totalItems: auditTotalItems,
+  pagedItems: pagedAuditLogs,
+  setPage: setAuditPage,
+} = usePagination(() => displayedAuditLogs.value, 10)
 </script>
 
 <template>
@@ -336,7 +391,7 @@ function resetAudit() {
       </div>
 
       <div v-if="announcements.length" class="block-list">
-        <div v-for="a in announcements" :key="a.id" class="block-row ann-item">
+        <div v-for="a in pagedAnnouncements" :key="a.id" class="block-row ann-item">
           <span class="block-handle" aria-hidden="true">⋮⋮</span>
           <div class="block-body">
             <template v-if="editingAnnId === a.id">
@@ -377,6 +432,13 @@ function resetAudit() {
             </template>
           </div>
         </div>
+        <PaginationBar
+          :page="annPage"
+          :total-pages="annTotalPages"
+          :total-items="annTotalItems"
+          unit-label="条"
+          @update:page="setAnnPage"
+        />
       </div>
     </section>
 
@@ -424,14 +486,6 @@ function resetAudit() {
             <div class="label-text">版本 {{ aiHealth.version || '1.0.0' }}</div>
           </div>
         </div>
-
-        <div v-if="aiHealth.active_strategies" style="display: flex; gap: 6px; flex-wrap: wrap;">
-          <template v-for="(sVal, sKey) in aiHealth.active_strategies" :key="sKey">
-            <span v-if="sKey !== 'v2_flags_snapshot'" class="badge">
-              {{ formatStrategyKey(sKey) }}：{{ formatStrategyName(sVal) }}
-            </span>
-          </template>
-        </div>
       </div>
       <p v-else class="muted-text">正在获取系统健康状态...</p>
     </section>
@@ -444,7 +498,7 @@ function resetAudit() {
       </div>
 
       <div v-if="localTickets.length" class="block-list">
-        <div v-for="t in localTickets" :key="t.id" class="block-row ticket-row">
+        <div v-for="t in pagedTickets" :key="t.id" class="block-row ticket-row">
           <span class="block-handle" aria-hidden="true">⋮⋮</span>
           <div class="block-body">
             <div class="ticket-head">
@@ -485,6 +539,13 @@ function resetAudit() {
             </div>
           </div>
         </div>
+        <PaginationBar
+          :page="ticketPage"
+          :total-pages="ticketTotalPages"
+          :total-items="ticketTotalItems"
+          unit-label="单"
+          @update:page="setTicketPage"
+        />
       </div>
       <p v-else class="muted-text">当前暂无师生提交的支持工单。</p>
     </section>
@@ -529,8 +590,9 @@ function resetAudit() {
         </div>
       </div>
 
-      <div v-if="displayedAuditLogs.length" class="table-scroll">
-        <table class="data-table">
+      <template v-if="displayedAuditLogs.length">
+        <div class="table-scroll">
+          <table class="data-table">
           <thead>
             <tr>
               <th>操作时间 / 操作人</th>
@@ -540,7 +602,7 @@ function resetAudit() {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="l in displayedAuditLogs" :key="l.id">
+            <tr v-for="l in pagedAuditLogs" :key="l.id">
               <td>
                 <div>{{ l.actor_name }} <span class="badge">{{ formatRole(l.actor_role) }}</span></div>
                 <div v-if="l.created_at" class="label-text">{{ formatLocalDateTime(l.created_at, true) }}</div>
@@ -555,8 +617,16 @@ function resetAudit() {
               <td>{{ formatAuditDetail(l.detail) }}</td>
             </tr>
           </tbody>
-        </table>
-      </div>
+          </table>
+        </div>
+        <PaginationBar
+          :page="auditPage"
+          :total-pages="auditTotalPages"
+          :total-items="auditTotalItems"
+          unit-label="条"
+          @update:page="setAuditPage"
+        />
+      </template>
       <p v-else class="muted-text">未查询到符合条件的审计日志记录。</p>
     </section>
   </div>

@@ -1,5 +1,5 @@
 """
-P0 缺陷修复与 P1 能力补齐 —— 双服务全链路回归验收测试套件：
+双服务全链路回归验收测试套件：
 覆盖超纲安全作答、多轮对话指代、输出敏感词脱敏、Human-in-the-Loop 草稿隔离、
 角色 AI 配额限流、课程存储配额拦截、试卷次数/班级/时间窗口校验、违规回答屏蔽联动、
 真实连续学习天数、分片断点续传、单章 AI 重生成、原生 .xlsx 导入与导出、
@@ -434,7 +434,7 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         assert patched_q.status_code == 200
         assert patched_q.json()["data"]["answer"] == ["B"]
 
-        # 学生参加章节自测（故意答错以进入错题本），验证随后错题重做闭环
+        # 学生参加章节自测（即时 AI 出题、故意答错以进入错题本），验证随后错题重做闭环
         practice = client.post(
             f"/api/v1/courses/{course_id}/quiz-sessions",
             headers=stu1_h,
@@ -442,10 +442,12 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
         )
         assert practice.status_code == 201
         sess1 = practice.json()["data"]
+        practiced_q = sess1["questions"][0]
+        assert practiced_q["id"] != mq["id"]
         sub1 = client.post(
             f"/api/v1/quiz-sessions/{sess1['session_id']}/submissions",
             headers=stu1_h,
-            json={"answers": {mq["id"]: ["A"]}},
+            json={"answers": {practiced_q["id"]: []}},
         )
         assert sub1.status_code == 201
         assert sub1.json()["data"]["score"] == 0
@@ -459,7 +461,7 @@ def test_p0_fixes_and_p1_commercial_completions(tmp_path: Path):
             json={"session_type": "wrong_retry", "wrong_record_ids": [wrs[0]["id"]]},
         )
         assert retry_sess.status_code == 201
-        assert retry_sess.json()["data"]["questions"][0]["stem"].startswith("FlashAttention")
+        assert retry_sess.json()["data"]["questions"][0]["stem"] == practiced_q["stem"]
 
         note = client.post(
             "/api/v1/users/me/notes",

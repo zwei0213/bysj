@@ -22,6 +22,9 @@ from app.services.student.tutor import (
     stream_tutor_in_thread,
 )
 from app.services.student.assessments import (
+    list_student_course_exams,
+    list_student_course_quiz_sessions,
+    get_student_quiz_session,
     start_student_quiz_session,
     submit_student_quiz_session,
     query_wrong_questions,

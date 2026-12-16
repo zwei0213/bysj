@@ -137,7 +137,7 @@ class InboxResolveDTO(BaseModel):
 class TutorConfigDTO(BaseModel):
     strict_course_only: bool = True
     allow_out_of_syllabus: bool = False
-    tone: str = "encouraging_academic"
+    tone: str = Field(default="encouraging_academic", min_length=1, max_length=200)
     forbidden_topics: list[str] = Field(default_factory=list)
 
 
@@ -158,3 +158,27 @@ class TeacherQualityFeedbackDTO(BaseModel):
     input_text: str = Field(..., min_length=1)
     model_output: str = ""
     reason: str = ""
+
+
+class CourseExamCreateDTO(BaseModel):
+    title: str = Field(..., min_length=2, max_length=160)
+    description: str = ""
+    question_ids: list[str] = Field(..., min_length=1)
+    duration_minutes: int | None = Field(default=None, ge=0, le=600)
+    start_at: str | None = None
+    end_at: str | None = None
+    target_class_ids: list[str] = Field(default_factory=list)
+    max_attempts: int = Field(default=1, ge=0, le=50)
+    publish_immediately: bool = False
+
+
+class CourseExamPatchDTO(BaseModel):
+    title: str | None = Field(default=None, min_length=2, max_length=160)
+    description: str | None = None
+    question_ids: list[str] | None = None
+    duration_minutes: int | None = Field(default=None, ge=0, le=600)
+    start_at: str | None = None
+    end_at: str | None = None
+    target_class_ids: list[str] | None = None
+    max_attempts: int | None = Field(default=None, ge=0, le=50)
+    status: Literal["draft", "published", "closed"] | None = None

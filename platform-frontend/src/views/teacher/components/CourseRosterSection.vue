@@ -1,6 +1,8 @@
 <script setup>
 import { ref, watch } from 'vue'
 import { teacherApi } from '../../../api/modules/teacher'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   course: { type: Object, required: true },
@@ -11,6 +13,13 @@ const newClassName = ref('')
 const newClassTerm = ref('2026秋季学期')
 const filterClassId = ref('')
 const enrolledStudents = ref([])
+const {
+  page: studentPage,
+  totalPages: studentTotalPages,
+  totalItems: studentTotalItems,
+  pagedItems: pagedStudents,
+  setPage: setStudentPage,
+} = usePagination(() => enrolledStudents.value, 10)
 const loadingStudents = ref(false)
 const rosterImportMode = ref('file')
 const selectedRosterFile = ref(null)
@@ -262,7 +271,7 @@ async function removeStudentEnrollment(stu) {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="stu in enrolledStudents" :key="stu._enrollmentId">
+          <tr v-for="stu in pagedStudents" :key="stu._enrollmentId">
             <td>
               <div><strong>{{ stu.display_name || stu.student_name || stu.username }}</strong></div>
               <div class="label-text"><code>{{ stu.username || stu.student_id }}</code></div>
@@ -287,7 +296,15 @@ async function removeStudentEnrollment(stu) {
         </tbody>
       </table>
     </div>
-    <p v-else class="muted-text">当前班级暂无选课学员。</p>
+    <PaginationBar
+      v-if="!loadingStudents && enrolledStudents.length"
+      :page="studentPage"
+      :total-pages="studentTotalPages"
+      :total-items="studentTotalItems"
+      unit-label="人"
+      @update:page="setStudentPage"
+    />
+    <p v-else-if="!loadingStudents" class="muted-text">当前班级暂无选课学员。</p>
   </section>
 </template>
 

@@ -1,12 +1,12 @@
-# 智能学习平台 (Smart Learning Platform v1.0) — 商业生产服务器部署与运维手册
+# 智能学习平台 (Smart Learning Platform v1.0) — 服务器部署与运维手册
 
-本文档面向商业生产上线场景（Linux 云服务器 / 高校或企业私有化集群），完整说明安全密钥初始化、PostgreSQL 16 + Docker Compose 生产编排、Nginx HTTPS 证书接入、GPU 算力加速、数据备份恢复与日常运维 SOP。
+本文档面向服务器部署上线场景（Linux 云服务器 / 私有化集群），说明安全密钥初始化、PostgreSQL 16 + Docker Compose 编排、Nginx HTTPS 证书接入、GPU 算力加速、数据备份恢复与日常运维流程。
 
 ---
 
-## 一、生产拓扑与安全隔离架构
+## 一、部署拓扑与安全隔离架构
 
-生产编排（[docker-compose.yml](../docker-compose.yml)）默认划分为两个隔离网络平面，严格落实《技术与合作方案》与 [AGENTS.md](../AGENTS.md) 边界要求：
+编排配置（[docker-compose.yml](../docker-compose.yml)）默认划分为两个隔离网络平面，符合 [AGENTS.md](../AGENTS.md) 边界规范：
 
 - **`public_edge`（公网接入平面）**：仅暴露 `platform-frontend`（Nginx 反向代理网关），对外监听 `80` / `443` 端口；自动拦截一切针对 `/internal/*` 的公网请求（返回 `403`）。
 - **`backend_internal`（内网受控平面）**：承载 `postgres`（PostgreSQL 16 业务数据库）、`platform-backend`（工程业务中枢）与 `ai-tutor-service`（AI 助教与推理微服务）。
@@ -20,7 +20,7 @@
 
 | 部署规模 | 推荐 CPU / 内存 | 磁盘存储 | 视频语音转写 (ASR) 与大模型建议 |
 | :--- | :--- | :--- | :--- |
-| **标准商业节点**（500~2000 活跃师生） | 8 vCPU / 16 GB RAM | 200 GB SSD（对象存储挂载卷） | 配置云端 API（OpenAI / DeepSeek / 通义千问 / Gemini），零本地算力压力 |
+| **标准节点**（500~2000 活跃师生） | 8 vCPU / 16 GB RAM | 200 GB SSD（对象存储挂载卷） | 配置云端 API（OpenAI / DeepSeek / 通义千问 / Gemini），零本地算力压力 |
 | **私有化离线/混合节点**（含本地语音识别） | 8~16 vCPU / 32 GB RAM（可选 1 张 NVIDIA T4/RTX 4090 GPU） | 500 GB NVMe SSD | 开启本地 `Faster-Whisper`（GPU `cuda` + `float16` 或 CPU `int8`）+ 私有化 vLLM 接口 |
 
 前置环境：Ubuntu 22.04 / Debian 12 / Rocky Linux 9，已安装 **Docker Engine >= 24.0** 与 **Docker Compose Plugin v2**，以及 `python3`。
@@ -29,7 +29,7 @@
 
 ## 三、正式上线五步部署流程
 
-### 第 1 步：拉取代码并生成 256-bit 生产级密钥配置
+### 第 1 步：拉取代码并生成 256-bit 密钥配置
 
 在服务器项目根目录执行内置初始化脚本（切勿手工使用弱口令）：
 
@@ -44,9 +44,9 @@ python3 scripts/init-prod-env.py \
 
 > **关键安全校验机制**：两个后端在 `APP_ENV=production` 启动阶段均内置 `validate_production_security()` 强校验——若检测到默认密钥、密钥长度不足 24 位、`AI_SERVICE_KEY` 与 `AI_OPS_KEY` 相同、或 `CORS_ALLOWED_ORIGINS` 包含通配符 `*`，容器将立即拒绝启动并打印精确告警。
 
-### 第 2 步：（按需）配置商用大模型与 Embedding API
+### 第 2 步：配置大模型与 Embedding API（必配）
 
-编辑根目录 `.env`，接入企业采购的大模型服务（若留空则自动启用内置离线混合检索与本地 `Faster-Whisper`）：
+编辑根目录 `.env`（或首次登录后在管理端「模型与安全设置」中在线配置），接入大模型服务。**注意**：系统默认开启强校验与真实推理，若未填写有效的 API Key，AI 助教问答、知识库向量入库、智能命题及云端语音识别会显式返回 `AI_API_NOT_CONFIGURED` 错误拒绝调用（若仅希望视频转写走本地 `Faster-Whisper`，可将 `ASR_PROVIDER` 设为 `local_whisper`，但章节切分与问答仍需配置大模型 Key）：
 
 - **接入阿里云百炼 DashScope（国内无显卡服务器默认推荐，单 Key 打通对话 + 向量 + Paraformer-v2 语音识别）**：
   ```ini
@@ -104,10 +104,10 @@ docker compose ps
 
 ## 四、HTTPS / SSL 证书配置指南
 
-商业域名上线强烈建议启用 HTTPS（TLS 1.2/1.3）：
+线上域名部署建议启用 HTTPS（TLS 1.2/1.3）：
 
 1. **云厂商负载均衡 / WAF 前置卸载（推荐）**：将阿里云 SLB / 腾讯云 CLB / Cloudflare / 宿主机 Caddy 绑定 SSL 证书并转发至本机 `HTTP_PORT`（如 `127.0.0.1:8080`），同时确保 `.env` 中 `CORS_ALLOWED_ORIGINS=https://learn.your-company.com`。
-2. **容器 Nginx 直接挂载证书**：将全链证书 `fullchain.pem` 与私钥 `privkey.pem` 挂载至 `platform-frontend` 容器 `/etc/nginx/certs/`，并在 [platform-frontend/nginx.conf](../platform-frontend/nginx.conf) 中增加 `listen 443 ssl http2;` 及 `80 -> 443` 跳转。
+2. **容器 Nginx 直接挂载证书**：将全链证书 `fullchain.pem` 与私钥 `privkey.pem` 挂载至 `platform-frontend` 容器 `/etc/nginx/certs/`，并将 [platform-frontend/nginx.ssl.conf](../platform-frontend/nginx.ssl.conf) 挂载为 `/etc/nginx/conf.d/default.conf`（同时在 `docker-compose.yml` 开放 `443:443` 端口）。
 
 ---
 
@@ -117,9 +117,9 @@ docker compose ps
 
 | Docker Volume 名称 | 归属团队 | 存储内容 | 备份优先级 |
 | :--- | :--- | :--- | :--- |
-| `postgres_data` | 工程团队 | 全部账号权限、课程、章节提纲历史版本、题库、测验记录、错题本、工单与审计日志 | **最高（每日定时全备）** |
-| `platform_media_data` | 工程团队 | 教师上传的原始课程视频文件、字幕与 PDF/Word/PPT 讲义原件 | **高（增量同步至对象存储/异地盘）** |
-| `ai_runtime_data` | AI 团队 | 课程向量/词法混合索引库、异步任务队列日志、AI 用量遥测与问题样本池 | **中（支持从管理端一键重建索引）** |
+| `postgres_data` | 业务后端 | 全部账号权限、课程、章节提纲历史版本、题库、测验记录、错题本、工单与审计日志 | **最高（每日定时全备）** |
+| `platform_media_data` | 业务后端 | 教师上传的原始课程视频文件、字幕与 PDF/Word/PPT 讲义原件 | **高（增量同步至对象存储/异地盘）** |
+| `ai_runtime_data` | AI 服务 | 课程向量/词法混合索引库、异步任务队列日志、AI 用量遥测与问题样本池 | **中（支持从管理端一键重建索引）** |
 
 ### 2. PostgreSQL 在线热备份与恢复命令
 

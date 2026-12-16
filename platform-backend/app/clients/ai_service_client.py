@@ -121,15 +121,34 @@ class AiServiceClient:
         req_timeout = timeout_override
         if req_timeout is None and plane == "ops" and method.upper() == "GET":
             req_timeout = min(settings.ai_http_timeout_seconds, 6.0)
+        effective_timeout = req_timeout if req_timeout is not None else settings.ai_http_timeout_seconds
 
-        resp = await client.request(
-            method,
-            path,
-            headers=headers,
-            json=json_body,
-            params=params,
-            timeout=req_timeout if req_timeout is not None else settings.ai_http_timeout_seconds,
-        )
+        try:
+            resp = await client.request(
+                method,
+                path,
+                headers=headers,
+                json=json_body,
+                params=params,
+                timeout=effective_timeout,
+            )
+        except (httpx.RemoteProtocolError, httpx.ConnectError):
+            # 连接池中的旧 keep-alive 套接字在 AI 服务重启后可能失效；仅在非注入 transport 下重建连接后重连一次
+            if self._transport is not None:
+                raise
+            old_client, old_loop = self._client, self._client_loop
+            self._client = None
+            self._client_loop = None
+            self._schedule_close_client(old_client, old_loop)
+            client = self._get_client()
+            resp = await client.request(
+                method,
+                path,
+                headers=headers,
+                json=json_body,
+                params=params,
+                timeout=effective_timeout,
+            )
         if resp.status_code == 429:
             raise PlatformError("RATE_LIMIT_EXCEEDED", "AI 服务角色调用配额已达每分钟上限，请稍后再试", status_code=429)
         if resp.status_code >= 400:
@@ -389,8 +408,9 @@ class AiServiceClient:
         except PlatformError:
             raise
         except Exception as exc:
-            logger.warning("AI assessment generation failed: %s", exc)
-            raise PlatformError("AI_SERVICE_UNAVAILABLE", f"AI 智能出题服务暂不可达: {exc}", status_code=502) from exc
+            err_detail = str(exc).strip() or exc.__class__.__name__
+            logger.warning("AI assessment generation failed: %s", err_detail)
+            raise PlatformError("AI_SERVICE_UNAVAILABLE", f"AI 智能出题服务暂不可达: {err_detail}", status_code=502) from exc
 
     async def generate_recommendations(
         self,

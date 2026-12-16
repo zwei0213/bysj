@@ -122,6 +122,15 @@ export const studentApi = {
     const qs = courseId ? `?course_id=${encodeURIComponent(courseId)}` : ''
     return apiRequest(`/api/v1/users/me/bookmarked-messages${qs}`)
   },
+  fetchCourseExams(courseId) {
+    return apiRequest(`/api/v1/courses/${encodeURIComponent(courseId)}/exams`)
+  },
+  fetchQuizSessions(courseId) {
+    return apiRequest(`/api/v1/courses/${encodeURIComponent(courseId)}/quiz-sessions`)
+  },
+  fetchQuizSession(sessionId) {
+    return apiRequest(`/api/v1/quiz-sessions/${encodeURIComponent(sessionId)}`)
+  },
   startQuizSession(courseId, payload) {
     return apiRequest(`/api/v1/courses/${encodeURIComponent(courseId)}/quiz-sessions`, {
       method: 'POST',

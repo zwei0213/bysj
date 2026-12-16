@@ -1,6 +1,6 @@
 """
-零依赖契约联调 Mock Server (M0 契约冻结完整交付物)
-用途：当 AI 助教真实容器尚未就绪时，工程团队仅需 Python 标准库即可在 8001 端口启动完整协议兼容的 Mock 服务。
+零依赖契约联调 Mock Server
+用途：当 AI 助教服务尚未启动时，仅需 Python 标准库即可在 8001 端口启动协议兼容的 Mock 服务。
 特性：
 - 严格校验双平面独立鉴权头 `X-Service-Key`（`/v1/*`）与 `X-Ops-Key`（`/v1/ops/*`），支持默认测试密钥或环境变量配置；
 - 完整覆盖 GET / POST / PUT / DELETE / PATCH 全部业务接口（含章节重生成、推荐、聚类）与运营治理接口；
@@ -832,7 +832,6 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                             "score": 0.89,
                         }
                     ],
-                    "suggested_followups": ["能举一个实际场景的例子吗？", "这一节常考的知识点有哪些？"],
                 },
             )
             return
@@ -858,7 +857,6 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                         "score": 0.89,
                     }
                 ],
-                "suggested_followups": ["能举一个实际场景的例子吗？", "这一节常考的知识点有哪些？"],
             }
             sse_text = (
                 f"event: delta\ndata: {json.dumps({'event': 'delta', 'delta': answer}, ensure_ascii=False)}\n\n"

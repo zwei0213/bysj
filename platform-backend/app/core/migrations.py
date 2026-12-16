@@ -28,6 +28,10 @@ _INCREMENTAL_COLUMNS: list[tuple[str, str, str, str]] = [
     ("video_resources", "is_hidden", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
     # question_bank_items
     ("question_bank_items", "video_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
+    # quiz_sessions
+    ("quiz_sessions", "exam_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
+    ("quiz_sessions", "video_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
+    ("quiz_sessions", "chapter_id", "VARCHAR(60) DEFAULT NULL", "VARCHAR(60) DEFAULT NULL"),
     # tutor_messages
     ("tutor_messages", "is_blocked", "BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT FALSE"),
     # quality_samples
@@ -37,6 +41,11 @@ _INCREMENTAL_COLUMNS: list[tuple[str, str, str, str]] = [
     ("support_tickets", "assignee_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
     ("support_tickets", "assignee_name", "VARCHAR(80) DEFAULT ''", "VARCHAR(80) DEFAULT ''"),
     ("support_tickets", "updated_at", "VARCHAR(40) DEFAULT ''", "VARCHAR(40) DEFAULT ''"),
+]
+
+
+_DROP_DEPRECATED_COLUMNS: list[tuple[str, str]] = [
+    ("tutor_messages", "followups_json"),
 ]
 
 
@@ -74,6 +83,16 @@ def run_incremental_migrations(bind_target: Engine | Connection) -> list[str]:
         ddl = pg_ddl if is_postgres else sqlite_ddl
         statements.append((f"{table_name}.{col_name}", f"ALTER TABLE {table_name} ADD COLUMN {col_name} {ddl}"))
         cols_cache[table_name].add(col_name)
+
+    for table_name, col_name in _DROP_DEPRECATED_COLUMNS:
+        if table_name not in existing_tables:
+            continue
+        if table_name not in cols_cache:
+            cols_cache[table_name] = {col["name"] for col in insp.get_columns(table_name)}
+        if col_name not in cols_cache[table_name]:
+            continue
+        statements.append((f"drop:{table_name}.{col_name}", f"ALTER TABLE {table_name} DROP COLUMN {col_name}"))
+        cols_cache[table_name].discard(col_name)
 
     if is_postgres and "chunk_upload_sessions" in existing_tables:
         for col in insp.get_columns("chunk_upload_sessions"):

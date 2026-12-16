@@ -4,21 +4,21 @@ import { commonApi } from '../../../api/modules/common'
 import { studentApi } from '../../../api/modules/student'
 import { teacherApi } from '../../../api/modules/teacher'
 import { formatStatus } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 import CourseRosterSection from '../components/CourseRosterSection.vue'
 import CourseVideoBatchUploader from '../components/CourseVideoBatchUploader.vue'
 
 const props = defineProps({
   course: { type: Object, default: null },
 })
-const emit = defineEmits(['notify', 'refresh-courses', 'switch-outline'])
+const emit = defineEmits(['notify', 'refresh-courses', 'switch-outline', 'open-create-course'])
 
 const errorTip = ref('')
 const settingsErrorTip = ref('')
-const createCourseErrorTip = ref('')
 const categoryOptions = ref([])
 const resourceTab = ref('videos') // videos | docs | roster
 const showCourseSettingsModal = ref(false)
-const showCreateCourseModal = ref(false)
 
 const editCourseForm = ref({
   title: '',
@@ -38,14 +38,25 @@ const editingVideoTitle = ref('')
 const savingVideoTitle = ref(false)
 
 const courseDocuments = ref([])
+const {
+  page: videoPage,
+  totalPages: videoTotalPages,
+  totalItems: videoTotalItems,
+  pagedItems: pagedVideos,
+  setPage: setVideoPage,
+} = usePagination(() => props.course?.videos || [], 8)
+const {
+  page: docPage,
+  totalPages: docTotalPages,
+  totalItems: docTotalItems,
+  pagedItems: pagedDocs,
+  setPage: setDocPage,
+} = usePagination(() => courseDocuments.value, 8)
 const docMode = ref('file')
 const selectedDocFile = ref(null)
 const uploadingDoc = ref(false)
 const docProgress = ref(0)
 const docForm = ref({ title: '', file_format: 'markdown', content_text: '' })
-
-const newCourse = ref({ title: '', subtitle: '', category: '', description: '', submit_for_review: true })
-const creatingCourse = ref(false)
 
 function formatFileFormat(fmt) {
   const map = { pdf: '便携文档', docx: '办公文档', doc: '办公文档', pptx: '演示课件', ppt: '演示课件', markdown: '结构化讲义', md: '结构化讲义', csv: '电子表格', xlsx: '电子表格' }
@@ -265,23 +276,6 @@ async function handleDeleteVideo(v) {
   }
 }
 
-async function createCourse(submitForReview = true) {
-  if (!newCourse.value.title.trim() || creatingCourse.value) return
-  creatingCourse.value = true
-  createCourseErrorTip.value = ''
-  try {
-    const res = await teacherApi.createCourse({ ...newCourse.value, submit_for_review: submitForReview })
-    newCourse.value = { title: '', subtitle: '', category: '', description: '', submit_for_review: true }
-    showCreateCourseModal.value = false
-    emit('notify', submitForReview ? `课程《${res.title}》已创建并提交审核。` : `课程《${res.title}》已存为草稿。`)
-    emit('refresh-courses')
-  } catch (err) {
-    createCourseErrorTip.value = err.message || '课程创建失败'
-  } finally {
-    creatingCourse.value = false
-  }
-}
-
 const showUrlVideoBox = ref(false)
 const urlVideoForm = ref({
   title: '',
@@ -376,9 +370,10 @@ async function handleDeleteCourse() {
             课程设置与状态
           </button>
           <button
+            v-else
             type="button"
             class="btn btn-primary btn-sm"
-            @click="createCourseErrorTip = ''; showCreateCourseModal = true"
+            @click="emit('open-create-course')"
           >
             + 开设新课程
           </button>
@@ -470,7 +465,7 @@ async function handleDeleteCourse() {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="v in course.videos" :key="v.id">
+                <tr v-for="v in pagedVideos" :key="v.id">
                   <td>
                     <input
                       v-if="editingVideoId === v.id"
@@ -512,6 +507,14 @@ async function handleDeleteCourse() {
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            v-if="course.videos?.length"
+            :page="videoPage"
+            :total-pages="videoTotalPages"
+            :total-items="videoTotalItems"
+            unit-label="讲"
+            @update:page="setVideoPage"
+          />
           <p v-else class="muted-text">当前课程暂未上传授课视频。</p>
         </section>
       </div>
@@ -580,7 +583,7 @@ async function handleDeleteCourse() {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="doc in courseDocuments" :key="doc.id">
+                <tr v-for="doc in pagedDocs" :key="doc.id">
                   <td><strong>{{ doc.title }}</strong></td>
                   <td>
                     <span class="badge">{{ formatFileFormat(doc.file_format) }}</span>
@@ -609,6 +612,14 @@ async function handleDeleteCourse() {
               </tbody>
             </table>
           </div>
+          <PaginationBar
+            v-if="courseDocuments.length"
+            :page="docPage"
+            :total-pages="docTotalPages"
+            :total-items="docTotalItems"
+            unit-label="份"
+            @update:page="setDocPage"
+          />
           <p v-else class="muted-text">当前课程暂未上传讲义资料。</p>
         </div>
       </section>
@@ -685,35 +696,6 @@ async function handleDeleteCourse() {
             <button type="button" class="btn btn-outline btn-sm" :disabled="savingCourse" @click="saveCourseMetadata('closed')">标记结课</button>
             <button type="button" class="btn btn-sm btn-danger" :disabled="savingCourse" @click="saveCourseMetadata('archived')">归档课程</button>
             <button type="button" class="btn btn-sm btn-danger" :disabled="savingCourse" @click="handleDeleteCourse">删除课程</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 弹窗 2：开设新课程 -->
-    <div v-if="showCreateCourseModal" class="modal-backdrop" @click.self="showCreateCourseModal = false">
-      <div class="popover-surface modal-wide" role="dialog" aria-modal="true" aria-label="开设新课程">
-        <div class="section-header">
-          <h3 class="section-title">开设新课程</h3>
-          <button type="button" class="btn btn-sm" @click="showCreateCourseModal = false">关闭</button>
-        </div>
-
-        <div class="form-col">
-          <input v-model="newCourse.title" class="input" placeholder="新课程名称" />
-          <input v-model="newCourse.subtitle" class="input" placeholder="副标题或适用年级专业" />
-          <input v-model="newCourse.category" list="teacher-cat-list" class="input" placeholder="学科分类" />
-          <textarea v-model="newCourse.description" class="textarea" rows="3" placeholder="课程简介与教学目标..."></textarea>
-          <div v-if="createCourseErrorTip" class="callout callout-danger" role="alert">
-            <span class="callout-icon" aria-hidden="true">!</span>
-            <span>{{ createCourseErrorTip }}</span>
-          </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end;">
-            <button type="button" class="btn btn-outline" :disabled="creatingCourse || !newCourse.title.trim()" @click="createCourse(false)">
-              创建并存为草稿
-            </button>
-            <button type="button" class="btn btn-primary" :disabled="creatingCourse || !newCourse.title.trim()" @click="createCourse(true)">
-              {{ creatingCourse ? '提交中...' : '创建课程并提交审核' }}
-            </button>
           </div>
         </div>
       </div>

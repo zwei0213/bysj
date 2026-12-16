@@ -42,5 +42,9 @@ async def stream_tutor_reply(body: TutorReplyDTO, request: Request):
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Request-ID": req_id},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Request-ID": req_id,
+        },
     )

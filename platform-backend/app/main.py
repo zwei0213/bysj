@@ -103,7 +103,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Smart Learning Platform Business Backend",
         version=settings.version,
-        description="工程团队商业交付版：智能学习平台业务服务、RBAC 权限、人工校准工作台与管理端六大治理域 API",
+        description="智能学习平台业务服务：课程管理、学习记录、RBAC 权限、人工校准工作台与管理端六大治理域 API",
         lifespan=lifespan,
     )
 

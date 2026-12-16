@@ -47,14 +47,13 @@ class VideoContextDTO(BaseModel):
 class TutorPolicyDTO(BaseModel):
     strict_course_only: bool = True
     allow_out_of_syllabus: bool = False
-    tone: str = "encouraging_academic"
+    tone: str = Field(default="encouraging_academic", min_length=1, max_length=200)
     forbidden_topics: list[str] = Field(default_factory=list)
 
 
 class TutorReplyDTO(BaseModel):
     course_id: str = Field(..., min_length=1)
     question: str = Field(..., min_length=1, max_length=2000)
-    quick_action: Literal["explain_simply", "give_example", "summarize_key_points"] | None = None
     video_context: VideoContextDTO | None = None
     conversation_history: list[dict[str, str]] = Field(default_factory=list)
     tutor_policy: TutorPolicyDTO = Field(default_factory=TutorPolicyDTO)
@@ -81,6 +80,7 @@ class LearnerProfileDTO(BaseModel):
     weak_knowledge_points: list[str] = Field(default_factory=list)
     recent_wrong_question_stems: list[str] = Field(default_factory=list)
     recent_asked_questions: list[str] = Field(default_factory=list)
+    watched_topics: list[str] = Field(default_factory=list)
     mastery_by_topic: dict[str, float] = Field(default_factory=dict)
 
 

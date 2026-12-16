@@ -2,6 +2,8 @@
 import { ref, computed, watch } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
 import { formatStatus } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   overview: { type: Object, required: true },
@@ -97,6 +99,22 @@ async function handleExport(type) {
     exporting.value = false
   }
 }
+
+const {
+  page: rankPage,
+  totalPages: rankTotalPages,
+  totalItems: rankTotalItems,
+  pagedItems: pagedRankings,
+  setPage: setRankPage,
+} = usePagination(() => sortedRankings.value, 8)
+const {
+  page: dropoutPage,
+  totalPages: dropoutTotalPages,
+  totalItems: dropoutTotalItems,
+  pagedItems: pagedDropoutStudents,
+  setPage: setDropoutPage,
+} = usePagination(() => dropoutStudents.value, 8)
+watch(sortMode, () => setRankPage(1))
 </script>
 
 <template>
@@ -138,7 +156,6 @@ async function handleExport(type) {
 
       <div class="sub-metrics">
         <span class="badge">智能助教服务：{{ formatStatus(overview.ai_service_health?.status || 'healthy') }}</span>
-        <span class="badge">算力估算费用（美元）：{{ overview.ai_usage_telemetry?.estimated_total_cost_usd ?? 0 }}</span>
         <span class="badge">待处理工单：{{ overview.platform_metrics.open_tickets ?? 0 }} 单</span>
         <span class="badge">待复核样本：{{ overview.platform_metrics.pending_quality_samples ?? 0 }} 条</span>
       </div>
@@ -226,8 +243,9 @@ async function handleExport(type) {
         </div>
       </div>
 
-      <div v-if="sortedRankings.length" class="table-scroll">
-        <table class="data-table">
+      <template v-if="sortedRankings.length">
+        <div class="table-scroll">
+          <table class="data-table">
             <thead>
               <tr>
                 <th>课程名称</th>
@@ -238,7 +256,7 @@ async function handleExport(type) {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="r in sortedRankings" :key="r.course_id">
+              <tr v-for="r in pagedRankings" :key="r.course_id">
                 <td><strong>{{ r.title }}</strong></td>
                 <td><span class="badge">{{ formatStatus(r.status) }}</span></td>
                 <td class="num-col"><strong>{{ r.enrolled_count }}</strong></td>
@@ -257,8 +275,16 @@ async function handleExport(type) {
                 </td>
               </tr>
             </tbody>
-          </table>
-        </div>
+            </table>
+          </div>
+          <PaginationBar
+            :page="rankPage"
+            :total-pages="rankTotalPages"
+            :total-items="rankTotalItems"
+            unit-label="门"
+            @update:page="setRankPage"
+          />
+        </template>
         <div v-else class="empty-state empty-state-compact">
           <div class="empty-state-title">当前暂无课程运行记录</div>
           <p class="empty-state-desc">课程上架并产生选课与学习行为后，将在此自动生成排行与预警统计。</p>
@@ -272,8 +298,9 @@ async function handleExport(type) {
 
       <div v-if="showDropoutList" class="card" style="margin-top: 12px;">
         <p v-if="loadingDropouts" class="muted-text">正在检索低进度学生名单...</p>
-        <div v-else-if="dropoutStudents.length" class="table-scroll">
-          <table class="data-table">
+        <template v-else-if="dropoutStudents.length">
+          <div class="table-scroll">
+            <table class="data-table">
             <thead>
               <tr>
                 <th>学生姓名 / 账号</th>
@@ -284,7 +311,7 @@ async function handleExport(type) {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="stu in dropoutStudents" :key="stu.enrollment_id">
+              <tr v-for="stu in pagedDropoutStudents" :key="stu.enrollment_id">
                 <td><strong>{{ stu.display_name }}</strong> <span class="label-text">({{ stu.username }})</span></td>
                 <td>{{ stu.course_title }}</td>
                 <td>{{ stu.class_name }}</td>
@@ -292,8 +319,16 @@ async function handleExport(type) {
                 <td>{{ stu.last_study_date || '暂无学习记录' }}</td>
               </tr>
             </tbody>
-          </table>
-        </div>
+            </table>
+          </div>
+          <PaginationBar
+            :page="dropoutPage"
+            :total-pages="dropoutTotalPages"
+            :total-items="dropoutTotalItems"
+            unit-label="人"
+            @update:page="setDropoutPage"
+          />
+        </template>
         <div v-else class="empty-state empty-state-compact">
           <div class="empty-state-title">暂无低进度弃学预警学生</div>
           <p class="empty-state-desc">当前所有在修学员进度均保持在 20% 及以上。</p>

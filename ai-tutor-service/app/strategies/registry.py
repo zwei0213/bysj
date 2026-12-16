@@ -1,7 +1,7 @@
 """
 策略注册与动态分发中心 (Strategy Registry)。
 - V1 阶段默认返回 `v1_default` 下的五个标准实现；
-- V2 演进时，开发同学只需在 `strategies/v2_*` 下新增实现类，并在此根据 `runtime_config.feature_flags`
+- V2 演进时，开发人员只需在 `strategies/v2_*` 下新增实现类，并在此根据 `runtime_config.feature_flags`
   （`enable_v2_harness` / `enable_v2_personalization` / `enable_v2_rsi`）切换返回实例，业务路由层零改动。
 """
 from app.services.telemetry_store import telemetry_store

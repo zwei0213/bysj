@@ -1,4 +1,4 @@
-"""Initial commercial platform schema and P1 incremental tables/columns.
+"""Initial platform database schema.
 
 Revision ID: 0001_initial_commercial_schema
 Revises: None

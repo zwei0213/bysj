@@ -135,7 +135,6 @@ def test_full_ai_capabilities_sqlite_persistence_and_ops_governance(tmp_path: Pa
             json={
                 "course_id": course_id,
                 "question": "缩放点积注意力为什么要除以根号 dk？",
-                "quick_action": "explain_simply",
                 "video_context": {"video_id": "vid_01", "chapter_title": "缩放点积注意力", "timestamp_sec": 125},
             },
         )
@@ -561,3 +560,280 @@ def test_llm_complete_json_uses_extended_timeout_without_retry(monkeypatch):
         assert seen_calls[0]["num_retries"] == 0
     finally:
         settings.ai_provider, settings.openai_api_key, settings.llm_timeout_seconds = old_vals
+
+
+def test_rag_deduplicates_citations_from_same_source():
+    from app.strategies.v1_default.rag_engine import V1CourseRagEngine
+
+    engine = V1CourseRagEngine()
+    hits = [
+        {
+            "chunk_id": "doc1#0",
+            "source_type": "document",
+            "source_id": "doc_1",
+            "title": "第一章讲义",
+            "snippet": "第一段内容",
+            "score": 0.91,
+        },
+        {
+            "chunk_id": "doc1#1",
+            "source_type": "document",
+            "source_id": "doc_1",
+            "title": "第一章讲义",
+            "snippet": "第二段内容",
+            "score": 0.85,
+        },
+        {
+            "chunk_id": "vid1#0",
+            "source_type": "video_transcript",
+            "source_id": "vid_1_ch1",
+            "title": "第一讲 - 注意力",
+            "snippet": "视频切片A",
+            "video_id": "vid_1",
+            "chapter_id": "ch_1",
+            "timestamp_sec": 120,
+            "score": 0.82,
+        },
+        {
+            "chunk_id": "vid1#1",
+            "source_type": "video_transcript",
+            "source_id": "vid_1_ch1",
+            "title": "第一讲 - 注意力",
+            "snippet": "视频切片B",
+            "video_id": "vid_1",
+            "chapter_id": "ch_1",
+            "timestamp_sec": 120,
+            "score": 0.78,
+        },
+        {
+            "chunk_id": "vid1#2",
+            "source_type": "video_transcript",
+            "source_id": "vid_1_ch2",
+            "title": "第一讲 - 多头注意力",
+            "snippet": "不同时间段切片",
+            "video_id": "vid_1",
+            "chapter_id": "ch_2",
+            "timestamp_sec": 240,
+            "score": 0.74,
+        },
+    ]
+    prepared = engine._prepare_rag_prompts(
+        question="注意力机制原理是什么？",
+        tone="encouraging_academic",
+        history_block="",
+        hits=hits,
+        top_score=0.91,
+        threshold=0.28,
+        corrected_refs=[],
+    )
+    assert "第二段内容" in prepared["usr_prompt"]
+    assert len(prepared["citations"]) == 3
+    assert [c["snippet"] for c in prepared["citations"]] == ["第一段内容", "视频切片A", "不同时间段切片"]
+
+
+def test_personalized_quiz_requires_learning_history_without_fallback(tmp_path: Path):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ai-tutor-service"))
+    from fastapi.testclient import TestClient
+    from app.core.config import settings
+    from app.main import app as ai_app
+
+    old_dir, old_provider = settings.data_dir, settings.ai_provider
+    settings.data_dir = str(tmp_path)
+    settings.ai_provider = "local"
+    try:
+        with TestClient(ai_app) as client:
+            res_empty = client.post(
+                "/v1/assessments/generations",
+                headers={"X-Service-Key": settings.ai_service_key},
+                json={"course_id": "crs_empty", "mode": "personalized_diagnostic", "scope": {"count": 3}, "learner_profile": {}},
+            )
+            assert res_empty.status_code == 400
+            assert res_empty.json()["error"]["message"] == "请进行课程学习"
+    finally:
+        settings.data_dir, settings.ai_provider = old_dir, old_provider
+
+
+def test_rag_chained_followup_keeps_topic_anchor(monkeypatch):
+    import asyncio
+    from app.strategies.v1_default import rag_engine as mod
+
+    seen_queries: list[str] = []
+
+    async def fake_search_async(course_id, query, top_k=3, chapter_id=None, video_id=None):
+        seen_queries.append(query)
+        return []
+
+    monkeypatch.setattr(mod.knowledge_store, "search_async", fake_search_async)
+    engine = mod.V1CourseRagEngine()
+    history = [
+        {"role": "user", "content": "什么是 PagedAttention 的显存分页机制？"},
+        {"role": "assistant", "content": "它把 KV Cache 切分成固定大小物理块并按页表映射。"},
+        {"role": "user", "content": "用更通俗的方式讲一遍"},
+        {"role": "assistant", "content": "就像租房按小单间切块分配，不用整套连续大房子。"},
+    ]
+    asyncio.run(
+        engine._retrieve_context_hits(
+            course_id="crs_test",
+            question="举个例子",
+            history_turns=history,
+            video_ctx=None,
+        )
+    )
+    assert len(seen_queries) == 2
+    assert "PagedAttention" in seen_queries[0]
+    assert "举个例子" in seen_queries[0]
+    assert "PagedAttention" in seen_queries[1]
+
+
+def test_recommender_matches_spoken_questions_via_lexical_and_dense_similarity(monkeypatch):
+    import asyncio
+    from app.strategies.v1_default import recommender as mod
+
+    rec = mod.V1RuleSimilarityRecommender()
+    candidates = [
+        {
+            "item_id": "ch_unrelated",
+            "item_type": "chapter",
+            "course_id": "crs_1",
+            "title": "第 1 讲：并发数据加载器设计",
+            "summary": "多线程异步队列预处理输入样本",
+            "knowledge_points": ["DataLoader", "流水线并发"],
+        },
+        {
+            "item_id": "ch_paged",
+            "item_type": "chapter",
+            "course_id": "crs_1",
+            "title": "第 2 讲：KV Cache 推理显存优化",
+            "summary": "剖析自回归解码中的显存碎片成因与 PagedAttention 分页机制",
+            "knowledge_points": ["KV Cache", "PagedAttention"],
+        },
+    ]
+
+    # 1. 无向量 API 配置时：通过中英文分词余弦相似度准确识别整句口语提问对应的章节
+    monkeypatch.setattr(mod.embedding_client, "_resolve_litellm_embedding_kwargs", lambda: None)
+    res_lex = asyncio.run(
+        rec.recommend(
+            {
+                "course_id": "crs_1",
+                "candidate_items": candidates,
+                "learner_history": {
+                    "completed_item_ids": [],
+                    "weak_knowledge_points": [],
+                    "recent_asked_topics": ["老师，能详细解释一下为什么显存碎片要用分页缓存解决吗？"],
+                },
+                "top_k": 2,
+            }
+        )
+    )
+    assert res_lex["items"][0]["chapter_id"] if res_lex["items"][0].get("chapter_id") else res_lex["items"][0]["item_id"] == "ch_paged"
+    assert res_lex["items"][0]["item_id"] == "ch_paged"
+    assert res_lex["items"][0]["priority_tag"] == "疑问延伸"
+    assert res_lex["items"][0]["score"] > res_lex["items"][1]["score"]
+
+    # 2. 配置了向量嵌入时：即使完全同义改写（零重叠词），也可通过稠密向量余弦相似度命中
+    monkeypatch.setattr(mod.embedding_client, "_resolve_litellm_embedding_kwargs", lambda: {"model": "text-embedding-v4"})
+
+    async def fake_embed(texts):
+        vecs = []
+        for t in texts:
+            if "显卡空间不够用" in t or "PagedAttention" in t:
+                vecs.append([0.98, 0.12])
+            else:
+                vecs.append([0.05, 0.99])
+        return vecs, False
+
+    monkeypatch.setattr(mod.embedding_client, "embed_texts_with_status_async", fake_embed)
+    res_dense = asyncio.run(
+        rec.recommend(
+            {
+                "course_id": "crs_1",
+                "candidate_items": candidates,
+                "learner_history": {
+                    "completed_item_ids": [],
+                    "weak_knowledge_points": [],
+                    "recent_asked_topics": ["显卡空间不够用怎么解决？"],
+                },
+                "top_k": 2,
+            }
+        )
+    )
+    assert res_dense["items"][0]["item_id"] == "ch_paged"
+    assert res_dense["items"][0]["priority_tag"] == "疑问延伸"
+    assert res_dense["items"][0]["score"] > res_dense["items"][1]["score"]
+
+
+def test_question_clusterer_strips_meta_wrappers_and_merges_followups(monkeypatch):
+    import asyncio
+    from app.strategies.v1_default import question_clusterer as mod
+
+    clusterer = mod.V1QuestionHotspotClusterer()
+    monkeypatch.setattr(mod.llm_client, "_resolve_litellm_params", lambda: None)
+
+    res = asyncio.run(
+        clusterer.cluster_questions(
+            {
+                "course_id": "crs_tcm",
+                "known_knowledge_points": ["绪论与中医学定义", "文化背景与中医学习难点"],
+                "questions": [
+                    {
+                        "question": "我在阅读「道与理：中医论道之学的思维特征」时有个问题：中医学发祥于",
+                        "context_question": "",
+                        "chapter_title": "绪论与中医学定义",
+                        "confidence": 0.98,
+                    },
+                    {
+                        "question": "请提炼刚才回答的核心要点",
+                        "context_question": "我在阅读「道与理：中医论道之学的思维特征」时有个问题：中医学发祥于",
+                        "chapter_title": "绪论与中医学定义",
+                        "confidence": 0.98,
+                    },
+                    {
+                        "question": "请针对刚才的知识点举一个具体例子",
+                        "context_question": "我在阅读「道与理：中医论道之学的思维特征」时有个问题：中医学发祥于",
+                        "chapter_title": "绪论与中医学定义",
+                        "confidence": 0.98,
+                    },
+                    {
+                        "question": "中医学习难点",
+                        "context_question": "",
+                        "chapter_title": "文化背景与中医学习难点",
+                        "confidence": 0.98,
+                    },
+                    {
+                        "question": "用更通俗的方式讲一遍",
+                        "context_question": "中医学习难点",
+                        "chapter_title": "文化背景与中医学习难点",
+                        "confidence": 0.98,
+                    },
+                ],
+            }
+        )
+    )
+    labels = [c["topic_label"] for c in res["clusters"]]
+    for bad in ("我在阅读", "请提炼", "请针对", "用更通俗", "举个例子"):
+        assert all(bad not in lb for lb in labels), f"unexpected noise label in {labels}"
+    assert len(labels) == 2
+    counts = sorted(c["question_count"] for c in res["clusters"])
+    assert counts == [2, 3]
+
+
+def test_custom_tutor_tone_passed_into_rag_prompt():
+    from app.strategies.v1_default.rag_engine import _resolve_tone_instruction, V1CourseRagEngine
+
+    custom_tone = "幽默通俗、善用生活类比、分点精炼作答"
+    assert _resolve_tone_instruction(custom_tone) == custom_tone
+    assert "苏格拉底" in _resolve_tone_instruction("socratic")
+
+    engine = V1CourseRagEngine()
+    prepared = engine._prepare_rag_prompts(
+        question="什么是梯度下降？",
+        tone=_resolve_tone_instruction(custom_tone),
+        history_block="",
+        hits=[{"chunk_id": "c1", "source_type": "document", "source_id": "d1", "title": "讲义", "snippet": "梯度下降沿负梯度方向迭代更新参数", "score": 0.9}],
+        top_score=0.9,
+        threshold=0.28,
+        corrected_refs=[],
+    )
+    assert custom_tone in prepared["sys_prompt"]

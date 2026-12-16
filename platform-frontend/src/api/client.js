@@ -1,5 +1,5 @@
 /**
- * 生产级统一 HTTP 客户端：
+ * 统一 HTTP 客户端：
  * 1. 自动注入 Bearer Access Token 与 X-Request-ID 全链路追踪头；
  * 2. Access Token 过期 (401) 时自动使用 Refresh Token 无感续期重试；
  * 3. 提供支持 POST/PUT 与 FormData/二进制分片的带进度上传器，以及带鉴权的二进制文件下载器。
@@ -139,7 +139,7 @@ export async function apiRequest(
 }
 
 /**
- * 生产级 SSE 流式请求客户端（支持 Bearer Token、401 自动无感续期与逐事件回调）。
+ * SSE 流式请求客户端（支持 Bearer Token、401 自动无感续期与逐事件回调）。
  */
 export async function apiStreamRequest(
   path,

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { studentApi } from '../api/modules/student'
 import { formatQuestionType, formatDifficulty, formatQuizTitle } from '../utils/labels'
 
@@ -9,10 +9,43 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'submitted', 'jump-chapter'])
 
-const selectedAnswers = reactive({})
+const selectedAnswers = reactive({ ...(props.session?.user_answers || {}) })
 const submitting = ref(false)
 const errorTip = ref('')
-const result = ref(null)
+const result = ref(
+  props.session?.status === 'submitted'
+    ? {
+        score: props.session.score ?? 0,
+        total_score: props.session.total_score ?? 100,
+        details: props.session.details || [],
+      }
+    : null
+)
+const remainingSec = ref(
+  props.session?.remaining_seconds !== null && props.session?.remaining_seconds !== undefined
+    ? Math.max(0, Number(props.session.remaining_seconds))
+    : null
+)
+let countdownTimer = null
+
+const countdownText = computed(() => {
+  if (remainingSec.value === null) return ''
+  const total = Math.max(0, remainingSec.value)
+  const hrs = Math.floor(total / 3600)
+  const mins = Math.floor((total % 3600) / 60)
+  const secs = total % 60
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+})
+
+function stopCountdown() {
+  if (countdownTimer) {
+    clearInterval(countdownTimer)
+    countdownTimer = null
+  }
+}
 
 function requestClose() {
   if (submitting.value) return
@@ -25,9 +58,29 @@ function onKeydown(e) {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
+  if (remainingSec.value !== null) {
+    if (remainingSec.value <= 0) {
+      submitPaper()
+    } else {
+      countdownTimer = setInterval(() => {
+        if (result.value) {
+          stopCountdown()
+          return
+        }
+        if (remainingSec.value > 0) {
+          remainingSec.value -= 1
+        }
+        if (remainingSec.value <= 0) {
+          stopCountdown()
+          submitPaper()
+        }
+      }, 1000)
+    }
+  }
 })
 
 onUnmounted(() => {
+  stopCountdown()
   window.removeEventListener('keydown', onKeydown)
 })
 
@@ -48,6 +101,7 @@ async function submitPaper() {
   try {
     const res = await studentApi.submitQuizAnswers(props.session.session_id, selectedAnswers)
     result.value = res
+    stopCountdown()
     emit('submitted', res)
   } catch (err) {
     errorTip.value = err.message || '试卷提交失败'
@@ -67,6 +121,14 @@ async function submitPaper() {
           <div class="label-text">共 {{ session.questions?.length || 0 }} 题</div>
         </div>
         <div class="quiz-head-right">
+          <span
+            v-if="remainingSec !== null && !result"
+            class="badge"
+            :class="remainingSec <= 60 ? 'badge-danger' : 'badge-warning'"
+            style="font-family: var(--font-mono); margin-right: 8px;"
+          >
+            剩余 {{ countdownText }}
+          </span>
           <button type="button" class="btn btn-sm" :disabled="submitting" @click="requestClose">关闭</button>
         </div>
       </div>

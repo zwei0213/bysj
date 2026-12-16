@@ -1,6 +1,6 @@
 # 智能学习平台 (v1.0) —— 全功能技术实现拆解文档
 
-本文档逐一列出《智能学习网站项目 —— 技术与合作方案 (v1.0)》中**契约层、高校 AI 团队服务、学生端、教师端、管理员六大治理域**每一个具体功能背后所采用的技术方案、核心算法/数据结构以及对应源码位置，便于技术评审、答辩汇报与后续二次开发。
+本文档按模块列出平台**契约层、AI 助教服务、学生端、教师端、管理员六大治理域**各功能背后的技术方案、核心算法/数据结构以及对应源码位置，便于技术评审与后续二次开发。
 
 ---
 
@@ -8,16 +8,16 @@
 
 | 分层 | 核心技术选型 | 选型工程考量 |
 | :--- | :--- | :--- |
-| **展现层 (`platform-frontend`)** | **Vue 3.5 (`<script setup>` Composition API)** + **Vite 5** + **Pinia** + **Vue Router 4** + **原生 CSS Design Tokens** | 零重型 UI 库历史包袱，单文件组件职责清晰，构建产物体积小（核心包 gzip ~44KB），人类开发者极易上手修改样式与交互 |
-| **业务层 (`platform-backend`)** | **Python 3.12** + **FastAPI** + **SQLAlchemy 2.0 (Typed ORM)** + **Pydantic v2** + **SQLite（默认零配置）/ PostgreSQL（生产就绪）** | 强类型 DTO 校验、清晰四层架构（`api -> services -> clients -> models`），一条环境变量 `DATABASE_URL` 即可平滑切换生产级关系库 |
+| **展现层 (`platform-frontend`)** | **Vue 3 (`<script setup>` Composition API)** + **Vite 5** + **Pinia** + **Vue Router 4** + **原生 CSS Design Tokens** | 无重型 UI 库依赖，单文件组件职责清晰，构建产物体积小，便于维护样式与交互 |
+| **业务层 (`platform-backend`)** | **Python 3.12** + **FastAPI** + **SQLAlchemy 2.0 (Typed ORM)** + **Pydantic v2** + **SQLite / PostgreSQL** | 强类型 DTO 校验、四层架构（`api -> services -> clients -> models`），通过 `DATABASE_URL` 切换关系数据库 |
 | **契约层 (`contracts`)** | **OpenAPI 3.1.0 (YAML)** + **Python 标准库 `http.server` 零依赖 Mock Server** | 双方唯一耦合边界；即使未安装任何第三方包也能秒级拉起契约 Mock 供前端与业务后端联调 |
 | **AI 能力层 (`ai-tutor-service`)** | **FastAPI** + **`typing.Protocol` 策略模式** + **中英文混合 TF-IDF/Bigram 检索引擎** + **`httpx` 多模型异步适配器（Local / OpenAI 兼容 / Gemini）** | 严格无业务状态；默认内置确定性本地混合引擎（无需外部 Key 即可离线跑通全流程），同时支持一行配置热切换云端大模型或挂载 V2 模块 |
 | **安全与可观测** | **PBKDF2-HMAC-SHA256 密码哈希** + **HS256 JWT + RBAC** + **双密钥常量时间校验 (`X-Service-Key` / `X-Ops-Key`)** + **Webhook HMAC-SHA256 验签** + **`X-Request-ID` 全链路追踪** | 零平台编译依赖，完整覆盖端到端认证、跨服务双平面鉴权与异步回调防伪造/防重放 |
-| **质量与交付** | **Pytest** + **`httpx.ASGITransport` 双服务真实协议联调** + **Docker 多阶段构建** + **Nginx 1.27** + **Docker Compose** | 单条命令即可在内存完成跨服务全链路回归验证，容器镜像开箱即交付 |
+| **质量与部署** | **Pytest** + **`httpx.ASGITransport` 双服务协议联调** + **Docker 多阶段构建** + **Nginx 1.27** + **Docker Compose** | 单条命令即可在内存完成跨服务全链路回归验证，容器镜像支持直接编排部署 |
 
 ---
 
-## 二、契约层与跨团队解耦机制所用技术
+## 二、契约层与跨服务解耦机制所用技术
 
 | 解耦机制 / 功能点 | 所用具体技术与实现方式 | 关键源码位置 |
 | :--- | :--- | :--- |
@@ -32,7 +32,7 @@
 
 ---
 
-## 三、高校 AI 团队模块（`ai-tutor-service`）逐项功能技术拆解
+## 三、AI 助教服务（`ai-tutor-service`）逐项功能技术拆解
 
 | 需求编号与功能名称 | 核心实现技术与算法细节 | 关键源码位置 |
 | :--- | :--- | :--- |
@@ -48,11 +48,11 @@
 
 ---
 
-## 四、工程团队学生端逐项功能技术拆解
+## 四、学生端逐项功能技术拆解
 
 | 功能模块 | 前端实现技术 (`platform-frontend`) | 后端实现技术 (`platform-backend`) | 关键源码位置 |
 | :--- | :--- | :--- | :--- |
-| **1：多角色登录与 RBAC 访问控制** | Pinia `useAuthStore` 管理响应式登录态并同步 `localStorage`；Vue Router `router.beforeEach` 校验路由 `meta.roles`；顶栏内置三角色一键切换器方便演示验收 | `hashlib.pbkdf2_hmac('sha256', ..., 100_000)` 加盐哈希存储密码；标准 `HS256 JWT` 令牌签发与验签；FastAPI `require_roles` 依赖守卫 | [security.py](../platform-backend/app/core/security.py)、[auth.js](../platform-frontend/src/stores/auth.js) |
+| **1：多角色登录与 RBAC 访问控制** | Pinia `useAuthStore` 管理响应式登录态并同步 `localStorage`；Vue Router `router.beforeEach` 校验路由 `meta.roles` | `pwdlib` (Argon2id) 与存量 `pbkdf2$` 加盐哈希校验密码；`HS256 JWT` 令牌签发与验签；FastAPI `require_roles` 依赖守卫 | [security.py](../platform-backend/app/core/security.py)、[auth.js](../platform-frontend/src/stores/auth.js) |
 | **3a：视频播放 + 章节提纲联动跳转** | 原生 `<video>` 与模拟授课画布双模式兼容；通过 `computed` 实时计算 `currentSec` 命中的活跃章节高亮；自定义带蓝色章节锚点刻度的进度条，通过 `defineExpose({ seekTo })` 暴露秒级跳转接口 | 查询 `VideoResource` 关联的 `published_version_id` 对应 `OutlineVersion` JSON；对学生角色严格校验 `outline_status == "published"`，未发布返回 `403` | [VideoChapterPlayer.vue](../platform-frontend/src/components/VideoChapterPlayer.vue)、[student_service.py](../platform-backend/app/services/student_service.py) |
 | **视频完整文字稿搜索与点击跳秒** | 基于 Vue `computed` 对 `transcript_segments` 做毫秒级本地关键词实时过滤，当前播放秒数所在句子自动高亮，点击任意句子调用 `seekTo(seg.start_sec)` | 复用 AI 章节化流水线产出的秒级对齐 `transcript_json` 字段随播放接口一次性下发 | [VideoChapterPlayer.vue](../platform-frontend/src/components/VideoChapterPlayer.vue) |
 | **时间戳笔记与重点书签** | 输入笔记自动捕获播放器当前 `currentSec`，支持勾选“重点书签”星标徽章，点击笔记时间标签一键跳回对应视频位置 | SQLAlchemy `VideoNote` 实体持久化（按 `timestamp_sec` 升序索引查询），支持增删与按课程/视频过滤 | [student.py](../platform-backend/app/api/v1/student.py) |
@@ -63,7 +63,7 @@
 
 ---
 
-## 五、工程团队教师端逐项功能技术拆解
+## 五、教师端逐项功能技术拆解
 
 | 功能模块 | 所用具体技术与实现方式 | 关键源码位置 |
 | :--- | :--- | :--- |
@@ -76,7 +76,7 @@
 
 ---
 
-## 六、工程团队管理端（六大治理域）逐项功能技术拆解
+## 六、管理端（六大治理域）逐项功能技术拆解
 
 | 管理域 | 所用具体技术与实现方式 | 关键源码位置 |
 | :--- | :--- | :--- |
@@ -94,4 +94,4 @@
 1. **进程内零端口双服务真实 HTTP 契约联调 (`tests/test_platform_e2e.py`)**：
    - 利用 `httpx.ASGITransport(app=ai_app)` 将业务后端的 `AiServiceClient` 直接桥接到真实的 `ai-tutor-service` FastAPI 实例，在单个测试进程内完整走通 HTTP 序列化、双密钥校验、HMAC Webhook 签名验签与 SQLite 事务隔离，3 秒内即可验证全套跨团队业务流。
 2. **多阶段容器化编排 (`docker-compose.yml`)**：
-   - 后端与 AI 服务基于 `python:3.12-slim` 构建独立镜像；前端采用 `node:22-alpine` 编译静态产物后交由 `nginx:1.27-alpine` 托管并通过反向代理转发 `/api/` 请求，完美契合方案文档中“技术团队独立推送镜像、工程团队一键滚动更新”的交付模式。
+   - 后端与 AI 服务基于 `python:3.12-slim` 构建独立镜像；前端采用 `node:22-alpine` 编译静态产物后交由 `nginx:1.27-alpine` 托管并通过反向代理转发 `/api/` 请求，支持独立构建与滚动更新。

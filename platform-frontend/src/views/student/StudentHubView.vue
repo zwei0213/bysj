@@ -3,6 +3,8 @@ import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { formatSeconds } from '../../api/client'
 import { studentApi } from '../../api/modules/student'
+import PaginationBar from '../../components/PaginationBar.vue'
+import { usePagination } from '../../composables/usePagination'
 import { formatQuizTitle, formatLocalDateTime } from '../../utils/labels'
 
 const router = useRouter()
@@ -11,6 +13,20 @@ const loading = ref(true)
 const errorMsg = ref('')
 const hoveredCurveIdx = ref(-1)
 const showScoreTable = ref(false)
+const {
+  page: enrolledPage,
+  totalPages: enrolledTotalPages,
+  totalItems: enrolledTotalItems,
+  pagedItems: pagedEnrolledCourses,
+  setPage: setEnrolledPage,
+} = usePagination(() => dashboard.value?.enrolled_courses || [], 6)
+const {
+  page: curvePage,
+  totalPages: curveTotalPages,
+  totalItems: curveTotalItems,
+  pagedItems: pagedQuizCurve,
+  setPage: setCurvePage,
+} = usePagination(() => dashboard.value?.quiz_score_curve || [], 8)
 
 // 原生 SVG 测验成绩趋势图坐标计算 (640 x 180 画布)
 const svgChart = computed(() => {
@@ -167,29 +183,38 @@ onMounted(loadAll)
           </button>
         </div>
 
-        <div v-if="dashboard.enrolled_courses?.length" class="enrolled-grid">
-          <div v-for="(ec, idx) in dashboard.enrolled_courses" :key="ec.course_id" class="card enrolled-card">
-            <div class="enrolled-head">
-              <div>
-                <div class="enrolled-title">{{ ec.title }}</div>
-                <span v-if="ec.category" class="badge badge-link" style="margin-top: 8px;">{{ ec.category }}</span>
+        <div v-if="dashboard.enrolled_courses?.length">
+          <div class="enrolled-grid">
+            <div v-for="(ec, idx) in pagedEnrolledCourses" :key="ec.course_id" class="card enrolled-card">
+              <div class="enrolled-head">
+                <div>
+                  <div class="enrolled-title">{{ ec.title }}</div>
+                  <span v-if="ec.category" class="badge badge-link" style="margin-top: 8px;">{{ ec.category }}</span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :class="idx === 0 && enrolledPage === 1 ? 'btn-primary' : 'btn-outline'"
+                  @click="router.push(`/student/courses/${ec.course_id}`)"
+                >
+                  继续学习 →
+                </button>
               </div>
-              <button
-                type="button"
-                class="btn btn-sm"
-                :class="idx === 0 ? 'btn-primary' : 'btn-outline'"
-                @click="router.push(`/student/courses/${ec.course_id}`)"
-              >
-                继续学习 →
-              </button>
-            </div>
-            <div class="enrolled-progress-row">
-              <div class="ink-meter" style="flex: 1;">
-                <div class="ink-meter-fill" :style="{ width: `${Math.min(100, Math.max(0, Number(ec.progress_pct || 0)))}%` }"></div>
+              <div class="enrolled-progress-row">
+                <div class="ink-meter" style="flex: 1;">
+                  <div class="ink-meter-fill" :style="{ width: `${Math.min(100, Math.max(0, Number(ec.progress_pct || 0)))}%` }"></div>
+                </div>
+                <span class="pct-text">{{ Math.round(Number(ec.progress_pct || 0)) }}%</span>
               </div>
-              <span class="pct-text">{{ Math.round(Number(ec.progress_pct || 0)) }}%</span>
             </div>
           </div>
+          <PaginationBar
+            :page="enrolledPage"
+            :total-pages="enrolledTotalPages"
+            :total-items="enrolledTotalItems"
+            unit-label="门"
+            @update:page="setEnrolledPage"
+          />
         </div>
 
         <div v-else class="empty-state">
@@ -338,30 +363,39 @@ onMounted(loadAll)
           </svg>
         </div>
 
-        <div v-if="showScoreTable" class="table-scroll" style="margin-top: 12px;">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>测验场次</th>
-                <th>交卷时间</th>
-                <th class="num-col">得分</th>
-                <th>掌握度示意</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="s in dashboard.quiz_score_curve" :key="s.session_id">
-                <td>{{ formatQuizTitle(s.title) }}</td>
-                <td class="label-text">{{ s.submitted_at ? formatLocalDateTime(s.submitted_at) : '—' }}</td>
-                <td class="num-col"><strong>{{ s.score }}</strong> 分</td>
-                <td style="width: 160px;">
-                  <div class="ink-meter">
-                    <div class="ink-meter-fill" :style="{ width: `${Math.max(4, s.score)}%` }"></div>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <template v-if="showScoreTable">
+          <div class="table-scroll" style="margin-top: 12px;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>测验场次</th>
+                  <th>交卷时间</th>
+                  <th class="num-col">得分</th>
+                  <th>掌握度示意</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="s in pagedQuizCurve" :key="s.session_id">
+                  <td>{{ formatQuizTitle(s.title) }}</td>
+                  <td class="label-text">{{ s.submitted_at ? formatLocalDateTime(s.submitted_at) : '—' }}</td>
+                  <td class="num-col"><strong>{{ s.score }}</strong> 分</td>
+                  <td style="width: 160px;">
+                    <div class="ink-meter">
+                      <div class="ink-meter-fill" :style="{ width: `${Math.max(4, s.score)}%` }"></div>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <PaginationBar
+            :page="curvePage"
+            :total-pages="curveTotalPages"
+            :total-items="curveTotalItems"
+            unit-label="场"
+            @update:page="setCurvePage"
+          />
+        </template>
       </section>
     </template>
   </article>

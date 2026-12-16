@@ -1,5 +1,6 @@
 """学生测验评估域：随堂自测/错题重练/诊断练习、判分、错题本与仪表盘推荐。"""
 
+from datetime import datetime, timezone
 import logging
 import threading
 from typing import Any
@@ -9,11 +10,11 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import CourseStatus, OutlineStatus, QuestionReviewStatus, QuizSessionStatus, QuizSessionType, UserRole
+from app.core.enums import CourseStatus, ExamPaperStatus, OutlineStatus, QuizSessionStatus, QuizSessionType, UserRole
 from app.core.errors import PlatformError, utc_now_iso
-from app.models.entities import Course, Enrollment, LearningEvent, OutlineVersion, QuestionBankItem, QuizSession, TutorMessage, User, VideoResource, WrongQuestionRecord
+from app.models.entities import ClassGroup, Course, CourseDocument, CourseExam, Enrollment, LearningEvent, OutlineVersion, QuizSession, TutorMessage, User, VideoResource, WrongQuestionRecord
 
-from app.services.student.study import ensure_course_learning_access, touch_user_study_streak
+from app.services.student.study import ensure_course_learning_access, parse_flexible_datetime, touch_user_study_streak
 
 logger = logging.getLogger(__name__)
 
@@ -49,9 +50,14 @@ def _resolve_chapter_context(
     *,
     video_id: str | None = None,
     chapter_id: str | None = None,
-) -> tuple[str, str | None, set[str], str, str]:
-    """返回 (章节标题, 所属 video_id, 同视频章节 ID 集合, 视频标题, 简要上下文)。"""
-    videos = db.scalars(select(VideoResource).where(VideoResource.course_id == course_id)).all()
+) -> tuple[str, str | None, list[str], list[dict[str, str]], list[str], str, str]:
+    """返回 (章节标题, 所属 video_id, 章节 ID 列表, 章节描述列表, 目标知识点列表, 视频标题, 简要上下文)。"""
+    videos = db.scalars(
+        select(VideoResource).where(
+            VideoResource.course_id == course_id,
+            VideoResource.is_hidden.is_(False),
+        )
+    ).all()
     vid_map = {v.id: v for v in videos}
     ver_ids = [v.published_version_id for v in videos if v.published_version_id]
     ver_by_vid: dict[str, OutlineVersion] = {}
@@ -60,12 +66,14 @@ def _resolve_chapter_context(
             ver_by_vid[ver.video_id] = ver
 
     matched_title = ""
+    matched_ch: dict[str, Any] | None = None
     resolved_vid = video_id if (video_id and video_id in vid_map) else None
     if chapter_id and not resolved_vid:
         for vid, ver in ver_by_vid.items():
             for ch in ver.chapters_json or []:
                 if ch.get("chapter_id") == chapter_id:
                     resolved_vid = vid
+                    matched_ch = ch
                     matched_title = str(ch.get("title") or "").strip()
                     break
             if resolved_vid:
@@ -73,31 +81,216 @@ def _resolve_chapter_context(
     elif chapter_id and resolved_vid and resolved_vid in ver_by_vid:
         for ch in ver_by_vid[resolved_vid].chapters_json or []:
             if ch.get("chapter_id") == chapter_id:
+                matched_ch = ch
                 matched_title = str(ch.get("title") or "").strip()
                 break
 
-    vid_chapter_ids: set[str] = set()
+    chapter_ids: list[str] = []
+    chapter_pairs: list[dict[str, str]] = []
+    knowledge_points: list[str] = []
+
+    def _add_kp(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s not in knowledge_points:
+            knowledge_points.append(s)
+
     video_title = ""
     ref_context = ""
     if resolved_vid and resolved_vid in vid_map:
         video_obj = vid_map[resolved_vid]
         video_title = video_obj.title
         parts: list[str] = []
-        if resolved_vid in ver_by_vid:
-            for ch in ver_by_vid[resolved_vid].chapters_json or []:
-                cid = ch.get("chapter_id")
+        chapters = list(ver_by_vid[resolved_vid].chapters_json or []) if resolved_vid in ver_by_vid else []
+
+        if chapter_id and matched_ch is not None:
+            chapter_ids = [str(chapter_id)]
+            if matched_title:
+                chapter_pairs = [{"chapter_id": str(chapter_id), "title": matched_title}]
+            for kp in matched_ch.get("knowledge_points") or []:
+                _add_kp(kp)
+            _add_kp(matched_title)
+            cs = str(matched_ch.get("summary") or "").strip()
+            if matched_title or cs:
+                parts.append(f"{matched_title}：{cs}".strip("："))
+        else:
+            if chapter_id:
+                chapter_ids = [str(chapter_id)]
+            for ch in chapters[:6]:
+                cid = str(ch.get("chapter_id") or "").strip()
+                ct = str(ch.get("title") or "").strip()
+                cs = str(ch.get("summary") or "").strip()
                 if cid:
-                    vid_chapter_ids.add(str(cid))
-                if not chapter_id or cid == chapter_id:
-                    ct = str(ch.get("title") or "").strip()
-                    cs = str(ch.get("summary") or "").strip()
-                    if ct or cs:
-                        parts.append(f"{ct}：{cs}".strip("："))
-        segs = [str(s.get("text") or "").strip() for s in (video_obj.transcript_json or []) if str(s.get("text") or "").strip()]
-        if segs:
-            parts.append("\n".join(segs[:16]))
-        ref_context = "\n\n".join(parts)[:1500]
-    return matched_title, resolved_vid, vid_chapter_ids, video_title, ref_context
+                    if not chapter_id:
+                        chapter_ids.append(cid)
+                    if ct:
+                        chapter_pairs.append({"chapter_id": cid, "title": ct})
+                for kp in ch.get("knowledge_points") or []:
+                    _add_kp(kp)
+                _add_kp(ct)
+                if ct or cs:
+                    parts.append(f"{ct}：{cs}".strip("："))
+
+        raw_segs = list(video_obj.transcript_json or [])
+        filtered_segs: list[str] = []
+        if matched_ch is not None:
+            ch_start = int(matched_ch.get("start_sec") or 0)
+            ch_end = int(matched_ch.get("end_sec") or 0)
+            if ch_end > ch_start:
+                for seg in raw_segs:
+                    txt = str(seg.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    s_start = int(seg.get("start_sec") or 0)
+                    s_end = int(seg.get("end_sec") or s_start)
+                    if s_end >= ch_start and s_start <= ch_end:
+                        filtered_segs.append(txt)
+        if not filtered_segs:
+            filtered_segs = [str(s.get("text") or "").strip() for s in raw_segs if str(s.get("text") or "").strip()][:20]
+        if filtered_segs:
+            parts.append("\n".join(filtered_segs[:20]))
+        ref_context = "\n\n".join(parts)[:1800]
+        if not knowledge_points and video_title:
+            _add_kp(video_title)
+    elif chapter_id:
+        chapter_ids = [str(chapter_id)]
+
+    if not resolved_vid and not chapter_id:
+        docs = db.scalars(select(CourseDocument).where(CourseDocument.course_id == course_id)).all()
+        doc_parts: list[str] = []
+        for d in docs[:6]:
+            if d.title:
+                _add_kp(d.title)
+            body = str(d.content_text or "").strip()
+            if body:
+                doc_parts.append(f"《{d.title}》\n{body[:500]}")
+        if doc_parts and not ref_context:
+            ref_context = "\n\n".join(doc_parts)[:1800]
+        if not knowledge_points:
+            course_obj = db.get(Course, course_id)
+            if course_obj:
+                _add_kp(course_obj.title)
+                if course_obj.category:
+                    _add_kp(course_obj.category)
+
+    return matched_title, resolved_vid, chapter_ids, chapter_pairs, knowledge_points, video_title, ref_context
+
+
+def _to_utc_dt(raw: str | None) -> datetime | None:
+    dt = parse_flexible_datetime(raw)
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _evaluate_exam_availability(
+    exam: CourseExam,
+    *,
+    now_dt: datetime,
+    submitted_count: int,
+    has_in_progress: bool,
+) -> tuple[bool, str]:
+    if exam.status != ExamPaperStatus.PUBLISHED:
+        return False, "测验已截止"
+    start_dt = _to_utc_dt(exam.start_at)
+    if start_dt and now_dt < start_dt:
+        return False, "未到开放时间"
+    end_dt = _to_utc_dt(exam.end_at)
+    if end_dt and now_dt > end_dt:
+        return False, "已过截止时间"
+    if exam.max_attempts > 0 and submitted_count >= exam.max_attempts and not has_in_progress:
+        return False, "已达到作答次数上限"
+    return True, ""
+
+
+def list_student_course_exams(
+    db: Session,
+    *,
+    user: User,
+    course_id: str,
+) -> list[dict[str, Any]]:
+    course = db.get(Course, course_id)
+    if not course:
+        raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
+    ensure_course_learning_access(
+        db,
+        course=course,
+        user=user,
+        not_published_msg="该课程尚未发布，暂不可查看测验",
+        not_enrolled_msg="您尚未选修该课程，请先选修后再查看测验",
+    )
+    enr = db.scalar(select(Enrollment).where(Enrollment.course_id == course_id, Enrollment.student_id == user.id))
+    is_privileged = user.role == UserRole.ADMIN or course.teacher_id == user.id
+    student_class_id = enr.class_id if enr else None
+
+    exams = db.scalars(
+        select(CourseExam)
+        .where(
+            CourseExam.course_id == course_id,
+            CourseExam.status.in_([ExamPaperStatus.PUBLISHED, ExamPaperStatus.CLOSED]),
+        )
+        .order_by(CourseExam.published_at.desc(), CourseExam.created_at.desc())
+    ).all()
+    if not exams:
+        return []
+
+    sessions = db.scalars(
+        select(QuizSession)
+        .where(QuizSession.course_id == course_id, QuizSession.user_id == user.id, QuizSession.exam_id.is_not(None))
+        .order_by(QuizSession.created_at.desc())
+    ).all()
+    sess_by_exam: dict[str, list[QuizSession]] = {}
+    for s in sessions:
+        if s.exam_id:
+            sess_by_exam.setdefault(s.exam_id, []).append(s)
+
+    class_name_map = {
+        cl.id: cl.name
+        for cl in db.scalars(select(ClassGroup).where(ClassGroup.course_id == course_id)).all()
+    }
+    now_dt = datetime.now(timezone.utc)
+    result: list[dict[str, Any]] = []
+    for exam in exams:
+        target_cids = exam.target_class_ids_json or []
+        my_sessions = sess_by_exam.get(exam.id, [])
+        if not is_privileged and target_cids and student_class_id not in target_cids and not my_sessions:
+            continue
+
+        submitted_rows = [s for s in my_sessions if s.status == QuizSessionStatus.SUBMITTED]
+        in_progress = next((s for s in my_sessions if s.status == QuizSessionStatus.IN_PROGRESS), None)
+        best_score = max((float(s.score or 0.0) for s in submitted_rows), default=None) if submitted_rows else None
+        can_start, reason = _evaluate_exam_availability(
+            exam,
+            now_dt=now_dt,
+            submitted_count=len(submitted_rows),
+            has_in_progress=in_progress is not None,
+        )
+        remaining = (
+            max(0, exam.max_attempts - len(submitted_rows))
+            if exam.max_attempts > 0
+            else None
+        )
+        result.append(
+            {
+                "id": exam.id,
+                "course_id": exam.course_id,
+                "title": exam.title,
+                "description": exam.description,
+                "question_count": len(exam.questions_snapshot_json or exam.question_ids_json or []),
+                "duration_minutes": exam.duration_minutes,
+                "start_at": exam.start_at,
+                "end_at": exam.end_at,
+                "max_attempts": exam.max_attempts,
+                "target_classes": [{"id": cid, "name": class_name_map.get(cid, cid)} for cid in target_cids],
+                "status": exam.status,
+                "my_attempts": len(submitted_rows),
+                "remaining_attempts": remaining,
+                "best_score": best_score,
+                "in_progress_session_id": in_progress.id if in_progress else None,
+                "can_start": can_start,
+                "availability_reason": reason,
+            }
+        )
+    return result
 
 
 async def start_student_quiz_session(
@@ -106,6 +299,7 @@ async def start_student_quiz_session(
     user: User,
     course_id: str,
     session_type: str,
+    exam_id: str | None = None,
     video_id: str | None = None,
     chapter_id: str | None = None,
     wrong_record_ids: list[str] | None = None,
@@ -124,9 +318,56 @@ async def start_student_quiz_session(
     )
 
     questions_snapshot: list[dict[str, Any]] = []
-    title = "课程章节自测"
+    title = f"课程随堂测试 · {course.title}"
+    resolved_session_type = session_type
+    resolved_exam_id: str | None = None
+    resolved_session_video_id: str | None = video_id
+    resolved_session_chapter_id: str | None = chapter_id
 
-    if session_type == QuizSessionType.WRONG_RETRY:
+    if exam_id or session_type == QuizSessionType.TEACHER_EXAM:
+        if not exam_id:
+            raise PlatformError("EXAM_ID_REQUIRED", "请指定要参加的测验试卷", status_code=400)
+        exam = db.get(CourseExam, exam_id)
+        if not exam or exam.course_id != course_id:
+            raise PlatformError("EXAM_NOT_FOUND", "测验试卷不存在或不属于当前课程", status_code=404)
+
+        is_privileged = user.role == UserRole.ADMIN or course.teacher_id == user.id
+        enr = db.scalar(select(Enrollment).where(Enrollment.course_id == course_id, Enrollment.student_id == user.id))
+        target_cids = exam.target_class_ids_json or []
+        if not is_privileged and target_cids and (not enr or enr.class_id not in target_cids):
+            raise PlatformError("EXAM_TARGET_MISMATCH", "您所在班级不在本次测验适用对象范围内", status_code=403)
+
+        if exam.status != ExamPaperStatus.PUBLISHED:
+            raise PlatformError("EXAM_NOT_OPEN", "该测验尚未发布或已截止", status_code=400)
+        now_dt = datetime.now(timezone.utc)
+        start_dt = _to_utc_dt(exam.start_at)
+        if start_dt and now_dt < start_dt:
+            raise PlatformError("EXAM_NOT_STARTED", "尚未到测验开放时间", status_code=400)
+        end_dt = _to_utc_dt(exam.end_at)
+        if end_dt and now_dt > end_dt:
+            raise PlatformError("EXAM_ENDED", "已过本次测验截止时间", status_code=400)
+
+        existing_sessions = db.scalars(
+            select(QuizSession)
+            .where(QuizSession.user_id == user.id, QuizSession.exam_id == exam.id)
+            .order_by(QuizSession.created_at.desc())
+        ).all()
+        in_progress = next((s for s in existing_sessions if s.status == QuizSessionStatus.IN_PROGRESS), None)
+        if in_progress:
+            return in_progress
+
+        submitted_count = sum(1 for s in existing_sessions if s.status == QuizSessionStatus.SUBMITTED)
+        if exam.max_attempts > 0 and submitted_count >= exam.max_attempts:
+            raise PlatformError("EXAM_ATTEMPT_LIMIT_REACHED", "已达到本次测验允许作答次数上限", status_code=400)
+
+        questions_snapshot = [dict(q) for q in (exam.questions_snapshot_json or [])]
+        if not questions_snapshot:
+            raise PlatformError("NO_QUESTIONS_AVAILABLE", "该试卷暂无有效试题", status_code=400)
+        title = exam.title
+        resolved_session_type = QuizSessionType.TEACHER_EXAM
+        resolved_exam_id = exam.id
+
+    elif session_type == QuizSessionType.WRONG_RETRY:
         title = "错题本专项重练"
         wr_stmt = select(WrongQuestionRecord).where(
             WrongQuestionRecord.user_id == user.id,
@@ -160,10 +401,97 @@ async def start_student_quiz_session(
             .where(TutorMessage.user_id == user.id, TutorMessage.course_id == course_id, TutorMessage.role == "user")
             .order_by(TutorMessage.created_at.desc())
         ).all()
+        submitted_sessions = db.scalars(
+            select(QuizSession)
+            .where(
+                QuizSession.user_id == user.id,
+                QuizSession.course_id == course_id,
+                QuizSession.status == QuizSessionStatus.SUBMITTED,
+            )
+            .order_by(QuizSession.submitted_at.desc())
+        ).all()
+        topic_stats: dict[str, list[int]] = {}
+        for sess in submitted_sessions[:10]:
+            for item in sess.grading_detail_json or []:
+                kp = str(item.get("knowledge_point") or "").strip()
+                if not kp:
+                    continue
+                bucket = topic_stats.setdefault(kp, [0, 0])
+                bucket[1] += 1
+                if item.get("is_correct"):
+                    bucket[0] += 1
+        mastery_by_topic = {
+            kp: round(hit / total, 3)
+            for kp, (hit, total) in topic_stats.items()
+            if total > 0
+        }
+
+        course_events = db.scalars(
+            select(LearningEvent)
+            .where(LearningEvent.user_id == user.id, LearningEvent.course_id == course_id)
+            .order_by(LearningEvent.created_at.desc())
+        ).all()
+        watched_topics: list[str] = []
+        if course_events:
+            vid_ids = list({e.video_id for e in course_events if e.video_id})
+            vids = (
+                {
+                    v.id: v
+                    for v in db.scalars(
+                        select(VideoResource).where(VideoResource.id.in_(vid_ids), VideoResource.is_hidden.is_(False))
+                    ).all()
+                }
+                if vid_ids
+                else {}
+            )
+            ver_ids = [v.published_version_id for v in vids.values() if v.published_version_id]
+            vers = (
+                {v.id: v for v in db.scalars(select(OutlineVersion).where(OutlineVersion.id.in_(ver_ids))).all()}
+                if ver_ids
+                else {}
+            )
+            # 优先收集回看或已定位章节的知识点/标题
+            ordered_events = sorted(
+                course_events[:40],
+                key=lambda e: 0 if e.event_type == "replay_segment" else 1,
+            )
+            for ev in ordered_events:
+                vid = vids.get(ev.video_id or "")
+                if not vid:
+                    continue
+                ver = vers.get(vid.published_version_id or "")
+                if ver and ver.chapters_json:
+                    pos = int(ev.position_sec or 0)
+                    matched_ch = next(
+                        (
+                            ch
+                            for ch in ver.chapters_json
+                            if int(ch.get("start_sec") or 0) <= pos <= int(ch.get("end_sec") or 0)
+                        ),
+                        None,
+                    )
+                    if matched_ch:
+                        for kp in matched_ch.get("knowledge_points") or []:
+                            kp_s = str(kp).strip()
+                            if kp_s and kp_s not in watched_topics:
+                                watched_topics.append(kp_s)
+                        ch_title = str(matched_ch.get("title") or "").strip()
+                        if ch_title and ch_title not in watched_topics:
+                            watched_topics.append(ch_title)
+                if vid.title and vid.title not in watched_topics:
+                    watched_topics.append(vid.title)
+                if len(watched_topics) >= 5:
+                    break
+
+        if not (wrongs or mastery_by_topic or recent_asks or watched_topics):
+            raise PlatformError("NO_LEARNING_HISTORY", "请进行课程学习", status_code=400)
+
         learner_profile = {
             "weak_knowledge_points": [w.knowledge_point for w in wrongs[:5]],
             "recent_wrong_question_stems": [w.question_snapshot_json.get("stem", "") for w in wrongs[:3]],
             "recent_asked_questions": [m.content for m in recent_asks[:4]],
+            "watched_topics": watched_topics[:5],
+            "mastery_by_topic": mastery_by_topic,
         }
         ai_res = await ai_client.generate_assessments(
             {
@@ -178,80 +506,75 @@ async def start_student_quiz_session(
         )
         questions_snapshot = _assign_question_ids(ai_res.get("questions", []))
     else:
-        ch_title, resolved_vid, vid_chapter_ids, video_title, ref_context = _resolve_chapter_context(
+        (
+            ch_title,
+            resolved_vid,
+            chapter_ids,
+            chapter_pairs,
+            knowledge_points,
+            video_title,
+            ref_context,
+        ) = _resolve_chapter_context(
             db,
             course_id,
             video_id=video_id,
             chapter_id=chapter_id,
         )
+        resolved_session_video_id = resolved_vid
+        resolved_session_chapter_id = chapter_id
+
+        # 同一课程/视频/章节的随堂测试只生成一次并持久保存，再次打开直接返回历史场次
+        practice_stmt = select(QuizSession).where(
+            QuizSession.course_id == course_id,
+            QuizSession.user_id == user.id,
+            QuizSession.session_type == QuizSessionType.CHAPTER_PRACTICE,
+        )
+        practice_stmt = (
+            practice_stmt.where(QuizSession.video_id == resolved_vid)
+            if resolved_vid
+            else practice_stmt.where(QuizSession.video_id.is_(None))
+        )
+        practice_stmt = (
+            practice_stmt.where(QuizSession.chapter_id == chapter_id)
+            if chapter_id
+            else practice_stmt.where(QuizSession.chapter_id.is_(None))
+        )
+        existing_practice = db.scalars(practice_stmt.order_by(QuizSession.created_at.desc())).first()
+        if existing_practice:
+            return existing_practice
+
         if chapter_id:
             title = f"章节随堂测验 · {ch_title}" if ch_title else "章节随堂测验"
         elif video_title:
             title = f"随堂测验 · {video_title}"
 
-        bank_q = db.scalars(
-            select(QuestionBankItem).where(
-                QuestionBankItem.course_id == course_id,
-                QuestionBankItem.review_status == QuestionReviewStatus.APPROVED,
-            )
-        ).all()
+        # 本节随堂测验不从题库抽题，与教师端 AI 出题一致直接调用 AI 服务即时命题
+        scope_payload: dict[str, Any] = {
+            "chapter_ids": chapter_ids,
+            "chapters": chapter_pairs,
+            "knowledge_points": knowledge_points,
+            "question_types": ["single_choice", "multiple_choice", "true_false"],
+            "difficulty": "mixed",
+            "count": min(20, count),
+        }
+        if resolved_vid:
+            scope_payload["video_id"] = resolved_vid
+            scope_payload["video_ids"] = [resolved_vid]
+            scope_payload["video_title"] = video_title
+        if ref_context:
+            scope_payload["reference_context"] = ref_context
 
-        selected_q: list[QuestionBankItem] = []
-        if chapter_id or resolved_vid:
-            exact_ch = [q for q in bank_q if chapter_id and q.chapter_id == chapter_id]
-            same_video = [
-                q
-                for q in bank_q
-                if resolved_vid
-                and (q.video_id == resolved_vid or (q.chapter_id and q.chapter_id in vid_chapter_ids))
-                and q not in exact_ch
-            ]
-            course_general = [
-                q
-                for q in bank_q
-                if not q.video_id and not q.chapter_id and q not in exact_ch and q not in same_video
-            ]
-            selected_q = (exact_ch + same_video + course_general)[:count]
-        else:
-            selected_q = list(bank_q)[:count]
-
-        for q_item in selected_q:
-            questions_snapshot.append(_serialize_bank_question(q_item))
-
-        if len(questions_snapshot) < count:
-            scope_payload: dict[str, Any] = {
-                "chapter_ids": [chapter_id] if chapter_id else list(vid_chapter_ids),
-                "count": min(20, count - len(questions_snapshot)),
-            }
-            if resolved_vid:
-                scope_payload["video_id"] = resolved_vid
-                scope_payload["video_ids"] = [resolved_vid]
-                scope_payload["video_title"] = video_title
-                if ref_context:
-                    scope_payload["reference_context"] = ref_context
-            if ch_title:
-                scope_payload["knowledge_points"] = [ch_title]
-            try:
-                ai_res = await ai_client.generate_assessments(
-                    {
-                        "course_id": course_id,
-                        "mode": "chapter_practice",
-                        "scope": scope_payload,
-                    },
-                    request_id=request_id,
-                    caller_role=user.role,
-                    caller_id=user.id,
-                )
-                questions_snapshot.extend(_assign_question_ids(ai_res.get("questions", [])))
-            except PlatformError as exc:
-                if not questions_snapshot:
-                    raise
-                logger.warning(
-                    "AI supplementary question generation skipped (%s: %s); proceeding with %d approved bank question(s).",
-                    exc.code,
-                    exc.message,
-                    len(questions_snapshot),
-                )
+        ai_res = await ai_client.generate_assessments(
+            {
+                "course_id": course_id,
+                "mode": "chapter_practice",
+                "scope": scope_payload,
+            },
+            request_id=request_id,
+            caller_role=user.role,
+            caller_id=user.id,
+        )
+        questions_snapshot = _assign_question_ids(ai_res.get("questions", []))
 
     if not questions_snapshot:
         raise PlatformError("NO_QUESTIONS_AVAILABLE", "当前暂无可用试题，请稍后再试", status_code=400)
@@ -259,13 +582,77 @@ async def start_student_quiz_session(
     session = QuizSession(
         course_id=course_id,
         user_id=user.id,
-        session_type=session_type,
+        exam_id=resolved_exam_id,
+        video_id=resolved_session_video_id,
+        chapter_id=resolved_session_chapter_id,
+        session_type=resolved_session_type,
         title=title,
         questions_snapshot_json=questions_snapshot,
     )
     db.add(session)
     db.commit()
     return session
+
+
+def list_student_course_quiz_sessions(
+    db: Session,
+    *,
+    user: User,
+    course_id: str,
+) -> list[dict[str, Any]]:
+    course = db.get(Course, course_id)
+    if not course:
+        raise PlatformError("COURSE_NOT_FOUND", "课程不存在", status_code=404)
+    ensure_course_learning_access(
+        db,
+        course=course,
+        user=user,
+        not_published_msg="该课程尚未发布，暂不可查看测验记录",
+        not_enrolled_msg="您尚未选修该课程，请先选修后再查看测验记录",
+    )
+    rows = db.scalars(
+        select(QuizSession)
+        .where(QuizSession.course_id == course_id, QuizSession.user_id == user.id)
+        .order_by(QuizSession.created_at.desc())
+    ).all()
+    return [
+        {
+            "session_id": s.id,
+            "exam_id": s.exam_id,
+            "video_id": s.video_id,
+            "chapter_id": s.chapter_id,
+            "session_type": s.session_type,
+            "title": s.title,
+            "status": s.status,
+            "score": s.score,
+            "total_score": s.total_score,
+            "question_count": len(s.questions_snapshot_json or []),
+            "created_at": s.created_at,
+            "submitted_at": s.submitted_at,
+        }
+        for s in rows
+    ]
+
+
+def get_student_quiz_session(
+    db: Session,
+    *,
+    user: User,
+    session_id: str,
+) -> dict[str, Any]:
+    session = db.get(QuizSession, session_id)
+    if not session or session.user_id != user.id:
+        raise PlatformError("QUIZ_SESSION_NOT_FOUND", "测验记录不存在", status_code=404)
+    course = db.get(Course, session.course_id)
+    if course:
+        ensure_course_learning_access(
+            db,
+            course=course,
+            user=user,
+            not_published_msg="该课程尚未发布，暂不可查看测验记录",
+            not_enrolled_msg="您尚未选修该课程，请先选修后再查看测验记录",
+        )
+    return sanitize_session_for_student(session, db=db)
 
 
 def _matches_wrong_question(snap: dict[str, Any], qid: str, q_stem: str | None) -> bool:
@@ -546,6 +933,7 @@ async def build_student_dashboard(
                 "chapter_id": ch_id,
                 "start_sec": ch.get("start_sec", 0),
                 "title": f"{vid.title} · {ch.get('title')}",
+                "summary": str(ch.get("summary") or "").strip(),
                 "knowledge_points": ch.get("knowledge_points") or [],
             })
 
@@ -553,9 +941,9 @@ async def build_student_dashboard(
     if candidates and enrolled_course_ids:
         recent_asks = db.scalars(
             select(TutorMessage)
-            .where(TutorMessage.user_id == user.id, TutorMessage.role == "user")
+            .where(TutorMessage.user_id == user.id, TutorMessage.role == "user", TutorMessage.is_blocked.is_(False))
             .order_by(TutorMessage.created_at.desc())
-            .limit(4)
+            .limit(6)
         ).all()
         rec_res = await ai_client.generate_recommendations(
             {
@@ -564,7 +952,7 @@ async def build_student_dashboard(
                 "learner_history": {
                     "completed_item_ids": completed_item_ids,
                     "weak_knowledge_points": weak_points,
-                    "recent_asked_topics": [m.content[:20] for m in recent_asks],
+                    "recent_asked_topics": [m.content.strip()[:120] for m in recent_asks if m.content and m.content.strip()],
                 },
                 "top_k": 4,
             },
@@ -606,7 +994,7 @@ async def build_student_dashboard(
     }
 
 
-def sanitize_session_for_student(session: QuizSession) -> dict[str, Any]:
+def sanitize_session_for_student(session: QuizSession, *, db: Session | None = None) -> dict[str, Any]:
     """下发前端作答时剥离标准答案字段防止泄题。"""
     sanitized_questions = [
         {
@@ -620,27 +1008,48 @@ def sanitize_session_for_student(session: QuizSession) -> dict[str, Any]:
         }
         for q in session.questions_snapshot_json
     ]
-    return {
+    duration_minutes: int | None = None
+    end_at: str | None = None
+    remaining_seconds: int | None = None
+    if session.exam_id and db is not None:
+        exam = db.get(CourseExam, session.exam_id)
+        if exam:
+            duration_minutes = exam.duration_minutes
+            end_at = exam.end_at
+            now_dt = datetime.now(timezone.utc)
+            candidates_sec: list[int] = []
+            if exam.duration_minutes and exam.duration_minutes > 0:
+                started_dt = _to_utc_dt(session.created_at)
+                if started_dt:
+                    elapsed = (now_dt - started_dt).total_seconds()
+                    candidates_sec.append(max(0, int(exam.duration_minutes * 60 - elapsed)))
+            end_dt = _to_utc_dt(exam.end_at)
+            if end_dt:
+                candidates_sec.append(max(0, int((end_dt - now_dt).total_seconds())))
+            if candidates_sec:
+                remaining_seconds = min(candidates_sec)
+
+    payload: dict[str, Any] = {
         "session_id": session.id,
+        "exam_id": session.exam_id,
+        "video_id": session.video_id,
+        "chapter_id": session.chapter_id,
         "title": session.title,
         "session_type": session.session_type,
+        "status": session.status,
+        "score": session.score,
+        "total_score": session.total_score,
+        "submitted_at": session.submitted_at,
+        "duration_minutes": duration_minutes,
+        "end_at": end_at,
+        "remaining_seconds": remaining_seconds if session.status != QuizSessionStatus.SUBMITTED else None,
         "created_at": session.created_at,
         "questions": sanitized_questions,
     }
-
-
-def _serialize_bank_question(q: QuestionBankItem) -> dict[str, Any]:
-    return {
-        "id": q.id,
-        "question_type": q.question_type,
-        "stem": q.stem,
-        "options": q.options_json,
-        "answer": q.answer_json,
-        "explanation": q.explanation,
-        "difficulty": q.difficulty,
-        "knowledge_point": q.knowledge_point,
-        "chapter_id": q.chapter_id,
-    }
+    if session.status == QuizSessionStatus.SUBMITTED:
+        payload["user_answers"] = session.answers_json or {}
+        payload["details"] = session.grading_detail_json or []
+    return payload
 
 
 def _assign_question_ids(raw_questions: list[dict[str, Any]]) -> list[dict[str, Any]]:

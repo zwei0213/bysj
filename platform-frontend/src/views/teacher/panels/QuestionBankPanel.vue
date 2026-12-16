@@ -2,6 +2,9 @@
 import { ref, computed, watch } from 'vue'
 import { teacherApi } from '../../../api/modules/teacher'
 import { formatStatus, formatQuestionType, formatDifficulty } from '../../../utils/labels'
+import PaginationBar from '../../../components/PaginationBar.vue'
+import TeacherExamPanel from '../components/TeacherExamPanel.vue'
+import { usePagination } from '../../../composables/usePagination'
 
 const props = defineProps({
   courseId: { type: String, required: true },
@@ -16,10 +19,12 @@ const genErrorTip = ref('')
 const manualErrorTip = ref('')
 const qualityErrorTip = ref('')
 
+const activeSubTab = ref('bank') // bank | exams
 const showAiGenModal = ref(false)
 
-// 按视频分离题库页签：'all' | video_id | '__unassigned__'
+// 按视频分离题库筛选：'all' | video_id | '__unassigned__'
 const activeVideoTab = ref('all')
+const videoFilterOpen = ref(true)
 const filterStatus = ref('') // '' | pending_review | approved | rejected
 const filterKp = ref('')
 
@@ -68,6 +73,37 @@ const unassignedCount = computed(() => {
 function countByVideo(videoId) {
   return questions.value.filter((q) => q.video_id === videoId).length
 }
+
+const videoFilterEntries = computed(() => {
+  const rows = [
+    { key: 'all', label: '全部视频', count: questions.value.length, idxText: '全部' },
+    ...courseVideos.value.map((v, i) => ({
+      key: v.id,
+      label: v.title,
+      count: countByVideo(v.id),
+      idxText: `第 ${i + 1} 讲`,
+    })),
+  ]
+  if (unassignedCount.value > 0) {
+    rows.push({ key: '__unassigned__', label: '其他试题（未关联视频）', count: unassignedCount.value, idxText: '其他' })
+  }
+  return rows
+})
+
+const activeVideoLabel = computed(() => {
+  const hit = videoFilterEntries.value.find((e) => e.key === activeVideoTab.value)
+  return hit ? `${hit.label} (${hit.count})` : `全部视频 (${questions.value.length})`
+})
+
+const {
+  page: vfPage,
+  totalPages: vfTotalPages,
+  totalItems: vfTotalItems,
+  pagedItems: pagedVideoFilters,
+  setPage: setVfPage,
+} = usePagination(() => videoFilterEntries.value, 6)
+
+watch(() => props.courseId, () => setVfPage(1))
 
 const displayedQuestions = computed(() => {
   const kw = filterKp.value.trim().toLowerCase()
@@ -373,10 +409,37 @@ async function submitQuestionQuality() {
     submittingQuality.value = false
   }
 }
+
+const {
+  page: qPage,
+  totalPages: qTotalPages,
+  totalItems: qTotalItems,
+  pagedItems: pagedQuestions,
+  setPage: setQPage,
+} = usePagination(() => displayedQuestions.value, 8)
+watch([activeVideoTab, filterStatus, filterKp, () => props.courseId], () => setQPage(1))
 </script>
 
 <template>
   <div>
+    <div class="tabs-bar" style="margin-bottom: 16px;">
+      <button type="button" class="tab-pill" :class="{ active: activeSubTab === 'bank' }" @click="activeSubTab = 'bank'">
+        题库审阅与管理 ({{ questions.length }})
+      </button>
+      <button type="button" class="tab-pill" :class="{ active: activeSubTab === 'exams' }" @click="activeSubTab = 'exams'">
+        组卷与发布
+      </button>
+    </div>
+
+    <TeacherExamPanel
+      v-if="activeSubTab === 'exams'"
+      :course-id="courseId"
+      :course="course"
+      :questions="questions"
+      @notify="(msg) => emit('notify', msg)"
+    />
+
+    <template v-else>
     <!-- 顶部标题栏与新建试题操作 -->
     <div class="qb-top-bar">
       <div class="section-header" style="margin-bottom: 0; flex: 1;">
@@ -395,35 +458,51 @@ async function submitQuestionQuality() {
 
     <!-- 题库审阅与管理 -->
     <section class="doc-section">
-      <!-- 按视频分标签切换 -->
-      <div class="tabs-bar" style="margin-bottom: 12px;">
-        <button
-          type="button"
-          class="tab-pill"
-          :class="{ active: activeVideoTab === 'all' }"
-          @click="activeVideoTab = 'all'"
-        >
-          全部视频 ({{ questions.length }})
-        </button>
-        <button
-          v-for="v in courseVideos"
-          :key="v.id"
-          type="button"
-          class="tab-pill"
-          :class="{ active: activeVideoTab === v.id }"
-          @click="activeVideoTab = v.id"
-        >
-          {{ v.title }} ({{ countByVideo(v.id) }})
-        </button>
-        <button
-          v-if="unassignedCount > 0"
-          type="button"
-          class="tab-pill"
-          :class="{ active: activeVideoTab === '__unassigned__' }"
-          @click="activeVideoTab = '__unassigned__'"
-        >
-          其他试题 ({{ unassignedCount }})
-        </button>
+      <!-- 按视频可折叠筛选列表 -->
+      <div class="video-filter-box">
+        <div class="video-filter-header">
+          <div class="video-filter-title-row">
+            <strong style="font-size: 13.5px;">按视频筛选题库</strong>
+            <span class="badge badge-link">{{ activeVideoLabel }}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            :aria-expanded="videoFilterOpen"
+            @click="videoFilterOpen = !videoFilterOpen"
+          >
+            {{ videoFilterOpen ? '收起视频列表 ▲' : '展开视频列表 ▼' }}
+          </button>
+        </div>
+
+        <div v-show="videoFilterOpen" class="video-filter-body">
+          <div class="video-filter-list">
+            <button
+              v-for="entry in pagedVideoFilters"
+              :key="entry.key"
+              type="button"
+              class="video-filter-item"
+              :class="{ active: activeVideoTab === entry.key }"
+              @click="activeVideoTab = entry.key"
+            >
+              <div class="video-filter-item-left">
+                <span class="video-filter-idx">{{ entry.idxText }}</span>
+                <span class="video-filter-name">{{ entry.label }}</span>
+              </div>
+              <div class="video-filter-item-right">
+                <span class="label-text">{{ entry.count }} 题</span>
+                <span v-if="activeVideoTab === entry.key" class="badge badge-link">当前</span>
+              </div>
+            </button>
+          </div>
+          <PaginationBar
+            :page="vfPage"
+            :total-pages="vfTotalPages"
+            :total-items="vfTotalItems"
+            unit-label="项"
+            @update:page="setVfPage"
+          />
+        </div>
       </div>
 
       <!-- 状态与关键词筛选栏 -->
@@ -454,7 +533,7 @@ async function submitQuestionQuality() {
       <p v-if="loading" class="muted-text">正在加载题库...</p>
 
       <div v-else-if="displayedQuestions.length" class="q-list">
-        <div v-for="q in displayedQuestions" :key="q.id" class="card q-card">
+        <div v-for="q in pagedQuestions" :key="q.id" class="card q-card">
           <div class="q-top">
             <div class="q-badges">
               <span
@@ -557,10 +636,18 @@ async function submitQuestionQuality() {
             </div>
           </div>
         </div>
+        <PaginationBar
+          :page="qPage"
+          :total-pages="qTotalPages"
+          :total-items="qTotalItems"
+          unit-label="题"
+          @update:page="setQPage"
+        />
       </div>
 
       <p v-else class="muted-text">当前视频分类下暂无符合条件的试题，可点击右上角「+ 智能按视频出题」。</p>
     </section>
+    </template>
 
     <!-- 弹窗 1：智能按视频出题 -->
     <div v-if="showAiGenModal" class="modal-backdrop" @click.self="showAiGenModal = false">
@@ -751,6 +838,95 @@ async function submitQuestionQuality() {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.video-filter-box {
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-cards);
+  background-color: var(--surface-subtle);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.video-filter-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.video-filter-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.video-filter-body {
+  margin-top: 10px;
+}
+
+.video-filter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.video-filter-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-md);
+  background-color: var(--surface-white-page);
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.video-filter-item:hover {
+  background-color: var(--surface-sidebar);
+}
+
+.video-filter-item.active {
+  border-color: var(--brand-500);
+  background-color: var(--brand-100);
+}
+
+.video-filter-item-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.video-filter-idx {
+  font-size: var(--text-xs);
+  color: var(--color-ink-muted);
+  flex-shrink: 0;
+  min-width: 44px;
+}
+
+.video-filter-name {
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.video-filter-item-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .modal-wide {

@@ -398,7 +398,7 @@ def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
         assert td.status_code == 200, td.text
         assert client.get(signed_vid_url).status_code in (403, 404)
 
-        # 6. 考试 HITL：未审核题目禁止下发测验；已审核题目限时测验超时提交被拒；错题去重不产生重复记录
+        # 6. 考试 HITL：未审核题目禁止组卷下发；已审核题目限时测验与错题去重；随堂测验不从题库抽题而直接即时命题
         q_pending = client.post(
             f"/api/v1/teacher/courses/{crs_a['id']}/questions",
             headers=tea_a_h,
@@ -410,14 +410,20 @@ def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
                 "answer": ["A"],
             },
         ).json()["data"]
-        # 设为 pending_review 后禁止出现在学生练习题中
+        # 设为 pending_review 后禁止组卷发布给学生
         client.patch(
             f"/api/v1/teacher/questions/{q_pending['id']}",
             headers=tea_a_h,
             json={"review_status": "pending_review"},
         )
+        bad_exam = client.post(
+            f"/api/v1/teacher/courses/{crs_a['id']}/exams",
+            headers=tea_a_h,
+            json={"title": "含未审题试卷", "question_ids": [q_pending["id"]]},
+        )
+        assert bad_exam.status_code == 400
 
-        # 创建 2 道同知识点已审核题，验证未审核题过滤与错题去重
+        # 创建 2 道同知识点已审核题组卷，验证多次做错后的错题去重
         q1 = client.post(
             f"/api/v1/teacher/courses/{crs_a['id']}/questions",
             headers=tea_a_h,
@@ -441,12 +447,25 @@ def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
             },
         ).json()["data"]
 
-        # 连续做错两轮，未审题不会出现，且错题本仍应只有 2 条记录（不会为题目二插入重复行）
+        dedup_exam = client.post(
+            f"/api/v1/teacher/courses/{crs_a['id']}/exams",
+            headers=tea_a_h,
+            json={
+                "title": "错题去重校验测验",
+                "question_ids": [q1["id"], q2["id"]],
+                "max_attempts": 5,
+                "publish_immediately": True,
+            },
+        )
+        assert dedup_exam.status_code == 201, dedup_exam.text
+        dedup_exam_id = dedup_exam.json()["data"]["id"]
+
+        # 连续做错两轮，错题本仍应只有 2 条记录（不会为题目二插入重复行）
         for _ in range(2):
             qs = client.post(
                 f"/api/v1/courses/{crs_a['id']}/quiz-sessions",
                 headers=stu_h,
-                json={"session_type": "chapter_practice", "count": 2},
+                json={"session_type": "teacher_exam", "exam_id": dedup_exam_id, "count": 2},
             ).json()["data"]
             q_ids_returned = {q["id"] for q in qs["questions"]}
             assert q_pending["id"] not in q_ids_returned
@@ -457,6 +476,16 @@ def test_platform_backend_security_and_logic_fixes(tmp_path: Path):
                 json={"answers": {q1["id"]: ["B"], q2["id"]: ["B"]}},
             )
             assert sub.status_code == 201, sub.text
+
+        # 验证 chapter_practice 随堂测验直接由 AI 即时出题，不会抽取题库里的 q_pending/q1/q2
+        instant_qs = client.post(
+            f"/api/v1/courses/{crs_a['id']}/quiz-sessions",
+            headers=stu_h,
+            json={"session_type": "chapter_practice", "count": 2},
+        )
+        assert instant_qs.status_code == 201, instant_qs.text
+        instant_ids = {q["id"] for q in instant_qs.json()["data"]["questions"]}
+        assert instant_ids.isdisjoint({q_pending["id"], q1["id"], q2["id"]})
 
         wb = client.get(f"/api/v1/users/me/wrong-questions?course_id={crs_a['id']}", headers=stu_h).json()["data"]["items"]
         assert len(wb) == 2
@@ -793,7 +822,7 @@ def test_demo_readiness_db_path_default_pwd_and_quiz_bank_fallback(tmp_path: Pat
         assert imp.json()["data"]["default_password"] == "12345678"
         stu_h = _login(client, "stu_default_1", "12345678")
 
-        # 3. 人工仅录入 1 道已审题（不足前端默认 count=3），当 AI 出题不可用时仍应正常开启随堂自测
+        # 3. 本节随堂测验不从题库抽题，像教师端一样直接调用 AI 即时出题；AI 不可用时显式报错不回退题库
         q1 = client.post(
             f"/api/v1/teacher/courses/{crs['id']}/questions",
             headers=tea_h,
@@ -806,26 +835,119 @@ def test_demo_readiness_db_path_default_pwd_and_quiz_bank_fallback(tmp_path: Pat
             },
         )
         assert q1.status_code == 201, q1.text
+        bank_qid = q1.json()["data"]["id"]
+
+        vid_demo = client.post(
+            f"/api/v1/teacher/courses/{crs['id']}/videos",
+            headers=tea_h,
+            json={"title": "查找算法导论", "duration_sec": 120, "run_inline": False},
+        ).json()["data"]["video_id"]
+        ov_demo = client.post(
+            f"/api/v1/teacher/videos/{vid_demo}/outline-versions",
+            headers=tea_h,
+            json={
+                "chapters": [
+                    {
+                        "title": "1.1 二分查找边界条件",
+                        "summary": "剖析闭区间与半开区间的循环不变量。",
+                        "start_sec": 0,
+                        "end_sec": 120,
+                        "knowledge_points": ["二分查找", "循环不变量"],
+                    }
+                ],
+                "change_note": "发布章节",
+            },
+        ).json()["data"]
+        client.post(f"/api/v1/teacher/videos/{vid_demo}/outline-versions/{ov_demo['id']}/publications", headers=tea_h)
+        pb_demo = client.get(f"/api/v1/videos/{vid_demo}/playback", headers=stu_h).json()["data"]
+        target_ch_id = pb_demo["chapters"][0]["chapter_id"]
 
         from app.clients.ai_service_client import ai_client as plat_ai_client
         from app.core.errors import PlatformError
 
         orig_gen = plat_ai_client.generate_assessments
+        seen_ai_payloads: list[dict] = []
 
         async def _fail_ai_gen(*args, **kwargs):
             raise PlatformError("AI_API_NOT_CONFIGURED", "未配置大模型 API Key", status_code=400)
 
         plat_ai_client.generate_assessments = _fail_ai_gen
         try:
-            quiz_resp = client.post(
+            quiz_err = client.post(
                 f"/api/v1/courses/{crs['id']}/quiz-sessions",
                 headers=stu_h,
-                json={"session_type": "chapter_practice", "count": 3},
+                json={"session_type": "chapter_practice", "video_id": vid_demo, "chapter_id": target_ch_id, "count": 3},
             )
-            assert quiz_resp.status_code == 201, quiz_resp.text
-            qs = quiz_resp.json()["data"]["questions"]
+            assert quiz_err.status_code == 400
+            assert quiz_err.json()["error"]["code"] == "AI_API_NOT_CONFIGURED"
+
+            async def _capture_ai_gen(payload, **kwargs):
+                seen_ai_payloads.append(payload)
+                return {
+                    "questions": [
+                        {
+                            "question_type": "single_choice",
+                            "stem": "即时生成题：二分查找保持循环不变量的关键是什么？",
+                            "options": [{"key": "A", "text": "区间边界同步更新"}, {"key": "B", "text": "随机跳过中点"}],
+                            "answer": ["A"],
+                            "explanation": "每轮需严格缩小区间并保持不变量。",
+                            "difficulty": "medium",
+                            "knowledge_point": "循环不变量",
+                            "chapter_id": target_ch_id,
+                        }
+                    ]
+                }
+
+            plat_ai_client.generate_assessments = _capture_ai_gen
+            quiz_ok = client.post(
+                f"/api/v1/courses/{crs['id']}/quiz-sessions",
+                headers=stu_h,
+                json={"session_type": "chapter_practice", "video_id": vid_demo, "chapter_id": target_ch_id, "count": 3},
+            )
+            assert quiz_ok.status_code == 201, quiz_ok.text
+            qs = quiz_ok.json()["data"]["questions"]
             assert len(qs) == 1
-            assert qs[0]["stem"] == "二分查找的时间复杂度是？"
+            assert qs[0]["id"] != bank_qid
+            assert qs[0]["stem"].startswith("即时生成题：")
+            assert len(seen_ai_payloads) == 1
+            scope_sent = seen_ai_payloads[0]["scope"]
+            assert scope_sent["video_id"] == vid_demo
+            assert scope_sent["chapter_ids"] == [target_ch_id]
+            assert "循环不变量" in scope_sent["knowledge_points"]
+            assert scope_sent["question_types"] == ["single_choice", "multiple_choice", "true_false"]
+
+            # 同一章节再次请求应直接复用已保存场次，不再重复调用 AI 出题
+            quiz_again = client.post(
+                f"/api/v1/courses/{crs['id']}/quiz-sessions",
+                headers=stu_h,
+                json={"session_type": "chapter_practice", "video_id": vid_demo, "chapter_id": target_ch_id, "count": 3},
+            )
+            assert quiz_again.status_code == 201
+            assert quiz_again.json()["data"]["session_id"] == quiz_ok.json()["data"]["session_id"]
+            assert len(seen_ai_payloads) == 1
+
+            # 交卷后可从已保存列表与详情接口重复查看得分、作答与解析
+            saved_sid = quiz_ok.json()["data"]["session_id"]
+            sub_res = client.post(
+                f"/api/v1/quiz-sessions/{saved_sid}/submissions",
+                headers=stu_h,
+                json={"answers": {qs[0]["id"]: ["A"]}},
+            )
+            assert sub_res.status_code == 201
+            assert sub_res.json()["data"]["score"] == 100.0
+
+            sess_list = client.get(f"/api/v1/courses/{crs['id']}/quiz-sessions", headers=stu_h)
+            assert sess_list.status_code == 200
+            assert len(sess_list.json()["data"]["items"]) == 1
+            assert sess_list.json()["data"]["items"][0]["status"] == "submitted"
+
+            sess_detail = client.get(f"/api/v1/quiz-sessions/{saved_sid}", headers=stu_h)
+            assert sess_detail.status_code == 200
+            detail_data = sess_detail.json()["data"]
+            assert detail_data["status"] == "submitted"
+            assert detail_data["score"] == 100.0
+            assert detail_data["user_answers"] == {qs[0]["id"]: ["A"]}
+            assert len(detail_data["details"]) == 1
         finally:
             plat_ai_client.generate_assessments = orig_gen
 

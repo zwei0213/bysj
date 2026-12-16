@@ -507,7 +507,9 @@ async def retry_ai_job(
     video = db.scalar(select(VideoResource).where(VideoResource.ai_job_id == job_id))
     if video and video.outline_status == OutlineStatus.FAILED and job.get("status") in ("queued", "running"):
         video.outline_status = OutlineStatus.PROCESSING
-    record_audit(db, actor=admin, action="RETRY_AI_JOB", target_type="ai_job", target_id=job_id, detail=f"重试后状态: {job.get('status')}")
+    from app.core.enums import zh_audit_status
+
+    record_audit(db, actor=admin, action="RETRY_AI_JOB", target_type="ai_job", target_id=job_id, detail=f"重试后状态：{zh_audit_status(job.get('status'))}")
     db.commit()
     return ok_response(job, request, status_code=202, headers={"Location": f"/api/v1/admin/ai-jobs"})
 
