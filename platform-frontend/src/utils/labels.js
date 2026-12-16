@@ -127,8 +127,6 @@ const PROVIDER_LABELS = {
   dashscope: '阿里云百炼模型通道',
   openai: 'OpenAI 兼容接口 / 百炼',
   'openai-stream': 'OpenAI 兼容接口 / 百炼（流式）',
-  gemini: 'Google Gemini 多模态接口',
-  'gemini-stream': 'Google Gemini 多模态接口（流式）',
 }
 
 const DIALECT_LABELS = {

@@ -401,7 +401,6 @@ async function handleDeleteVideo(v) {
 function formatChangeNote(note) {
   return String(note || '')
     .replace(/ai_pipeline/gi, '智能流水线')
-    .replace(/local_asr_mock|local/gi, '本地语音引擎')
     .replace(/\bAI\b/g, '智能')
 }
 </script>

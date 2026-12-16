@@ -60,11 +60,7 @@ async def sync_backend_ai_model_config() -> None:
         "openai_ocr_model",
         "dashscope_api_base",
         "dashscope_api_key",
-        "gemini_api_key",
-        "gemini_model",
-        "gemini_embedding_model",
         "asr_provider",
-        "whisper_model_size",
     ):
         val = getattr(settings, field_name, "").strip()
         if val:
@@ -72,7 +68,7 @@ async def sync_backend_ai_model_config() -> None:
 
     patch_payload: dict[str, object] = {}
     prov = settings.ai_provider.strip().lower()
-    if prov in ("openai", "gemini"):
+    if prov == "openai":
         patch_payload["active_provider"] = prov
     if gw_patch:
         patch_payload["model_gateway"] = gw_patch

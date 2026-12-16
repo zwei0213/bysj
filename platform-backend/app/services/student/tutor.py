@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import CourseStatus, InboxStatus, UserRole
+from app.core.enums import InboxStatus
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import Course, CourseTutorConfig, QualitySample, TutorMessage, TutorThread, UnansweredQuestion, User
 from app.services.storage_service import refresh_signed_media_url
@@ -406,35 +406,6 @@ async def iterate_tutor_stream(
         },
     }
     yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
-
-
-async def stream_tutor_in_thread(
-    db: Session,
-    *,
-    user: User,
-    course_id: str | None,
-    thread_id: str | None,
-    question: str,
-    video_context: dict[str, Any] | None = None,
-    request_id: str | None = None,
-) -> AsyncIterator[str]:
-    prepared = prepare_tutor_stream(
-        db,
-        user=user,
-        course_id=course_id,
-        thread_id=thread_id,
-        question=question,
-        video_context=video_context,
-    )
-    async for chunk in iterate_tutor_stream(
-        db,
-        user=user,
-        prepared=prepared,
-        question=question,
-        video_context=video_context,
-        request_id=request_id,
-    ):
-        yield chunk
 
 
 async def record_message_feedback(

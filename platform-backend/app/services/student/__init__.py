@@ -19,7 +19,6 @@ from app.services.student.tutor import (
     prepare_tutor_stream,
     record_message_feedback,
     rename_tutor_thread,
-    stream_tutor_in_thread,
 )
 from app.services.student.assessments import (
     list_student_course_exams,

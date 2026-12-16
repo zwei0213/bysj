@@ -317,11 +317,18 @@ async function queryAudit() {
   queryingAudit.value = true
   try {
     const rawAct = auditFilters.value.action.trim()
+    const actLower = rawAct.toLowerCase()
+    const matchesActionLabel =
+      Boolean(actLower) &&
+      !/^[\x00-\x7F]*$/.test(rawAct) &&
+      (Object.values(AUDIT_SEARCH_ALIASES).some((v) => v.toLowerCase().includes(actLower)) ||
+        Object.values(EXTRA_AUDIT_ACTIONS).some((v) => v.toLowerCase().includes(actLower)))
     const res = await adminApi.fetchAuditLogs({
       role: auditFilters.value.role,
-      keyword: /^[\x00-\x7F]*$/.test(rawAct) ? rawAct : '',
+      keyword: matchesActionLabel ? '' : rawAct,
       startDate: auditFilters.value.startDate,
       endDate: auditFilters.value.endDate,
+      limit: 500,
     })
     localAuditLogs.value = res.items || []
   } catch (err) {

@@ -38,14 +38,10 @@ _GATEWAY_FIELDS = (
     "openai_ocr_model",
     "dashscope_api_base",
     "dashscope_api_key",
-    "gemini_api_key",
-    "gemini_model",
-    "gemini_embedding_model",
     "asr_provider",
-    "whisper_model_size",
 )
 _GATEWAY_FIELDS_SET = frozenset(_GATEWAY_FIELDS)
-_SECRET_GATEWAY_FIELDS = frozenset({"openai_api_key", "dashscope_api_key", "gemini_api_key"})
+_SECRET_GATEWAY_FIELDS = frozenset({"openai_api_key", "dashscope_api_key"})
 _FORBIDDEN_RUNTIME_FIELDS = frozenset(
     {
         "ai_service_key",
@@ -97,7 +93,7 @@ def _mask_secret(secret: str | None) -> str:
 
 def _estimate_cloud_cost_usd(provider: str, total_tokens: int) -> float:
     prov = (provider or "").lower().strip()
-    if any(cloud in prov for cloud in ("openai", "gemini", "anthropic", "deepseek", "qwen", "cloud")):
+    if any(cloud in prov for cloud in ("openai", "anthropic", "deepseek", "qwen", "cloud")):
         return round(total_tokens * 0.0000006, 6)
     return 0.0
 
@@ -463,12 +459,7 @@ class TelemetryAndConfigStore:
             "dashscope_api_base": settings.dashscope_api_base,
             "has_dashscope_api_key": bool((settings.dashscope_api_key or "").strip()),
             "dashscope_api_key_masked": _mask_secret(settings.dashscope_api_key),
-            "gemini_model": settings.gemini_model,
-            "gemini_embedding_model": settings.gemini_embedding_model,
-            "has_gemini_api_key": bool((settings.gemini_api_key or "").strip()),
-            "gemini_api_key_masked": _mask_secret(settings.gemini_api_key),
             "asr_provider": settings.asr_provider,
-            "whisper_model_size": settings.whisper_model_size,
         }
 
     def restore_persisted_provider_settings(self) -> None:
@@ -478,16 +469,16 @@ class TelemetryAndConfigStore:
                 gw_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'provider_gateway_secrets'").fetchone()
             if cfg_row:
                 cfg = json.loads(cfg_row["value_json"])
-                if cfg.get("active_provider") in ("openai", "gemini"):
+                if cfg.get("active_provider") == "openai":
                     settings.ai_provider = cfg["active_provider"]
             if gw_row:
                 gw = _decrypt_json(gw_row["value_json"])
                 for field in _GATEWAY_FIELDS:
                     if field in gw and gw[field] is not None:
-                        val_str = str(gw[field])
-                        if field == "asr_provider" and val_str.strip().lower() == "gemini":
-                            val_str = "dashscope"
-                        setattr(settings, field, val_str)
+                        val = str(gw[field])
+                        if field == "asr_provider":
+                            val = "dashscope"
+                        setattr(settings, field, val)
             self._invalidate_config_cache()
 
     @staticmethod
@@ -604,7 +595,7 @@ class TelemetryAndConfigStore:
                 cfg = json.loads(row["value_json"]) if row else self._default_runtime_config()
                 gw_persisted: dict[str, str] = _decrypt_json(gw_row["value_json"]) if gw_row else {}
 
-                if "active_provider" in patch and patch["active_provider"] in ("openai", "gemini"):
+                if "active_provider" in patch and patch["active_provider"] == "openai":
                     cfg["active_provider"] = patch["active_provider"]
                     pending_settings["ai_provider"] = patch["active_provider"]
 
@@ -628,6 +619,15 @@ class TelemetryAndConfigStore:
                     if k not in _GATEWAY_FIELDS_SET or raw_v is None:
                         continue
                     v = str(raw_v).strip()
+                    if k == "asr_provider":
+                        norm_asr = v.lower() or "dashscope"
+                        if norm_asr != "dashscope":
+                            raise AppError(
+                                "UNSUPPORTED_ASR_PROVIDER",
+                                f"当前仅支持阿里云百炼语音识别 (dashscope)，不支持 '{norm_asr}'。",
+                                status_code=400,
+                            )
+                        v = norm_asr
                     if k in _SECRET_GATEWAY_FIELDS:
                         if v == "CLEAR":
                             pending_settings[k] = ""
@@ -638,8 +638,6 @@ class TelemetryAndConfigStore:
                             gw_persisted[k] = v
                             gw_modified = True
                     else:
-                        if k == "asr_provider" and v.lower() == "gemini":
-                            v = "dashscope"
                         pending_settings[k] = v
                         gw_persisted[k] = v
                         gw_modified = True

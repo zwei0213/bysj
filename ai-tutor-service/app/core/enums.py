@@ -7,14 +7,6 @@ class JobType(StrEnum):
     KNOWLEDGE_INDEX_BUILD = "knowledge_index_build"
 
 
-class JobStatus(StrEnum):
-    QUEUED = "queued"
-    RUNNING = "running"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
 class IndexStatus(StrEnum):
     UNINDEXED = "unindexed"
     INDEXING = "indexing"

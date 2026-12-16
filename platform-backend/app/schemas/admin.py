@@ -121,11 +121,7 @@ class AdminRuntimePatchDTO(BaseModel):
     openai_ocr_model: str | None = None
     dashscope_api_base: str | None = None
     dashscope_api_key: str | None = None
-    gemini_api_key: str | None = None
-    gemini_model: str | None = None
-    gemini_embedding_model: str | None = None
     asr_provider: str | None = None
-    whisper_model_size: str | None = None
 
 
 class AnnouncementCreateDTO(BaseModel):

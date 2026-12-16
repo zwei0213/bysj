@@ -20,14 +20,13 @@
 
 | 部署规模 | 推荐 CPU / 内存 | 磁盘存储 | 视频语音转写 (ASR) 与大模型建议 |
 | :--- | :--- | :--- | :--- |
-| **标准节点**（500~2000 活跃师生） | 8 vCPU / 16 GB RAM | 200 GB SSD（对象存储挂载卷） | 配置云端 API（OpenAI / DeepSeek / 通义千问 / Gemini），零本地算力压力 |
-| **私有化离线/混合节点**（含本地语音识别） | 8~16 vCPU / 32 GB RAM（可选 1 张 NVIDIA T4/RTX 4090 GPU） | 500 GB NVMe SSD | 开启本地 `Faster-Whisper`（GPU `cuda` + `float16` 或 CPU `int8`）+ 私有化 vLLM 接口 |
+| **标准节点**（500~2000 活跃师生） | 8 vCPU / 16 GB RAM | 200 GB SSD（对象存储挂载卷） | 配置云端 API（阿里云百炼 / OpenAI / DeepSeek / 通义千问），零本地算力压力 |
 
 前置环境：Ubuntu 22.04 / Debian 12 / Rocky Linux 9，已安装 **Docker Engine >= 24.0** 与 **Docker Compose Plugin v2**，以及 `python3`。
 
 ---
 
-## 三、正式上线五步部署流程
+## 三、正式上线四步部署流程
 
 ### 第 1 步：拉取代码并生成 256-bit 密钥配置
 
@@ -46,7 +45,7 @@ python3 scripts/init-prod-env.py \
 
 ### 第 2 步：配置大模型与 Embedding API（必配）
 
-编辑根目录 `.env`（或首次登录后在管理端「模型与安全设置」中在线配置），接入大模型服务。**注意**：系统默认开启强校验与真实推理，若未填写有效的 API Key，AI 助教问答、知识库向量入库、智能命题及云端语音识别会显式返回 `AI_API_NOT_CONFIGURED` 错误拒绝调用（若仅希望视频转写走本地 `Faster-Whisper`，可将 `ASR_PROVIDER` 设为 `local_whisper`，但章节切分与问答仍需配置大模型 Key）：
+编辑根目录 `.env`（或首次登录后在管理端「模型与安全设置」中在线配置），接入大模型服务。**注意**：系统默认开启强校验与真实推理，若未填写有效的 API Key，AI 助教问答、知识库向量入库、智能命题及云端语音识别会显式返回 `AI_API_NOT_CONFIGURED` 错误拒绝调用：
 
 - **接入阿里云百炼 DashScope（国内无显卡服务器默认推荐，单 Key 打通对话 + 向量 + Paraformer-v2 语音识别）**：
   ```ini
@@ -67,22 +66,8 @@ python3 scripts/init-prod-env.py \
   OPENAI_EMBEDDING_MODEL=text-embedding-3-small
   ASR_PROVIDER=auto
   ```
-- **接入 Google Gemini**：
-  ```ini
-  AI_PROVIDER=gemini
-  GEMINI_API_KEY=AIzaSyxxxxxxxxxxxxxxxxxxxxxx
-  GEMINI_MODEL=gemini-2.5-flash
-  GEMINI_EMBEDDING_MODEL=text-embedding-004
-  ASR_PROVIDER=auto
-  ```
 
-### 第 3 步：（可选）启用 NVIDIA GPU 加速本地视频转写
-
-若服务器配备 NVIDIA GPU 且已安装 `nvidia-container-toolkit`：
-1. 修改 `.env` 中 `WHISPER_DEVICE=cuda`、`WHISPER_COMPUTE_TYPE=float16`、`WHISPER_MODEL_SIZE=medium`；
-2. 取消 `docker-compose.yml` 中 `ai-tutor-service` 下的 `deploy.resources.reservations.devices` 注释。
-
-### 第 4 步：构建并后台启动生产集群
+### 第 3 步：构建并后台启动生产集群
 
 ```bash
 docker compose up --build -d
@@ -91,7 +76,7 @@ docker compose ps
 
 确认四个容器（`slp-postgres`、`slp-ai-tutor-service`、`slp-platform-backend`、`slp-platform-frontend`）状态均为 `Up (healthy)`。
 
-### 第 5 步：首次登录安全加固与正式业务开通
+### 第 4 步：首次登录安全加固与正式业务开通
 
 1. 浏览器访问服务器域名，使用第 1 步生成的 `admin` 账号与初始强密码登录**平台管理后台**；
 2. 点击顶部导航栏右上角 **「修改密码」**，更换为运维团队正式托管口令；

@@ -149,16 +149,7 @@ OPENAI_ASR_MODEL=paraformer-v2
 OPENAI_OCR_MODEL=qwen-vl-ocr
 DASHSCOPE_API_BASE=https://dashscope.aliyuncs.com
 DASHSCOPE_API_KEY=
-
-GEMINI_API_KEY=
-GEMINI_MODEL=gemini-2.5-flash
-GEMINI_EMBEDDING_MODEL=text-embedding-004
-
 ASR_PROVIDER=dashscope
-WHISPER_MODEL_SIZE=small
-WHISPER_DEVICE=cpu
-WHISPER_COMPUTE_TYPE=int8
-HF_ENDPOINT=https://hf-mirror.com
 MAX_CONCURRENT_JOBS=2
 """
     written_files: list[Path] = []
@@ -187,16 +178,7 @@ OPENAI_ASR_MODEL=paraformer-v2
 OPENAI_OCR_MODEL=qwen-vl-ocr
 DASHSCOPE_API_BASE=https://dashscope.aliyuncs.com
 DASHSCOPE_API_KEY=
-
-GEMINI_API_KEY=
-GEMINI_MODEL=gemini-2.5-flash
-GEMINI_EMBEDDING_MODEL=text-embedding-004
-
 ASR_PROVIDER=dashscope
-WHISPER_MODEL_SIZE=small
-WHISPER_DEVICE=cpu
-WHISPER_COMPUTE_TYPE=int8
-HF_ENDPOINT=https://hf-mirror.com
 MAX_CONCURRENT_JOBS=2
 """
         plat_content = f"""APP_ENV=production
@@ -220,17 +202,14 @@ BOOTSTRAP_ADMIN_EMAIL={admin_email}
 MAX_VIDEO_UPLOAD_MB=2048
 MAX_DOCUMENT_UPLOAD_MB=100
 
-# 可选：在业务后端集中配置大模型与 API 密钥（非空项启动时自动同步下发至 AI 服务）
+# 可选：在业务后端集中配置阿里云百炼大模型与 API 密钥（非空项启动时自动同步下发至 AI 服务）
 AI_PROVIDER=
 OPENAI_BASE_URL=
 OPENAI_API_KEY=
 OPENAI_MODEL=
 OPENAI_EMBEDDING_MODEL=
 OPENAI_OCR_MODEL=
-GEMINI_API_KEY=
-GEMINI_MODEL=
 ASR_PROVIDER=
-WHISPER_MODEL_SIZE=
 """
         if args.force or not ai_env.exists():
             _write_secret_file(ai_env, ai_content)

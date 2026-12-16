@@ -5,7 +5,6 @@ P0 与 P1 核心缺陷回归测试集：
 3. 权限矩阵防假键覆盖与管理员防自锁、CSV 缺列导入防密码泄露、自注册弱密码拦截、花名册非学生角色拦截；
 4. 乱序/过期 Webhook 防覆盖、history 护栏防绕过、未审核样本隔离、BigInteger 2GiB+ 分片及测验原子交卷。
 """
-import asyncio
 import importlib
 import json
 import os

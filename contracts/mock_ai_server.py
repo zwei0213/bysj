@@ -57,14 +57,10 @@ _MOCK_GATEWAY_FIELDS = (
     "openai_ocr_model",
     "dashscope_api_base",
     "dashscope_api_key",
-    "gemini_api_key",
-    "gemini_model",
-    "gemini_embedding_model",
     "asr_provider",
-    "whisper_model_size",
 )
 _MOCK_GATEWAY_FIELDS_SET = frozenset(_MOCK_GATEWAY_FIELDS)
-_MOCK_SECRET_FIELDS = frozenset({"openai_api_key", "dashscope_api_key", "gemini_api_key"})
+_MOCK_SECRET_FIELDS = frozenset({"openai_api_key", "dashscope_api_key"})
 _MOCK_FORBIDDEN_FIELDS = frozenset(
     {
         "ai_service_key",
@@ -239,13 +235,8 @@ _MOCK_STATE: dict[str, Any] = {
             "has_dashscope_api_key": False,
             "dashscope_api_key_masked": "",
             "asr_provider": "dashscope",
-            "whisper_model_size": "small",
             "has_openai_api_key": False,
             "openai_api_key_masked": "",
-            "gemini_model": "gemini-2.5-flash",
-            "gemini_embedding_model": "text-embedding-004",
-            "has_gemini_api_key": False,
-            "gemini_api_key_masked": "",
         },
         "updated_at": _now(),
     },
@@ -529,7 +520,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             prompt_tokens = int(tokens * 0.6)
             completion_tokens = tokens - prompt_tokens
             prov = _MOCK_STATE["runtime_config"]["active_provider"]
-            cost = round(tokens * 0.0000006, 6) if str(prov).lower().strip() in ("openai", "gemini") else 0.0
+            cost = round(tokens * 0.0000006, 6) if str(prov).lower().strip() == "openai" else 0.0
             self._send(
                 200,
                 {
@@ -694,7 +685,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                     validated_rates[str(role_k)] = iv
 
             cfg = _MOCK_STATE["runtime_config"]
-            if body.get("active_provider") in ("openai", "gemini"):
+            if body.get("active_provider") == "openai":
                 cfg["active_provider"] = body["active_provider"]
             if body.get("confidence_threshold") is not None:
                 try:

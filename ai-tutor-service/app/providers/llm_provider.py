@@ -1,6 +1,6 @@
 """
 基于开源统一网关库 `litellm` 的大模型调用适配层：
-- `openai`（兼容 OpenAI / 阿里云百炼 DashScope / DeepSeek / 通义千问 / vLLM）与 `gemini` 统一走 `litellm.acompletion`，
+- `openai`（兼容 OpenAI / 阿里云百炼 DashScope / DeepSeek / 通义千问 / vLLM）统一走 `litellm.acompletion`，
   自动获得重试、真实 Token 统计、多模型路由与原生流式 (`stream_text`) 能力；
 - 未配置 API Key 或上游异常时显式抛出 `AppError`，不做本地静默兜底。
 """
@@ -44,18 +44,6 @@ class LlmProviderClient:
             if settings.openai_base_url:
                 kwargs["api_base"] = settings.openai_base_url.rstrip("/")
             return ("openai", {"model": model, **kwargs})
-
-        if provider == "gemini" and settings.gemini_api_key.strip():
-            model = settings.gemini_model.strip() or "gemini-2.5-flash"
-            model_id = model if "/" in model else f"gemini/{model}"
-            return (
-                "gemini",
-                {
-                    "model": model_id,
-                    "api_key": settings.gemini_api_key.strip(),
-                    "timeout": effective_timeout,
-                },
-            )
         return None
 
     def is_api_configured(self) -> bool:

@@ -330,10 +330,35 @@ function dedupeCitations(list) {
   return out
 }
 
+function hasTimestampTarget(cit) {
+  if (!cit || typeof cit !== 'object') return false
+  const hasTs = cit.timestamp_sec !== null && cit.timestamp_sec !== undefined && cit.timestamp_sec !== ''
+  if (!hasTs) return false
+  return cit.source_type === 'video_transcript' || Boolean(cit.video_id)
+}
+
+function hasDocumentTarget(cit) {
+  if (!cit || typeof cit !== 'object') return false
+  if (cit.source_type === 'correction' || cit.source_type === 'teacher_qa') return false
+  return Boolean(cit.document_id || cit.doc_id || cit.source_id || cit.file_url)
+}
+
+function isCitationNavigable(cit) {
+  return hasTimestampTarget(cit) || hasDocumentTarget(cit)
+}
+
+function formatCitationBadge(cit) {
+  const label = formatSourceType(cit.source_type)
+  if (hasTimestampTarget(cit)) {
+    return `[${label} ${formatSeconds(cit.timestamp_sec)}]`
+  }
+  return `[${label}]`
+}
+
 function handleCitationClick(cit) {
-  if (cit.timestamp_sec !== null && cit.timestamp_sec !== undefined) {
+  if (hasTimestampTarget(cit)) {
     emit('jump-to-timestamp', cit)
-  } else {
+  } else if (hasDocumentTarget(cit)) {
     emit('open-document', cit)
   }
 }
@@ -512,14 +537,14 @@ defineExpose({ focusWithPrompt })
             <div
               v-for="(cit, cidx) in dedupeCitations(bm.citations)"
               :key="cidx"
-              class="cit-card"
-              tabindex="0"
-              @click="handleCitationClick(cit)"
-              @keydown.enter="handleCitationClick(cit)"
+              :class="['cit-card', { 'cit-card--static': !isCitationNavigable(cit) }]"
+              :tabindex="isCitationNavigable(cit) ? 0 : undefined"
+              @click="isCitationNavigable(cit) && handleCitationClick(cit)"
+              @keydown.enter="isCitationNavigable(cit) && handleCitationClick(cit)"
             >
-              <span class="cit-link">
-                {{ cit.source_type === 'video_transcript' ? `[${formatSourceType(cit.source_type)} ${formatSeconds(cit.timestamp_sec)}]` : `[${formatSourceType(cit.source_type)}]` }}
-                {{ cit.title }} →
+              <span :class="['cit-link', { 'cit-link--static': !isCitationNavigable(cit) }]">
+                {{ formatCitationBadge(cit) }}
+                {{ cit.title }}<template v-if="isCitationNavigable(cit)"> →</template>
               </span>
               <div class="cit-snippet">{{ cit.snippet }}</div>
             </div>
@@ -588,14 +613,14 @@ defineExpose({ focusWithPrompt })
                 <div
                   v-for="(cit, cidx) in dedupeCitations(m.citations)"
                   :key="cidx"
-                  class="cit-card"
-                  tabindex="0"
-                  @click="handleCitationClick(cit)"
-                  @keydown.enter="handleCitationClick(cit)"
+                  :class="['cit-card', { 'cit-card--static': !isCitationNavigable(cit) }]"
+                  :tabindex="isCitationNavigable(cit) ? 0 : undefined"
+                  @click="isCitationNavigable(cit) && handleCitationClick(cit)"
+                  @keydown.enter="isCitationNavigable(cit) && handleCitationClick(cit)"
                 >
-                  <span class="cit-link">
-                    {{ cit.source_type === 'video_transcript' ? `[${formatSourceType(cit.source_type)} ${formatSeconds(cit.timestamp_sec)}]` : `[${formatSourceType(cit.source_type)}]` }}
-                    {{ cit.title }} →
+                  <span :class="['cit-link', { 'cit-link--static': !isCitationNavigable(cit) }]">
+                    {{ formatCitationBadge(cit) }}
+                    {{ cit.title }}<template v-if="isCitationNavigable(cit)"> →</template>
                   </span>
                   <div class="cit-snippet">{{ cit.snippet }}</div>
                 </div>
@@ -957,10 +982,23 @@ defineExpose({ focusWithPrompt })
   background-color: var(--surface-sidebar);
 }
 
+.cit-card--static {
+  cursor: default;
+}
+
+.cit-card--static:hover {
+  border-color: var(--color-hairline);
+  background-color: var(--surface-subtle);
+}
+
 .cit-link {
   color: var(--color-brand);
   font-weight: var(--font-weight-medium);
   font-size: var(--text-label);
+}
+
+.cit-link--static {
+  color: var(--color-ink);
 }
 
 .cit-snippet {

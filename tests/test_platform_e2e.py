@@ -47,7 +47,6 @@ def _load_isolated_apps(tmp_path: Path, *, configure_api_key: bool = True):
     ai_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
     ai_cfg.settings.ai_provider = "openai"
     ai_cfg.settings.openai_api_key = "sk-test-offline-mock-key" if configure_api_key else ""
-    ai_cfg.settings.gemini_api_key = ""
     ai_cfg.settings.data_dir = str(tmp_path / "ai_data")
 
     ai_main = importlib.import_module("app.main")

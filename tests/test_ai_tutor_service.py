@@ -27,8 +27,7 @@ def _build_prod_ai_app(tmp_path: Path, *, configure_api_key: bool = True):
     settings.ai_provider = "openai"
     settings.openai_api_key = "sk-test-offline-mock-key" if configure_api_key else ""
     settings.dashscope_api_key = ""
-    settings.gemini_api_key = ""
-    settings.asr_provider = "local_whisper"
+    settings.asr_provider = "dashscope"
     settings.data_dir = str(tmp_path / "ai_prod_runtime")
 
     return create_app(), CourseKnowledgeStore
@@ -460,7 +459,7 @@ def test_v1_dashscope_config_streaming_metadata_and_diagnostic_profile(tmp_path:
             headers=OPS_HEADERS,
             json={
                 "model_gateway": {
-                    "asr_provider": "gemini",
+                    "asr_provider": "dashscope",
                     "dashscope_api_base": "https://dashscope.aliyuncs.com/api/v1",
                     "dashscope_api_key": "sk-dashscope-secret-9876",
                 }
@@ -639,9 +638,8 @@ def test_personalized_quiz_requires_learning_history_without_fallback(tmp_path: 
     from app.core.config import settings
     from app.main import app as ai_app
 
-    old_dir, old_provider = settings.data_dir, settings.ai_provider
+    old_dir = settings.data_dir
     settings.data_dir = str(tmp_path)
-    settings.ai_provider = "local"
     try:
         with TestClient(ai_app) as client:
             res_empty = client.post(
@@ -652,7 +650,7 @@ def test_personalized_quiz_requires_learning_history_without_fallback(tmp_path: 
             assert res_empty.status_code == 400
             assert res_empty.json()["error"]["message"] == "请进行课程学习"
     finally:
-        settings.data_dir, settings.ai_provider = old_dir, old_provider
+        settings.data_dir = old_dir
 
 
 def test_rag_chained_followup_keeps_topic_anchor(monkeypatch):

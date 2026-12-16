@@ -1,6 +1,6 @@
 """公共认证、注册、刷新令牌、密码安全、课程分类与广场目录、选课、站内通知与反馈工单领域服务。"""
 from typing import Any
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.enums import (

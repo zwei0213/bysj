@@ -60,7 +60,7 @@ class PlatformSettings(BaseSettings):
     ai_http_timeout_seconds: float = 300.0
 
     # 可选：在业务后端集中配置大模型与接口密钥（非空项将在启动时经 /v1/ops/runtime-config 自动下发至 AI 服务）
-    ai_provider: str = ""  # 可选 openai | gemini
+    ai_provider: str = ""  # 可选 openai
     openai_base_url: str = ""
     openai_api_key: str = ""
     openai_model: str = ""
@@ -69,11 +69,7 @@ class PlatformSettings(BaseSettings):
     openai_ocr_model: str = ""
     dashscope_api_base: str = ""
     dashscope_api_key: str = ""
-    gemini_api_key: str = ""
-    gemini_model: str = ""
-    gemini_embedding_model: str = ""
     asr_provider: str = ""
-    whisper_model_size: str = ""
 
     # 首次空库初始化的系统超级管理员凭证（仅当 users 表为空时执行一次初始化）
     bootstrap_admin_username: str = "admin"

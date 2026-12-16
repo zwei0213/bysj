@@ -106,9 +106,10 @@ async function applyJobFilter() {
   try {
     const rawCourseKw = jobFilters.value.courseId.trim()
     const matchedCourse = (props.courses || []).find((c) => c.title === rawCourseKw || c.id === rawCourseKw)
+    const looksLikeCourseId = /^crs_[A-Za-z0-9_-]+$/i.test(rawCourseKw)
     const res = await adminApi.fetchAiJobs({
       ...jobFilters.value,
-      courseId: matchedCourse ? matchedCourse.id : (/^[\x00-\x7F]*$/.test(rawCourseKw) ? rawCourseKw : ''),
+      courseId: matchedCourse ? matchedCourse.id : (looksLikeCourseId ? rawCourseKw : ''),
     })
     localJobs.value = res.items || []
   } catch (err) {

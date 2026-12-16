@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from typing import Any
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
 from app.core.enums import ExamPaperStatus, QuestionReviewStatus, QuizSessionStatus, zh_audit_status
@@ -598,15 +598,16 @@ def update_course_exam(
     if cur_start and cur_end and cur_end <= cur_start:
         raise PlatformError("INVALID_EXAM_TIME_RANGE", "截止时间必须晚于开放开始时间", status_code=400)
 
-    if question_ids is not None or target_class_ids is not None:
+    publishing = status == ExamPaperStatus.PUBLISHED
+    if question_ids is not None or target_class_ids is not None or publishing:
         qids, snapshots, cids = _validate_exam_questions_and_classes(
             db,
             course_id=exam.course_id,
             question_ids=question_ids if question_ids is not None else (exam.question_ids_json or []),
             target_class_ids=target_class_ids if target_class_ids is not None else (exam.target_class_ids_json or []),
-            require_approved=(question_ids is not None),
+            require_approved=(question_ids is not None or publishing),
         )
-        if question_ids is not None:
+        if question_ids is not None or publishing:
             exam.question_ids_json = qids
             exam.questions_snapshot_json = snapshots
         if target_class_ids is not None:

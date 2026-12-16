@@ -157,7 +157,6 @@ watch(
 )
 
 async function refreshActiveDomain() {
-  loadedTabs.value.clear()
   await loadDomainData(activeDomain.value, { force: true })
 }
 

@@ -61,7 +61,14 @@ async function queryFilteredUsers() {
 
 async function createUser() {
   errorTip.value = ''
-  if (!newUser.value.username.trim() || !newUser.value.display_name.trim()) return
+  if (newUser.value.username.trim().length < 2) {
+    errorTip.value = '用户名至少需要 2 个字符'
+    return
+  }
+  if (!newUser.value.display_name.trim()) {
+    errorTip.value = '请填写显示名称'
+    return
+  }
   if (newUser.value.password.length < 8) {
     errorTip.value = '初始密码长度至少为 8 位'
     return

@@ -628,20 +628,25 @@ class CourseKnowledgeStore:
                 scored.append((min(0.99, round(sim, 4)), pl))
 
         scored.sort(key=lambda item: item[0], reverse=True)
-        return [
-            {
+
+        def _format_hit(score: float, pl: dict[str, Any]) -> dict[str, Any]:
+            meta = pl.get("metadata") or {}
+            ts = meta.get("start_sec")
+            if ts is None:
+                ts = meta.get("timestamp_sec")
+            return {
                 "chunk_id": pl["chunk_id"],
                 "source_id": pl["document_id"],
                 "source_type": pl["source_type"],
                 "title": pl["title"],
                 "snippet": pl["snippet"],
                 "score": score,
-                "video_id": (pl.get("metadata") or {}).get("video_id"),
-                "chapter_id": (pl.get("metadata") or {}).get("chapter_id"),
-                "timestamp_sec": (pl.get("metadata") or {}).get("start_sec"),
+                "video_id": meta.get("video_id"),
+                "chapter_id": meta.get("chapter_id"),
+                "timestamp_sec": ts,
             }
-            for score, pl in scored[:top_k]
-        ]
+
+        return [_format_hit(score, pl) for score, pl in scored[:top_k]]
 
     async def search_async(
         self,

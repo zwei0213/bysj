@@ -19,6 +19,7 @@ from app.models.entities import (
     ClassGroup,
     Course,
     CourseDocument,
+    CourseExam,
     CourseFaq,
     CourseTutorConfig,
     Enrollment,
@@ -324,6 +325,7 @@ async def delete_teacher_course(
     db.execute(delete(TutorThread).where(TutorThread.course_id == course_id))
     db.execute(delete(WrongQuestionRecord).where(WrongQuestionRecord.course_id == course_id))
     db.execute(delete(QuizSession).where(QuizSession.course_id == course_id))
+    db.execute(delete(CourseExam).where(CourseExam.course_id == course_id))
     db.execute(delete(QuestionBankItem).where(QuestionBankItem.course_id == course_id))
     db.execute(delete(Enrollment).where(Enrollment.course_id == course_id))
     db.execute(delete(ClassGroup).where(ClassGroup.course_id == course_id))

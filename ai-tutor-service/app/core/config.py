@@ -40,10 +40,6 @@ class AiServiceSettings(BaseSettings):
     dashscope_api_base: str = "https://dashscope.aliyuncs.com"
     dashscope_api_key: str = ""
     dashscope_asr_timeout_seconds: float = 300.0
-
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
-    gemini_embedding_model: str = "text-embedding-004"
     llm_timeout_seconds: float = 300.0
 
     # 可选 Qdrant HTTP 向量检索后端配置（未配置时默认使用嵌入式本地 Qdrant 稠密向量 + 稀疏词法双路混合检索）
@@ -51,12 +47,8 @@ class AiServiceSettings(BaseSettings):
     qdrant_api_key: str = ""
     qdrant_collection_prefix: str = "slp_kb"
 
-    # 视频语音识别 (ASR) 策略：默认使用阿里云百炼 Paraformer-v2 云端语音识别（无需本地 GPU）
+    # 视频语音识别 (ASR) 策略：默认使用阿里云百炼 Paraformer-v2 云端语音识别（支持 dashscope | openai | auto）
     asr_provider: str = "dashscope"
-    whisper_model_size: str = "small"
-    whisper_device: str = "cpu"
-    whisper_compute_type: str = "int8"
-    hf_endpoint: str = "https://hf-mirror.com"
 
     # 异步长任务最大并发 Worker 数（防止多路长视频同时转写耗尽 CPU/GPU 显存）
     max_concurrent_jobs: int = 2

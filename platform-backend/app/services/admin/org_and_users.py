@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.enums import TEACHER_APPROVAL_LABELS, TeacherApprovalStatus, USER_ROLE_LABELS, UserRole
 from app.core.errors import PlatformError, utc_now_iso
 from app.core.security import hash_password, validate_password_strength
-from app.models.entities import ChunkUploadSession, ClassGroup, Course, Enrollment, LearningEvent, Organization, QuizSession, RolePermissionConfig, SupportTicket, TutorMessage, TutorThread, UnansweredQuestion, User, UserNotification, VideoNote, WrongQuestionRecord
+from app.models.entities import ChunkUploadSession, ClassGroup, Course, CourseExam, Enrollment, LearningEvent, Organization, QuizSession, RolePermissionConfig, SupportTicket, TutorMessage, TutorThread, UnansweredQuestion, User, UserNotification, VideoNote, WrongQuestionRecord
 from app.services.audit_helper import record_audit
 from app.services.bootstrap_service import DEFAULT_ROLE_PERMISSIONS
 from app.services.catalog_service import create_user_notification
@@ -472,8 +472,9 @@ def delete_managed_user(db: Session, *, admin: User, user_id: str) -> dict[str, 
     if not target:
         raise PlatformError("USER_NOT_FOUND", "用户不存在", status_code=404)
 
-    # 若被删除教师名下存在课程，转交当前管理员托管避免外键约束冲突
+    # 若被删除教师名下存在课程或测验，转交当前管理员托管避免外键约束冲突
     db.execute(update(Course).where(Course.teacher_id == target.id).values(teacher_id=admin.id))
+    db.execute(update(CourseExam).where(CourseExam.teacher_id == target.id).values(teacher_id=admin.id))
     db.execute(delete(Enrollment).where(Enrollment.student_id == target.id))
     db.execute(delete(UserNotification).where(UserNotification.user_id == target.id))
     db.execute(delete(SupportTicket).where(SupportTicket.submitter_id == target.id))

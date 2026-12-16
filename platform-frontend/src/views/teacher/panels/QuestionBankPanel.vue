@@ -260,8 +260,12 @@ function toggleAnswerKey(targetObj, key) {
 }
 
 async function createManualQuestion() {
-  if (!manualForm.value.stem.trim() || creatingManual.value) return
+  if (creatingManual.value) return
   manualErrorTip.value = ''
+  if (manualForm.value.stem.trim().length < 2) {
+    manualErrorTip.value = '题干至少需要 2 个字符'
+    return
+  }
   const cleanedOptions = manualForm.value.options.map((o) => ({
     key: o.key,
     text: String(o.text || '').trim(),

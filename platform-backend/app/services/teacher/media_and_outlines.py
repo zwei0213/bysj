@@ -20,7 +20,6 @@ from app.models.common import generate_uid
 from app.models.entities import ChunkUploadSession, Course, CourseDocument, LearningEvent, OutlineVersion, User, VideoNote, VideoResource
 from app.services.audit_helper import record_audit
 from app.services.file_parser_service import (
-    parse_document_bytes,
     parse_document_bytes_async,
     parse_subtitle_bytes,
     probe_video_duration_sec,

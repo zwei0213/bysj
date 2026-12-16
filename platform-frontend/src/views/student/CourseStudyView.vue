@@ -163,10 +163,14 @@ async function loadCourse() {
     }
     const queryChapterId = route.query.chapterId ? String(route.query.chapterId) : ''
     const initialVid = route.query.videoId ? String(route.query.videoId) : (course.value.videos?.[0]?.id || '')
-    const initialSeek = Number(route.query.seek || 0)
+    const rawSeek = Number(route.query.seek || 0)
+    const initialSeek = Number.isFinite(rawSeek) && rawSeek > 0 ? rawSeek : 0
 
     if (queryChapterId) {
-      await jumpToChapterById(queryChapterId)
+      if (route.query.videoId && initialVid) {
+        await selectVideo(initialVid, 0)
+      }
+      await jumpToChapterById(queryChapterId, initialSeek > 0 ? initialSeek : null)
     } else if (initialVid) {
       await selectVideo(initialVid, initialSeek)
     }
@@ -326,6 +330,9 @@ function openSafeExternalOrMediaUrl(rawUrl) {
  * 处理点击 [课程讲义] 引用：自动切换讲义标签、展开讲义阅读区并高亮对应引用片段（或打开原件链接）。
  */
 async function handleOpenDocument(cit) {
+  if (!cit || cit.source_type === 'correction' || cit.source_type === 'teacher_qa') {
+    return
+  }
   const docs = course.value?.documents || []
   if (!docs.length) {
     if (cit.file_url) {
@@ -339,8 +346,7 @@ async function handleOpenDocument(cit) {
 
   const target =
     docs.find((d) => citDocId && d.id === citDocId) ||
-    docs.find((d) => citTitle && (d.title === citTitle || citTitle.includes(d.title) || d.title.includes(citTitle))) ||
-    docs[0]
+    docs.find((d) => citTitle && (d.title === citTitle || citTitle.includes(d.title) || d.title.includes(citTitle)))
 
   if (target) {
     activeStudyTab.value = 'docs'
@@ -354,6 +360,8 @@ async function handleOpenDocument(cit) {
     if (!target.content_text && target.file_url) {
       openSafeExternalOrMediaUrl(target.file_url)
     }
+  } else if (cit.file_url) {
+    openSafeExternalOrMediaUrl(cit.file_url)
   }
 }
 
@@ -427,18 +435,22 @@ function formatExamWindow(exam) {
 /**
  * 支持本视频及跨视频章节精确定位并跳转播放。
  */
-async function jumpToChapterById(chapterId) {
+async function jumpToChapterById(chapterId, overrideSeek = null) {
   activeQuizSession.value = null
   if (!chapterId) return
   activeStudyTab.value = 'video'
   await nextTick()
+
+  const seekTarget = typeof overrideSeek === 'number' && Number.isFinite(overrideSeek) && overrideSeek >= 0
+    ? overrideSeek
+    : null
 
   // 1. 先在当前已加载视频中查找
   const inCurrent = playback.value?.chapters?.find((c) => c.chapter_id === chapterId)
   if (inCurrent) {
     scrollSmooth(playerSectionEl.value)
     await nextTick()
-    scheduleTimer(() => playerRef.value?.seekTo(inCurrent.start_sec, true), 60)
+    scheduleTimer(() => playerRef.value?.seekTo(seekTarget ?? inCurrent.start_sec, true), 60)
     return
   }
 
@@ -456,7 +468,7 @@ async function jumpToChapterById(chapterId) {
         scrollSmooth(playerSectionEl.value)
         await nextTick()
         if (seq !== selectVideoSeq) return
-        scheduleTimer(() => playerRef.value?.seekTo(hit.start_sec, true), 90)
+        scheduleTimer(() => playerRef.value?.seekTo(seekTarget ?? hit.start_sec, true), 90)
         return
       }
     } catch {
@@ -464,9 +476,13 @@ async function jumpToChapterById(chapterId) {
     }
   }
 
-  // 兜底：若仍未匹配，至少加载首讲
+  // 兜底：若仍未匹配，至少加载首讲或定位到指定 seek
   if (!selectedVideoId.value && vids.length) {
-    await selectVideo(vids[0].id, 0)
+    await selectVideo(vids[0].id, seekTarget ?? 0)
+  } else if (seekTarget !== null && playback.value) {
+    scrollSmooth(playerSectionEl.value)
+    await nextTick()
+    scheduleTimer(() => playerRef.value?.seekTo(seekTarget, true), 90)
   }
 }
 

@@ -6,7 +6,7 @@ import re
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import InboxStatus, OutlineStatus, QuizSessionStatus, zh_audit_status
+from app.core.enums import InboxStatus, OutlineStatus, QuizSessionStatus
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import CourseDocument, CourseFaq, CourseTutorConfig, Enrollment, LearningEvent, OutlineVersion, QualitySample, QuestionBankItem, QuizSession, TutorMessage, UnansweredQuestion, User, VideoResource, WrongQuestionRecord
 from app.services.audit_helper import record_audit
@@ -55,13 +55,16 @@ async def resolve_unanswered_inbox_item(
     item.resolved_at = utc_now_iso()
 
     if sync_to_kb:
+        qa_metadata = dict(item.video_context_json or {})
+        if qa_metadata.get("start_sec") is None and qa_metadata.get("timestamp_sec") is not None:
+            qa_metadata["start_sec"] = qa_metadata["timestamp_sec"]
         idx = await ai_client.upsert_document(
             course_id=item.course_id,
             document_id=f"teacher_qa_{item.id}",
             title=f"教师权威答疑：{item.question[:40]}",
             source_type="teacher_qa",
             content=f"学生疑问：{item.question}\n授课教师解答：{item.teacher_answer}",
-            metadata=item.video_context_json or {},
+            metadata=qa_metadata,
             request_id=request_id,
             caller_role=teacher.role,
             caller_id=teacher.id,

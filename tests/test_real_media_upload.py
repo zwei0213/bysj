@@ -157,7 +157,6 @@ def _setup_apps(tmp_path: Path):
     ai_cfg.settings.webhook_signing_secret = PROD_WH_SECRET
     ai_cfg.settings.ai_provider = "openai"
     ai_cfg.settings.openai_api_key = "sk-test-offline-mock-key"
-    ai_cfg.settings.gemini_api_key = ""
     ai_cfg.settings.data_dir = str(tmp_path / "ai_data")
 
     ai_asr_mod = importlib.import_module("app.providers.asr_provider")

@@ -566,11 +566,7 @@ components:
         openai_ocr_model: { type: [string, "null"] }
         dashscope_api_base: { type: [string, "null"] }
         dashscope_api_key: { type: [string, "null"] }
-        gemini_api_key: { type: [string, "null"] }
-        gemini_model: { type: [string, "null"] }
-        gemini_embedding_model: { type: [string, "null"] }
         asr_provider: { type: [string, "null"] }
-        whisper_model_size: { type: [string, "null"] }
 
     AnnouncementCreateRequest:
       type: object

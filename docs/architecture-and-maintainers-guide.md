@@ -29,7 +29,6 @@
    - [`fullstack-feature-slice`](../.agents/skills/fullstack-feature-slice/SKILL.md)：用于按 `Entity -> ACL Client -> Service -> Router -> Vue Composable/View` 垂直切片新增完整业务功能。
 2. **可选插件扩展**：
    - 内置 `agy-customizations` / `plugin`：管理共享规则与技能包；
-   - **Gemini API 插件**（`antigravity-plugins-official/plugin/gemini-api`）：如需接入 Gemini 多模态能力时可参考启用；
    - 社区技能集（如 `antigravity-awesome-skills` 中的 FastAPI / Vue 3 Composition API / RAG 调优技能参考）。
 
 ---
@@ -38,7 +37,7 @@
 
 | 修改诉求 | 所属服务 | 只需修改的文件位置 | 是否跨服务影响 |
 | :--- | :--- | :--- | :--- |
-| 替换云端大模型为 DeepSeek / Qwen / OpenAI / Gemini | AI 服务 | 修改 `ai-tutor-service/.env` 中的 `AI_PROVIDER` 与 `API_KEY`（逻辑位于 `ai-tutor-service/app/providers/llm_provider.py`） | **无影响** |
+| 替换云端大模型为 DeepSeek / Qwen / OpenAI | AI 服务 | 修改 `ai-tutor-service/.env` 中的 `OPENAI_BASE_URL` / `OPENAI_MODEL` 与 `API_KEY`（逻辑位于 `ai-tutor-service/app/providers/llm_provider.py`） | **无影响** |
 | 将内置混合检索替换为外部 Qdrant / pgvector | AI 服务 | 替换或扩展 `ai-tutor-service/app/services/vector_store.py` 同名方法 | **无影响** |
 | 开发 V2 个性化引擎或自进化模块 | AI 服务 | 在 `ai-tutor-service/app/strategies/` 新建 `v2_*` 目录实现 `interfaces.py` 协议，并在 `registry.py` 绑定 `feature_flags` | **无影响** |
 | 将业务库从 SQLite 切换到 PostgreSQL | 业务后端 | 修改 `platform-backend/.env` 中 `DATABASE_URL=postgresql+psycopg://...` | **无影响** |

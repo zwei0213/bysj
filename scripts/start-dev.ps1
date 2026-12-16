@@ -1,4 +1,4 @@
-# 智能学习平台 — Windows 本地三服务启动脚本
+﻿# 智能学习平台 — Windows 本地三服务启动脚本
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $PythonExe = Join-Path $Root ".venv\Scripts\python.exe"
@@ -14,7 +14,22 @@ if ($LASTEXITCODE -ne 0) { throw "安全配置 (.env) 初始化失败 (exit code
 Write-Host "[1/3] 启动 AI 助教与推理服务 (ai-tutor-service -> http://127.0.0.1:8001) ..." -ForegroundColor Cyan
 Start-Process powershell -WorkingDirectory $AiDir -ArgumentList "-NoExit", "-Command", "..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001"
 
-Start-Sleep -Seconds 2
+$aiReady = $false
+$deadline = (Get-Date).AddSeconds(25)
+while ((Get-Date) -lt $deadline) {
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8001/healthz" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        if ($resp.StatusCode -eq 200) {
+            $aiReady = $true
+            break
+        }
+    } catch {
+        Start-Sleep -Milliseconds 500
+    }
+}
+if (-not $aiReady) {
+    Write-Warning "ai-tutor-service 在 25 秒内未就绪，将继续启动 platform-backend（请检查 8001 端口窗口日志）。"
+}
 
 Write-Host "[2/3] 启动智能学习业务后端 (platform-backend -> http://127.0.0.1:8000) ..." -ForegroundColor Cyan
 Start-Process powershell -WorkingDirectory $BackendDir -ArgumentList "-NoExit", "-Command", "..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000"

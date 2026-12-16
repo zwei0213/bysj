@@ -98,7 +98,7 @@ function openCreateCourseModal() {
 }
 
 async function createCourse(submitForReview = true) {
-  if (!newCourse.value.title.trim() || creatingCourse.value) return
+  if (newCourse.value.title.trim().length < 2 || creatingCourse.value) return
   creatingCourse.value = true
   createCourseErrorTip.value = ''
   try {
@@ -257,10 +257,10 @@ onUnmounted(() => {
             <span>{{ createCourseErrorTip }}</span>
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end;">
-            <button type="button" class="btn btn-outline" :disabled="creatingCourse || !newCourse.title.trim()" @click="createCourse(false)">
+            <button type="button" class="btn btn-outline" :disabled="creatingCourse || newCourse.title.trim().length < 2" @click="createCourse(false)">
               创建并存为草稿
             </button>
-            <button type="button" class="btn btn-primary" :disabled="creatingCourse || !newCourse.title.trim()" @click="createCourse(true)">
+            <button type="button" class="btn btn-primary" :disabled="creatingCourse || newCourse.title.trim().length < 2" @click="createCourse(true)">
               {{ creatingCourse ? '提交中...' : '创建课程并提交审核' }}
             </button>
           </div>

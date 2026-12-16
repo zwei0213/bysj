@@ -2,7 +2,6 @@ import math
 import re
 import time
 from typing import Any
-from app.core.config import settings
 from app.core.errors import AppError
 from app.core.text_utils import lexical_cosine_similarity
 from app.providers.asr_provider import asr_client

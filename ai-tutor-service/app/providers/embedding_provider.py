@@ -1,6 +1,6 @@
 """
 稠密向量嵌入适配层 (Dense Embedding Provider，基于 `litellm` 统一云端接口)。
-- 通过 OpenAI 兼容或 Gemini API Key 经 `litellm.embedding` / `litellm.aembedding` 生成高维语义向量；
+- 通过 OpenAI 兼容 API Key 经 `litellm.embedding` / `litellm.aembedding` 生成高维语义向量；
 - 未配置向量嵌入 Key 或上游调用失败时显式抛出 `AppError`，不做本地 64 维特征哈希兜底。
 """
 import asyncio
@@ -39,19 +39,11 @@ class EmbeddingClient:
             if settings.openai_base_url:
                 kwargs["api_base"] = settings.openai_base_url.rstrip("/")
             return kwargs
-
-        if provider == "gemini" and settings.gemini_api_key and settings.gemini_embedding_model:
-            model = settings.gemini_embedding_model.strip()
-            return {
-                "model": model if "/" in model else f"gemini/{model}",
-                "api_key": settings.gemini_api_key,
-                "timeout": 20.0,
-            }
         return None
 
     def _embedding_batch_size(self, kwargs: dict[str, Any]) -> int:
-        # 阿里云百炼 text-embedding-v4 单次上限为 10 条；Gemini batchEmbedContents 单次上限为 100 条
-        return 10 if kwargs.get("custom_llm_provider") == "openai" else 100
+        # 阿里云百炼 text-embedding-v4 单次上限为 10 条
+        return 10
 
     def embed_texts_with_status_sync(self, texts: list[str]) -> tuple[list[list[float]], bool]:
         if not texts:

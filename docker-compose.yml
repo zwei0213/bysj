@@ -36,14 +36,7 @@ services:
       OPENAI_OCR_MODEL: ${OPENAI_OCR_MODEL:-qwen-vl-ocr}
       DASHSCOPE_API_BASE: ${DASHSCOPE_API_BASE:-https://dashscope.aliyuncs.com}
       DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
-      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-text-embedding-004}
       ASR_PROVIDER: ${ASR_PROVIDER:-dashscope}
-      WHISPER_MODEL_SIZE: ${WHISPER_MODEL_SIZE:-small}
-      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
-      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
-      HF_ENDPOINT: ${HF_ENDPOINT:-https://hf-mirror.com}
       MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
       MAX_MEDIA_DOWNLOAD_MB: ${MAX_MEDIA_DOWNLOAD_MB:-10240}
       QDRANT_URL: ${QDRANT_URL:-}
@@ -58,14 +51,6 @@ services:
       - ai_runtime_data:/srv/ai-tutor-service/.ai_runtime_data
     networks:
       - backend_internal
-    # 如服务器配备 NVIDIA GPU 并已安装 nvidia-container-toolkit，可取消以下注释并将 WHISPER_DEVICE 设为 cuda、WHISPER_COMPUTE_TYPE 设为 float16：
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: 1
-    #           capabilities: [gpu]
 
   platform-backend:
     build:
@@ -93,7 +78,7 @@ services:
       ENFORCE_COURSE_STORAGE_QUOTA: ${ENFORCE_COURSE_STORAGE_QUOTA:-false}
       MEDIA_URL_TTL_SECONDS: ${MEDIA_URL_TTL_SECONDS:-604800}
       METRICS_REQUIRE_AUTH: ${METRICS_REQUIRE_AUTH:-false}
-      AI_HTTP_TIMEOUT_SECONDS: ${AI_HTTP_TIMEOUT_SECONDS:-65.0}
+      AI_HTTP_TIMEOUT_SECONDS: ${AI_HTTP_TIMEOUT_SECONDS:-300.0}
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       JWT_SECRET: ${JWT_SECRET:?请先运行 python scripts/init-prod-env.py 生成 JWT_SECRET}
       JWT_EXPIRE_HOURS: ${JWT_EXPIRE_HOURS:-12}

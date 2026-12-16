@@ -1,34 +1,23 @@
 """
-多源级联视频语音转写适配器 (Cascading ASR Provider: 阿里云百炼 Paraformer-v2 + OpenAI 兼容 + Local Faster-Whisper)。
-优先级策略：
-1. `ASR_PROVIDER=dashscope`（默认，或 `auto` 且配置了 DashScope/阿里云百炼 Key）：上传轻量 16kHz 单声道音频至百炼临时空间并调用 `paraformer-v2` 异步识别，获取毫秒级句级时间戳；
-2. `ASR_PROVIDER=openai`（或 `auto` 且配置了非百炼 OpenAI 兼容 Key）：调用 `/audio/transcriptions` (`verbose_json` 秒级时间戳)；
-3. `ASR_PROVIDER=local_whisper`（或 `auto` 且未配置云端语音 Key）：启用本地 `faster-whisper` 模型（内置 PyAV 解码器，无需系统安装 ffmpeg.exe，自带 VAD 静音过滤）；
-4. 若视频无音轨则返回空列表；若所选云端语音通道未配置 Key 或调用失败，显式报错，不做静默伪造兜底。
+阿里云百炼视频语音转写适配器 (DashScope Paraformer-v2 ASR Provider)。
+策略：
+1. 统一使用阿里云百炼 DashScope (`ASR_PROVIDER=dashscope`)：提取轻量 16kHz 单声道 WAV 音频，上传至百炼临时空间并调用 `paraformer-v2` 异步识别，获取毫秒级句级时间戳；
+2. 若视频无音轨则返回空列表；若未配置百炼 API Key、策略非 `dashscope` 或调用失败，显式报错，不做本地或静默伪造兜底。
 """
 import asyncio
 from dataclasses import dataclass
-import json
 import logging
-import os
 from pathlib import Path
-import sys
-import threading
 import time
 from typing import Any
 from urllib.parse import urljoin, urlparse
 import uuid
-import wave
 import httpx
-import numpy as np
 from app.core.config import settings
 from app.core.errors import AppError
 from app.core.url_safety import build_pinned_request_args, resolve_safe_outbound_target
 
 logger = logging.getLogger(__name__)
-_DLL_REG_LOCK = threading.Lock()
-_DLL_DIR_HANDLES: list[Any] = []
-_REGISTERED_DLL_DIRS: set[str] = set()
 _MAX_MEDIA_REDIRECTS = 3
 
 
@@ -42,9 +31,6 @@ class AsrResult:
 
 class CascadingAsrClient:
     def __init__(self) -> None:
-        self._whisper_lock = threading.Lock()
-        self._whisper_model: Any = None
-        self._whisper_model_key: tuple[str, str, str] | None = None
         self._media_transport: httpx.AsyncBaseTransport | None = None
         self._dashscope_transport: httpx.AsyncBaseTransport | None = None
 
@@ -102,86 +88,37 @@ class CascadingAsrClient:
                     degraded=False,
                 )
 
-            mode = settings.asr_provider.lower().strip()
-            if mode == "gemini":
-                mode = "dashscope"
+            mode = settings.asr_provider.lower().strip() or "dashscope"
+            if mode != "dashscope":
+                raise AppError(
+                    "UNSUPPORTED_ASR_PROVIDER",
+                    f"不支持的语音识别策略 '{mode}'，当前仅支持阿里云百炼 (dashscope)。",
+                    status_code=400,
+                )
             dashscope_key = (settings.dashscope_api_key or settings.openai_api_key).strip()
-            is_dashscope_base = "dashscope" in (settings.openai_base_url or "").lower() or "aliyuncs.com" in (settings.openai_base_url or "").lower()
-
-            if mode == "dashscope" and not dashscope_key:
+            if not dashscope_key:
                 raise AppError(
                     "AI_API_NOT_CONFIGURED",
-                    "语音识别通道已设为阿里云百炼 (DashScope)，但未配置 API Key。",
-                    status_code=400,
-                )
-            if mode == "openai" and not settings.openai_api_key.strip():
-                raise AppError(
-                    "AI_API_NOT_CONFIGURED",
-                    "语音识别通道已设为 OpenAI，但未配置 OPENAI_API_KEY。",
+                    "未配置阿里云百炼 (DashScope) API Key：请在管理后台「模型与安全设置」或 .env 中填写百炼 API Key。",
                     status_code=400,
                 )
 
-            # 方案 B-0：阿里云百炼 DashScope Paraformer-v2 语音识别（带毫秒级句级时间戳）
-            use_dashscope = (
-                mode == "dashscope"
-                or (
-                    mode == "auto"
-                    and settings.ai_provider.lower() == "openai"
-                    and (bool(settings.dashscope_api_key.strip()) or is_dashscope_base)
+            # 阿里云百炼 DashScope Paraformer-v2 语音识别（带毫秒级句级时间戳）
+            try:
+                segs = await self._transcribe_via_dashscope(extracted_wav, probed_duration or 300)
+                asr_model_used = self._resolve_dashscope_asr_model()
+                return AsrResult(
+                    segments=segs,
+                    provider_used=f"dashscope_{asr_model_used}",
+                    duration_sec=probed_duration,
+                    degraded=False,
                 )
-            ) and bool(dashscope_key)
-            if use_dashscope:
-                try:
-                    segs = await self._transcribe_via_dashscope(extracted_wav, probed_duration or 300)
-                    asr_model_used = self._resolve_dashscope_asr_model()
-                    if segs or mode == "dashscope":
-                        return AsrResult(
-                            segments=segs,
-                            provider_used=f"dashscope_{asr_model_used}",
-                            duration_sec=probed_duration,
-                            degraded=False,
-                        )
-                except Exception as exc:
-                    if mode == "dashscope":
-                        raise AppError(
-                            "ASR_PROVIDER_CALL_FAILED",
-                            f"调用阿里云百炼语音识别接口失败：{exc}",
-                            status_code=502,
-                        ) from exc
-                    logger.warning("DashScope ASR failed in auto mode, trying next ASR provider: %s", exc)
-
-            # 方案 B-1：OpenAI 兼容云端 Whisper API
-            use_openai = (
-                mode == "openai"
-                or (mode == "auto" and settings.ai_provider.lower() == "openai" and not is_dashscope_base)
-            ) and bool(settings.openai_api_key.strip())
-            if use_openai:
-                try:
-                    segs = await self._transcribe_via_openai(extracted_wav)
-                    if segs or mode == "openai":
-                        return AsrResult(
-                            segments=segs,
-                            provider_used="openai_whisper_api",
-                            duration_sec=probed_duration,
-                            degraded=False,
-                        )
-                except Exception as exc:
-                    if mode == "openai":
-                        raise AppError(
-                            "ASR_PROVIDER_CALL_FAILED",
-                            f"调用 OpenAI 语音识别接口失败：{exc}",
-                            status_code=502,
-                        ) from exc
-                    logger.warning("OpenAI ASR failed in auto mode, trying local_whisper: %s", exc)
-
-            # 方案 A：本地 Faster-Whisper 语音识别（当显式指定 local_whisper 或 auto 且未配置/未命中云端通道）
-            segs = await asyncio.to_thread(self._transcribe_via_local_whisper, extracted_wav)
-            return AsrResult(
-                segments=segs,
-                provider_used=f"local_faster_whisper({settings.whisper_model_size})",
-                duration_sec=probed_duration,
-                degraded=False,
-            )
+            except Exception as exc:
+                raise AppError(
+                    "ASR_PROVIDER_CALL_FAILED",
+                    f"调用阿里云百炼语音识别接口失败：{exc}",
+                    status_code=502,
+                ) from exc
         except AppError:
             raise
         except RuntimeError:
@@ -260,8 +197,8 @@ class CascadingAsrClient:
     @staticmethod
     def _extract_16k_mono_wav(input_path: Path, output_wav: Path) -> tuple[bool, int | None]:
         """
-        使用 PyAV（随 faster-whisper 内置编译好的 FFmpeg 库，无需系统安装 ffmpeg.exe）
-        探测视频真实时长并将音轨重采样为 16kHz 单声道 WAV，兼顾云端上传体积与本地 Whisper 推理速度。
+        使用 PyAV（内置编译好的 FFmpeg 库，无需系统安装 ffmpeg.exe）
+        探测视频真实时长并将音轨重采样为 16kHz 单声道 WAV，降低云端语音识别上传体积。
         """
         import av
 
@@ -287,47 +224,6 @@ class CascadingAsrClient:
                     out_container.mux(packet)
 
             return True, duration_sec
-
-    @staticmethod
-    def _resolve_openai_asr_base_url() -> str:
-        raw = (settings.openai_base_url or "").strip().rstrip("/")
-        if not raw or "dashscope" in raw.lower() or "aliyuncs.com" in raw.lower():
-            return "https://api.openai.com/v1"
-        return raw
-
-    @staticmethod
-    def _resolve_openai_asr_model() -> str:
-        raw = (settings.openai_asr_model or "").strip()
-        if not raw or raw.lower().startswith("paraformer"):
-            return "whisper-1"
-        return raw
-
-    async def _transcribe_via_openai(self, wav_path: Path) -> list[dict[str, Any]]:
-        url = f"{self._resolve_openai_asr_base_url()}/audio/transcriptions"
-        asr_model = self._resolve_openai_asr_model()
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            with wav_path.open("rb") as audio_file:
-                resp = await client.post(
-                    url,
-                    headers={"Authorization": f"Bearer {settings.openai_api_key}"},
-                    data={"model": asr_model, "response_format": "verbose_json"},
-                    files={"file": ("audio.wav", audio_file, "audio/wav")},
-                )
-                resp.raise_for_status()
-                payload = resp.json()
-
-        segments = []
-        for seg in payload.get("segments") or []:
-            text = str(seg.get("text", "")).strip()
-            if text:
-                segments.append({
-                    "start_sec": max(0, int(float(seg.get("start", 0)))),
-                    "end_sec": max(1, int(float(seg.get("end", 1)))),
-                    "text": text,
-                })
-        if not segments and payload.get("text"):
-            segments.append({"start_sec": 0, "end_sec": 60, "text": str(payload["text"]).strip()})
-        return segments
 
     @staticmethod
     def _resolve_dashscope_asr_model() -> str:
@@ -486,119 +382,6 @@ class CascadingAsrClient:
                 txt = str(transcript["text"]).strip()
                 if txt:
                     segments.append({"start_sec": 0, "end_sec": max(1, duration_sec), "text": txt})
-        return segments
-
-    @staticmethod
-    def _register_nvidia_pip_dll_dirs() -> None:
-        """若在虚拟环境中通过 pip 安装了 nvidia-cublas-cu12 / nvidia-cudnn-cu12，自动注册其 DLL 目录。"""
-        if os.name != "nt":
-            return
-        import site
-
-        with _DLL_REG_LOCK:
-            candidate_roots = [Path(p) for p in site.getsitepackages()]
-            for root in candidate_roots:
-                nvidia_dir = root / "nvidia"
-                if not nvidia_dir.is_dir():
-                    continue
-                for bin_dir in nvidia_dir.glob("*/bin"):
-                    if bin_dir.is_dir():
-                        bin_str = str(bin_dir)
-                        if bin_str not in _REGISTERED_DLL_DIRS:
-                            _REGISTERED_DLL_DIRS.add(bin_str)
-                            try:
-                                _DLL_DIR_HANDLES.append(os.add_dll_directory(bin_str))
-                            except OSError:
-                                pass
-                        cur_path = os.environ.get("PATH", "")
-                        if bin_str not in cur_path:
-                            os.environ["PATH"] = f"{bin_str};{cur_path}"
-
-    @staticmethod
-    def _resolve_whisper_device_and_compute() -> tuple[str, str]:
-        req_dev = (settings.whisper_device or "auto").strip().lower()
-        req_compute = (settings.whisper_compute_type or "int8").strip().lower()
-        if req_dev == "cpu":
-            return "cpu", req_compute if req_compute in ("int8", "float32") else "int8"
-        try:
-            import ctypes
-            import ctranslate2
-
-            CascadingAsrClient._register_nvidia_pip_dll_dirs()
-            if ctranslate2.get_cuda_device_count() > 0:
-                if sys.platform == "win32":
-                    ctypes.WinDLL("cublas64_12.dll")
-                    ctypes.WinDLL("cudnn_ops64_9.dll")
-                else:
-                    ctypes.CDLL("libcublas.so.12")
-                return "cuda", "float16" if req_dev == "auto" else req_compute
-        except Exception:
-            if req_dev == "cuda":
-                logger.warning("Requested CUDA for Whisper, but CUDA/cuDNN runtime libraries are missing; falling back to CPU int8.")
-        return "cpu", "int8"
-
-    def _get_or_load_whisper_model(self, model_size: str, device: str, compute_type: str) -> Any:
-        from faster_whisper import WhisperModel
-
-        key = (model_size, device, compute_type)
-        with self._whisper_lock:
-            if self._whisper_model is not None and self._whisper_model_key == key:
-                return self._whisper_model
-
-            model_cache = Path(settings.data_dir) / "whisper_models"
-            model_cache.mkdir(parents=True, exist_ok=True)
-            logger.info("Loading local Faster-Whisper model '%s' on %s (%s)...", model_size, device, compute_type)
-            try:
-                self._whisper_model = WhisperModel(
-                    model_size,
-                    device=device,
-                    compute_type=compute_type,
-                    download_root=str(model_cache),
-                )
-                self._whisper_model_key = key
-            except Exception as exc:
-                if device == "cuda":
-                    logger.warning("Failed to initialize Whisper '%s' on CUDA (%s), falling back to CPU int8.", model_size, exc)
-                    self._whisper_model = WhisperModel(
-                        model_size,
-                        device="cpu",
-                        compute_type="int8",
-                        download_root=str(model_cache),
-                    )
-                    self._whisper_model_key = (model_size, "cpu", "int8")
-                else:
-                    raise
-            return self._whisper_model
-
-    def _transcribe_via_local_whisper(self, wav_path: Path) -> list[dict[str, Any]]:
-        if settings.hf_endpoint:
-            os.environ.setdefault("HF_ENDPOINT", settings.hf_endpoint)
-
-        model_size = (settings.whisper_model_size or "small").strip() or "small"
-        device, compute_type = self._resolve_whisper_device_and_compute()
-        model = self._get_or_load_whisper_model(model_size, device, compute_type)
-
-        with wave.open(str(wav_path), "rb") as wf:
-            raw_frames = wf.readframes(wf.getnframes())
-        if not raw_frames:
-            return []
-        audio_input = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
-
-        raw_segments, _info = model.transcribe(
-            audio_input,
-            beam_size=5,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-        )
-        segments: list[dict[str, Any]] = []
-        for seg in raw_segments:
-            txt = seg.text.strip()
-            if txt:
-                segments.append({
-                    "start_sec": max(0, int(seg.start)),
-                    "end_sec": max(int(seg.start) + 1, int(round(seg.end))),
-                    "text": txt,
-                })
         return segments
 
 

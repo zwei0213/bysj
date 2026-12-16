@@ -227,7 +227,7 @@ export const adminApi = {
   patchTicket(ticketId, payload) {
     return apiRequest(`/api/v1/admin/tickets/${encodeURIComponent(ticketId)}`, { method: 'PATCH', body: payload })
   },
-  fetchAuditLogs({ role = '', action = '', keyword = '', startDate = '', endDate = '' } = {}) {
+  fetchAuditLogs({ role = '', action = '', keyword = '', startDate = '', endDate = '', limit = 500 } = {}) {
     const params = new URLSearchParams()
     if (role) {
       params.set('actor_role', role)
@@ -236,6 +236,7 @@ export const adminApi = {
     if (keyword && keyword.trim()) params.set('keyword', keyword.trim())
     if (startDate) params.set('start_date', startDate)
     if (endDate) params.set('end_date', endDate)
+    if (limit) params.set('limit', String(limit))
     const qs = params.toString()
     return apiRequest(`/api/v1/admin/audit-logs${qs ? `?${qs}` : ''}`)
   },

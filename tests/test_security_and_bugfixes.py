@@ -5,8 +5,6 @@ AI 运行时配置白名单/404 统一信封/SSE 跨 Token 脱敏/幂等键冲�
 考试 HITL/限时提交/错题去重/批量重复导入/公式注入/管理员防自锁、
 以及 MP4 mvhd v1 解包与 OpenAPI 重复键校验。
 """
-import asyncio
-from datetime import datetime, timedelta, timezone
 import importlib
 import os
 from pathlib import Path
@@ -203,22 +201,18 @@ def test_ai_service_security_and_edge_fixes(tmp_path: Path):
             ai_settings.ai_provider = orig_provider
             ai_settings.openai_api_key = orig_api_key
 
-        # OpenAI Whisper ASR 应自动避开 DashScope compatible-mode 地址与 paraformer 模型名
+        # 语音识别已统一锁定为阿里云百炼 DashScope，移除非百炼 OpenAI Whisper / auto 回退
         asr_mod = importlib.import_module("app.providers.asr_provider")
-        orig_base = ai_settings.openai_base_url
+        assert not hasattr(asr_mod.CascadingAsrClient, "_resolve_openai_asr_base_url")
+        assert not hasattr(asr_mod.CascadingAsrClient, "_transcribe_via_openai")
         orig_asr_model = ai_settings.openai_asr_model
         try:
-            ai_settings.openai_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-            ai_settings.openai_asr_model = "paraformer-v2"
-            assert asr_mod.CascadingAsrClient._resolve_openai_asr_base_url() == "https://api.openai.com/v1"
-            assert asr_mod.CascadingAsrClient._resolve_openai_asr_model() == "whisper-1"
+            ai_settings.openai_asr_model = "whisper-1"
+            assert asr_mod.CascadingAsrClient._resolve_dashscope_asr_model() == "paraformer-v2"
 
-            ai_settings.openai_base_url = "https://custom-openai.example.com/v1/"
-            ai_settings.openai_asr_model = "gpt-4o-transcribe"
-            assert asr_mod.CascadingAsrClient._resolve_openai_asr_base_url() == "https://custom-openai.example.com/v1"
-            assert asr_mod.CascadingAsrClient._resolve_openai_asr_model() == "gpt-4o-transcribe"
+            ai_settings.openai_asr_model = "paraformer-8k-v2"
+            assert asr_mod.CascadingAsrClient._resolve_dashscope_asr_model() == "paraformer-8k-v2"
         finally:
-            ai_settings.openai_base_url = orig_base
             ai_settings.openai_asr_model = orig_asr_model
 
 
@@ -1128,5 +1122,154 @@ def test_batch_assign_role_filter_org_validation_migration_conn_and_upload_lock_
         assert "teacher_status" in cols
         assert run_incremental_migrations(conn) == []
     mig_engine.dispose()
+
+
+def test_course_exam_fk_delete_hitl_publish_guard_and_unpublished_outline_isolation(tmp_path: Path):
+    plat_app, _ = _boot_dual_apps(tmp_path)
+
+    with TestClient(plat_app) as client:
+        adm_h = _login(client, "admin", ADMIN_PWD)
+        tea_u = client.post(
+            "/api/v1/admin/users",
+            headers=adm_h,
+            json={"username": "exam_tea", "password": "TeaExam#2026", "display_name": "测验教师", "role": "teacher"},
+        ).json()["data"]
+        client.post(
+            "/api/v1/admin/users",
+            headers=adm_h,
+            json={"username": "exam_stu", "password": "StuExam#2026", "display_name": "测验学生", "role": "student"},
+        )
+        tea_h = _login(client, "exam_tea", "TeaExam#2026")
+        stu_h = _login(client, "exam_stu", "StuExam#2026")
+
+        crs1 = client.post(
+            "/api/v1/teacher/courses",
+            headers=tea_h,
+            json={"code": "EX-101", "title": "测验级联删除测试课", "category": "计算机"},
+        ).json()["data"]
+        crs2 = client.post(
+            "/api/v1/teacher/courses",
+            headers=tea_h,
+            json={"code": "EX-102", "title": "教师注销继承测试课", "category": "计算机"},
+        ).json()["data"]
+        client.patch(f"/api/v1/admin/courses/{crs1['id']}/governance", headers=adm_h, json={"status": "published"})
+        client.patch(f"/api/v1/admin/courses/{crs2['id']}/governance", headers=adm_h, json={"status": "published"})
+        client.post(f"/api/v1/courses/{crs2['id']}/enrollments", headers=stu_h)
+
+        q_res = client.post(
+            f"/api/v1/teacher/courses/{crs1['id']}/questions",
+            headers=tea_h,
+            json={
+                "question_type": "single_choice",
+                "stem": "关于事务隔离级别的说法正确的是？",
+                "options": [{"key": "A", "text": "可串行化最高"}, {"key": "B", "text": "读未提交最高"}],
+                "answer": ["A"],
+            },
+        )
+        assert q_res.status_code == 201, q_res.text
+        qid1 = q_res.json()["data"]["id"]
+
+        ex1 = client.post(
+            f"/api/v1/teacher/courses/{crs1['id']}/exams",
+            headers=tea_h,
+            json={"title": "期中测验", "question_ids": [qid1], "publish_immediately": False},
+        )
+        assert ex1.status_code == 201, ex1.text
+        ex1_id = ex1.json()["data"]["id"]
+
+        # 1. 试题改为 rejected 后，仅传 status=published 更新测验不得绕过 HITL 审核
+        rej = client.patch(
+            f"/api/v1/teacher/questions/{qid1}",
+            headers=tea_h,
+            json={"review_status": "rejected"},
+        )
+        assert rej.status_code == 200
+        bypass_pub = client.patch(
+            f"/api/v1/teacher/exams/{ex1_id}",
+            headers=tea_h,
+            json={"status": "published"},
+        )
+        assert bypass_pub.status_code == 400
+        assert bypass_pub.json()["error"]["code"] == "UNAPPROVED_EXAM_QUESTIONS"
+
+        # 2. 存在 CourseExam 时删除课程不能触发 SQLite FK 报错
+        del_crs1 = client.delete(f"/api/v1/teacher/courses/{crs1['id']}", headers=tea_h)
+        assert del_crs1.status_code == 200, del_crs1.text
+
+        # 3. 另一门课建立测验后删除教师账号，CourseExam.teacher_id 应随课程一并转交管理员而不报 FK 错
+        q2 = client.post(
+            f"/api/v1/teacher/courses/{crs2['id']}/questions",
+            headers=tea_h,
+            json={
+                "question_type": "true_false",
+                "stem": "外键约束可以保证引用完整性。",
+                "options": [{"key": "A", "text": "正确"}, {"key": "B", "text": "错误"}],
+                "answer": ["A"],
+            },
+        ).json()["data"]
+        ex2 = client.post(
+            f"/api/v1/teacher/courses/{crs2['id']}/exams",
+            headers=tea_h,
+            json={"title": "期末测验", "question_ids": [q2["id"]], "publish_immediately": True},
+        )
+        assert ex2.status_code == 201, ex2.text
+
+        # 4. 未发布大纲 (draft_review) 的视频章节不得泄露给学生 chapter_practice 自测
+        vid_draft = client.post(
+            f"/api/v1/teacher/courses/{crs2['id']}/videos",
+            headers=tea_h,
+            json={
+                "title": "未发布保密章节视频",
+                "duration_sec": 120,
+                "raw_transcript_text": "00:00 未公开内部讲稿内容。",
+                "run_inline": True,
+            },
+        )
+        assert vid_draft.status_code == 202
+        draft_vid_id = vid_draft.json()["data"]["video_id"]
+        draft_vers = client.get(f"/api/v1/teacher/videos/{draft_vid_id}/outline-versions", headers=tea_h).json()["data"]
+        draft_ch_id = draft_vers["versions"][0]["chapters"][0]["chapter_id"]
+
+        from app.clients.ai_service_client import ai_client as plat_ai_client
+
+        orig_gen = plat_ai_client.generate_assessments
+        seen_scopes: list[dict] = []
+
+        async def _capture_gen(payload, **kwargs):
+            seen_scopes.append(payload.get("scope") or {})
+            return {
+                "questions": [
+                    {
+                        "question_type": "true_false",
+                        "stem": "测试通用题干。",
+                        "options": [{"key": "A", "text": "正确"}, {"key": "B", "text": "错误"}],
+                        "answer": ["A"],
+                        "explanation": "解析",
+                        "difficulty": "easy",
+                        "knowledge_point": "核心概念",
+                    }
+                ]
+            }
+
+        plat_ai_client.generate_assessments = _capture_gen
+        try:
+            q_res_stu = client.post(
+                f"/api/v1/courses/{crs2['id']}/quiz-sessions",
+                headers=stu_h,
+                json={"session_type": "chapter_practice", "video_id": draft_vid_id, "chapter_id": draft_ch_id, "count": 1},
+            )
+            assert q_res_stu.status_code == 201, q_res_stu.text
+            assert len(seen_scopes) == 1
+            assert seen_scopes[0].get("video_id") is None
+            assert seen_scopes[0].get("video_title") != "未发布保密章节视频"
+        finally:
+            plat_ai_client.generate_assessments = orig_gen
+
+        del_tea = client.delete(f"/api/v1/admin/users/{tea_u['id']}", headers=adm_h)
+        assert del_tea.status_code == 200, del_tea.text
+        adm_exams = client.get(f"/api/v1/teacher/courses/{crs2['id']}/exams", headers=adm_h)
+        assert adm_exams.status_code == 200
+        assert len(adm_exams.json()["data"]["items"]) == 1
+
 
 

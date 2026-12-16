@@ -6,11 +6,11 @@ import threading
 from typing import Any
 import uuid
 import weakref
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import CourseStatus, ExamPaperStatus, OutlineStatus, QuizSessionStatus, QuizSessionType, UserRole
+from app.core.enums import ExamPaperStatus, OutlineStatus, QuizSessionStatus, QuizSessionType, UserRole
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import ClassGroup, Course, CourseDocument, CourseExam, Enrollment, LearningEvent, OutlineVersion, QuizSession, TutorMessage, User, VideoResource, WrongQuestionRecord
 
@@ -56,6 +56,7 @@ def _resolve_chapter_context(
         select(VideoResource).where(
             VideoResource.course_id == course_id,
             VideoResource.is_hidden.is_(False),
+            VideoResource.outline_status == OutlineStatus.PUBLISHED,
         )
     ).all()
     vid_map = {v.id: v for v in videos}

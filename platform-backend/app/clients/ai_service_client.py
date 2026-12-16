@@ -480,14 +480,17 @@ class AiServiceClient:
         request_id: str | None = None,
     ) -> dict[str, Any]:
         params = {
-            k: v
-            for k, v in {
-                "status": status,
-                "course_id": course_id,
-                "start_time": start_time,
-                "end_time": end_time,
-            }.items()
-            if v
+            **{
+                k: v
+                for k, v in {
+                    "status": status,
+                    "course_id": course_id,
+                    "start_time": start_time,
+                    "end_time": end_time,
+                }.items()
+                if v
+            },
+            "page_size": 100,
         }
         try:
             return await self._request("ops", "GET", "/v1/ops/jobs", params=params, request_id=request_id)

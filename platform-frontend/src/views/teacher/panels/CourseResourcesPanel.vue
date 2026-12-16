@@ -115,11 +115,16 @@ onMounted(loadCategories)
 
 async function saveCourseMetadata(overrideStatus = null) {
   if (!props.course?.id || savingCourse.value) return
+  const cleanTitle = editCourseForm.value.title.trim()
+  if (cleanTitle.length < 2) {
+    settingsErrorTip.value = '课程标题至少需要 2 个字符'
+    return
+  }
   settingsErrorTip.value = ''
   savingCourse.value = true
   try {
     const payload = {
-      title: editCourseForm.value.title.trim(),
+      title: cleanTitle,
       subtitle: editCourseForm.value.subtitle.trim(),
       category: editCourseForm.value.category.trim(),
       description: editCourseForm.value.description,

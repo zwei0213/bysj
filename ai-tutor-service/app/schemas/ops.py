@@ -26,7 +26,7 @@ class FeedbackSampleDTO(BaseModel):
 
 
 class RuntimeConfigPatchDTO(BaseModel):
-    active_provider: Literal["openai", "gemini"] | None = None
+    active_provider: Literal["openai"] | None = None
     confidence_threshold: float | None = Field(default=None, ge=0.05, le=0.95)
     feature_flags: dict[str, bool] | None = None
     safety_filter: dict[str, Any] | None = None
@@ -40,11 +40,7 @@ class RuntimeConfigPatchDTO(BaseModel):
     openai_ocr_model: str | None = None
     dashscope_api_base: str | None = None
     dashscope_api_key: str | None = None
-    gemini_api_key: str | None = None
-    gemini_model: str | None = None
-    gemini_embedding_model: str | None = None
     asr_provider: str | None = None
-    whisper_model_size: str | None = None
 
     @field_validator("rate_limit_per_minute")
     @classmethod
