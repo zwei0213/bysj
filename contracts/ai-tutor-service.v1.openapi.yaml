@@ -107,13 +107,14 @@ components:
             request_id: { type: string }
     JobCreateRequest:
       type: object
-      required: [job_type, course_id, payload]
+      required: [job_type, course_id]
       properties:
         job_type:
           type: string
           enum: [video_chapterization, knowledge_index_build]
         course_id:
           type: string
+          minLength: 1
         callback_url:
           type: [string, "null"]
           format: uri
@@ -376,6 +377,7 @@ components:
               course_id: { type: string }
               video_id: { type: [string, "null"] }
               chapter_id: { type: [string, "null"] }
+              document_id: { type: [string, "null"] }
               start_sec: { type: [integer, "null"] }
               title: { type: string }
               summary: { type: string }
@@ -393,6 +395,8 @@ components:
           minimum: 1
           maximum: 10
           default: 4
+        caller_role: { type: [string, "null"] }
+        caller_id: { type: [string, "null"] }
     RecommendationItem:
       type: object
       required: [item_id, item_type, course_id, title, score, priority_tag, reason]
@@ -402,6 +406,7 @@ components:
         course_id: { type: string }
         video_id: { type: [string, "null"] }
         chapter_id: { type: [string, "null"] }
+        document_id: { type: [string, "null"] }
         start_sec: { type: [integer, "null"] }
         title: { type: string }
         score: { type: number }
@@ -412,6 +417,7 @@ components:
       required: [strategy_used, items]
       properties:
         strategy_used: { type: string }
+        degraded: { type: boolean, default: false }
         items:
           type: array
           items: { $ref: "#/components/schemas/RecommendationItem" }
@@ -426,11 +432,15 @@ components:
             type: object
             properties:
               question: { type: string }
+              context_question: { type: [string, "null"] }
+              chapter_title: { type: [string, "null"] }
               confidence: { type: number }
               needs_teacher_review: { type: boolean }
         known_knowledge_points:
           type: array
           items: { type: string }
+        caller_role: { type: [string, "null"] }
+        caller_id: { type: [string, "null"] }
     QuestionClusterItem:
       type: object
       required: [topic_label, question_count, avg_confidence, unanswered_count, sample_questions, teaching_suggestion]
@@ -448,6 +458,7 @@ components:
       required: [strategy_used, clusters]
       properties:
         strategy_used: { type: string }
+        degraded: { type: boolean, default: false }
         clusters:
           type: array
           items: { $ref: "#/components/schemas/QuestionClusterItem" }
@@ -817,7 +828,7 @@ paths:
               $ref: "#/components/schemas/TutorReplyRequest"
       responses:
         "200":
-          description: SSE 事件流（delta 文本分片 + done 结构化结果或 error 事件）
+          description: SSE 事件流（status 检索思考状态 + delta 文本分片 + done 结构化结果或 error 事件）
           content:
             text/event-stream:
               schema: { type: string }
@@ -861,6 +872,8 @@ paths:
       summary: 基于学习历史与知识点相似度的轻量个性化内容推荐
       parameters:
         - $ref: "#/components/parameters/RequestIdHeader"
+        - $ref: "#/components/parameters/CallerRoleHeader"
+        - $ref: "#/components/parameters/CallerIdHeader"
       requestBody:
         required: true
         content:
@@ -877,12 +890,19 @@ paths:
                 properties:
                   data: { $ref: "#/components/schemas/RecommendationResponse" }
                   meta: { $ref: "#/components/schemas/ResponseMeta" }
+        "429":
+          description: 超出当前角色每分钟 AI 调用配额
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   /v1/analytics/question-clusters:
     post:
       tags: [Analytics]
       summary: 对学生提问记录进行主题聚类，定位高频教学盲区
       parameters:
         - $ref: "#/components/parameters/RequestIdHeader"
+        - $ref: "#/components/parameters/CallerRoleHeader"
+        - $ref: "#/components/parameters/CallerIdHeader"
       requestBody:
         required: true
         content:
@@ -899,6 +919,11 @@ paths:
                 properties:
                   data: { $ref: "#/components/schemas/QuestionClusterResponse" }
                   meta: { $ref: "#/components/schemas/ResponseMeta" }
+        "429":
+          description: 超出当前角色每分钟 AI 调用配额
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   /v1/ocr/extractions:
     post:
       tags: [OCR]

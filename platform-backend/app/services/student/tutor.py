@@ -369,8 +369,14 @@ async def iterate_tutor_stream(
         yield f"event: error\ndata: {json.dumps({'code': 'STREAM_INTERNAL_ERROR', 'message': f'流式问答响应异常: {exc}'}, ensure_ascii=False)}\n\n"
         return
 
+    acc_joined = "".join(acc_text)
+    if final_reply is None and not acc_joined.strip():
+        _cleanup_failed_stream_records(db, user_msg=user_msg, thread=thread, created_new_thread=created_new_thread)
+        yield f"event: error\ndata: {json.dumps({'code': 'STREAM_EMPTY_RESPONSE', 'message': 'AI 助教未返回有效内容，请稍后重试'}, ensure_ascii=False)}\n\n"
+        return
+
     ai_reply = final_reply or {
-        "answer": "".join(acc_text),
+        "answer": acc_joined,
         "confidence": 0.0,
         "needs_teacher_review": False,
         "citations": [],

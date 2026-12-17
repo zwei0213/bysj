@@ -2,6 +2,8 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
 import {
+  AUDIT_ACTION_LABELS,
+  TARGET_TYPE_LABELS,
   formatStatus,
   formatRole,
   formatQuestionType,
@@ -323,12 +325,18 @@ async function queryAudit() {
       Boolean(actLower) &&
       !/^[\x00-\x7F]*$/.test(rawAct) &&
       (Object.values(AUDIT_SEARCH_ALIASES).some((v) => v.toLowerCase().includes(actLower)) ||
-        Object.values(EXTRA_AUDIT_ACTIONS).some((v) => v.toLowerCase().includes(actLower)))
+        Object.values(EXTRA_AUDIT_ACTIONS).some((v) => v.toLowerCase().includes(actLower)) ||
+        Object.values(AUDIT_ACTION_LABELS).some((v) => v.toLowerCase().includes(actLower)) ||
+        Object.values(TARGET_TYPE_LABELS).some((v) => v.toLowerCase().includes(actLower)))
+    const startBoundary = parseLocalDateBoundaryMs(auditFilters.value.startDate, false)
+    const endBoundary = parseLocalDateBoundaryMs(auditFilters.value.endDate, true)
+    const startDateUtc = startBoundary ? new Date(startBoundary).toISOString().slice(0, 10) : ''
+    const endDateUtc = endBoundary ? new Date(endBoundary).toISOString().slice(0, 10) : ''
     const res = await adminApi.fetchAuditLogs({
       role: auditFilters.value.role,
       keyword: matchesActionLabel ? '' : rawAct,
-      startDate: auditFilters.value.startDate,
-      endDate: auditFilters.value.endDate,
+      startDate: startDateUtc,
+      endDate: endDateUtc,
       limit: 500,
     })
     localAuditLogs.value = res.items || []
@@ -485,7 +493,7 @@ const {
               <strong>{{ formatProvider(aiHealth.provider) }}</strong>
               <span
                 class="badge"
-                :class="{ 'badge-danger': aiStatus === 'unhealthy' || aiStatus === 'degraded' }"
+                :class="{ 'badge-danger': aiStatus === 'unhealthy' || aiStatus === 'degraded' || aiStatus === 'unreachable' }"
                 style="margin-left: 6px;"
               >
                 {{ formatStatus(aiStatus) }}

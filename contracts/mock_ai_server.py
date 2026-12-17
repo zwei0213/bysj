@@ -142,6 +142,10 @@ def _build_mock_job_result(job_type: str, course_id: str, payload: dict[str, Any
     }
 
 
+def _public_job_view(job_obj: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in job_obj.items() if k != "callback_url"}
+
+
 def _complete_and_dispatch_webhook(job_id: str) -> None:
     with _STATE_LOCK:
         job_obj = _MOCK_STATE["jobs"].get(job_id)
@@ -160,7 +164,8 @@ def _complete_and_dispatch_webhook(job_id: str) -> None:
                 job_obj["duration_ms"] = 18
             job_obj["updated_at"] = _now()
         callback_url = str(job_obj.get("callback_url") or "").strip()
-        snapshot = dict(job_obj)
+        request_id = str(job_obj.get("request_id") or f"mock_{job_id}")
+        snapshot = _public_job_view(job_obj)
 
     if not callback_url.startswith(("http://", "https://")):
         return
@@ -176,6 +181,7 @@ def _complete_and_dispatch_webhook(job_id: str) -> None:
             "X-Webhook-Timestamp": ts,
             "X-Webhook-Signature": sig,
             "Idempotency-Key": f"mock_wh_{job_id}_{snapshot.get('retry_count', 0)}",
+            "X-Request-ID": request_id,
         },
     )
     try:
@@ -565,21 +571,26 @@ class ContractMockHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/v1/jobs/"):
             job_id = path.rsplit("/", 1)[-1]
-            existing = _MOCK_STATE["jobs"].get(job_id)
-            if existing:
-                if existing.get("status") == "queued":
-                    existing["status"] = "succeeded"
-                    existing["progress"] = 100
-                    if existing.get("result") is None:
-                        existing["result"] = _build_mock_job_result(
-                            existing.get("job_type", "video_chapterization"),
-                            existing.get("course_id", "crs_mock"),
-                            existing.get("payload") or {},
-                        )
-                    if existing.get("duration_ms") is None:
-                        existing["duration_ms"] = 18
-                    existing["updated_at"] = _now()
-                self._send(200, existing)
+            with _STATE_LOCK:
+                existing = _MOCK_STATE["jobs"].get(job_id)
+                if existing:
+                    if existing.get("status") == "queued":
+                        existing["status"] = "succeeded"
+                        existing["progress"] = 100
+                        if existing.get("result") is None:
+                            existing["result"] = _build_mock_job_result(
+                                existing.get("job_type", "video_chapterization"),
+                                existing.get("course_id", "crs_mock"),
+                                existing.get("payload") or {},
+                            )
+                        if existing.get("duration_ms") is None:
+                            existing["duration_ms"] = 18
+                        existing["updated_at"] = _now()
+                    public_job = _public_job_view(existing)
+                else:
+                    public_job = None
+            if public_job is not None:
+                self._send(200, public_job)
                 return
             self._send_error(404, "JOB_NOT_FOUND", f"未找到异步任务: {job_id}")
             return
@@ -696,7 +707,11 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             if isinstance(body.get("feature_flags"), dict):
                 cfg["feature_flags"].update(body["feature_flags"])
             if isinstance(body.get("safety_filter"), dict):
-                cfg["safety_filter"].update(body["safety_filter"])
+                sf = body["safety_filter"]
+                if "blocked_keywords" in sf and not isinstance(sf["blocked_keywords"], list):
+                    self._send_error(400, "INVALID_RUNTIME_CONFIG", "safety_filter.blocked_keywords 必须为字符串列表")
+                    return
+                cfg["safety_filter"].update(sf)
             if validated_rates is not None:
                 cfg["rate_limit_per_minute"].update(validated_rates)
 
@@ -708,6 +723,12 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             for k in _MOCK_GATEWAY_FIELDS:
                 if body.get(k) is not None:
                     gw_in[k] = body[k]
+
+            if "asr_provider" in gw_in:
+                norm_asr = str(gw_in["asr_provider"]).strip().lower() or "dashscope"
+                if norm_asr != "dashscope":
+                    self._send_error(400, "UNSUPPORTED_ASR_PROVIDER", f"当前仅支持阿里云百炼语音识别 (dashscope)，不支持 '{norm_asr}'。")
+                    return
 
             gw_state = cfg.setdefault("model_gateway", {})
             for k, raw_v in gw_in.items():
@@ -758,6 +779,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 "progress": 100 if run_inline else 0,
                 "retry_count": 0,
                 "callback_url": callback_url,
+                "request_id": self._req_id(),
                 "payload": payload,
                 "result": _build_mock_job_result(job_type, course_id, payload) if run_inline else None,
                 "error_message": None,
@@ -769,11 +791,12 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 _MOCK_STATE["jobs"][job_id] = job_obj
                 if idem_key:
                     _MOCK_STATE["idempotency"][idem_key] = job_id
+                public_job = _public_job_view(job_obj)
             if not run_inline:
                 timer = threading.Timer(0.15, _complete_and_dispatch_webhook, args=(job_id,))
                 timer.daemon = True
                 timer.start()
-            self._send(202, job_obj, headers={"Location": f"/v1/jobs/{job_id}"})
+            self._send(202, public_job, headers={"Location": f"/v1/jobs/{job_id}"})
             return
 
         if path == "/v1/chapters/regenerations":
@@ -802,8 +825,12 @@ class ContractMockHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/tutor/replies":
-            _MOCK_STATE["calls_total"] += 1
-            _MOCK_STATE["tokens_total"] += 160
+            if not str(body.get("question") or "").strip():
+                self._send_error(422, "VALIDATION_ERROR", "question 不能为空")
+                return
+            with _STATE_LOCK:
+                _MOCK_STATE["calls_total"] += 1
+                _MOCK_STATE["tokens_total"] += 160
             self._send(
                 200,
                 {
@@ -943,6 +970,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                     "course_id": c.get("course_id", body.get("course_id", "crs_mock")),
                     "video_id": c.get("video_id"),
                     "chapter_id": c.get("chapter_id"),
+                    "document_id": c.get("document_id"),
                     "start_sec": c.get("start_sec"),
                     "title": c.get("title", "推荐学习单元"),
                     "score": round(0.92 - i * 0.05, 3),
@@ -980,30 +1008,34 @@ class ContractMockHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/v1/ops/jobs/") and path.endswith("/retries"):
             job_id = path.split("/")[4]
-            job_obj = _MOCK_STATE["jobs"].get(job_id)
-            if not job_obj:
-                self._send_error(404, "JOB_NOT_FOUND", f"未找到异步任务: {job_id}")
-                return
-            if isinstance(body.get("override_payload"), dict):
-                job_obj.setdefault("payload", {}).update(body["override_payload"])
-            job_obj["retry_count"] = int(job_obj.get("retry_count", 0)) + 1
-            run_inline = bool(body.get("run_inline"))
-            job_obj["status"] = "succeeded" if run_inline else "queued"
-            job_obj["progress"] = 100 if run_inline else 0
-            if run_inline:
-                job_obj["result"] = _build_mock_job_result(
-                    job_obj.get("job_type", "video_chapterization"),
-                    job_obj.get("course_id", "crs_mock"),
-                    job_obj.get("payload") or {},
-                )
-            job_obj["error_message"] = None
-            job_obj["updated_at"] = _now()
-            _MOCK_STATE["jobs"][job_id] = job_obj
+            with _STATE_LOCK:
+                job_obj = _MOCK_STATE["jobs"].get(job_id)
+                if not job_obj:
+                    self._send_error(404, "JOB_NOT_FOUND", f"未找到异步任务: {job_id}")
+                    return
+                if job_obj.get("status") in ("queued", "running"):
+                    self._send_error(409, "JOB_ALREADY_ACTIVE", f"任务 {job_id} 当前状态为 {job_obj.get('status')}，不可重复触发重试")
+                    return
+                if isinstance(body.get("override_payload"), dict):
+                    job_obj.setdefault("payload", {}).update(body["override_payload"])
+                job_obj["retry_count"] = int(job_obj.get("retry_count", 0)) + 1
+                run_inline = bool(body.get("run_inline"))
+                job_obj["status"] = "succeeded" if run_inline else "queued"
+                job_obj["progress"] = 100 if run_inline else 0
+                if run_inline:
+                    job_obj["result"] = _build_mock_job_result(
+                        job_obj.get("job_type", "video_chapterization"),
+                        job_obj.get("course_id", "crs_mock"),
+                        job_obj.get("payload") or {},
+                    )
+                job_obj["error_message"] = None
+                job_obj["updated_at"] = _now()
+                public_job = _public_job_view(job_obj)
             if not run_inline:
                 timer = threading.Timer(0.15, _complete_and_dispatch_webhook, args=(job_id,))
                 timer.daemon = True
                 timer.start()
-            self._send(202, job_obj, headers={"Location": f"/v1/jobs/{job_id}"})
+            self._send(202, public_job, headers={"Location": f"/v1/jobs/{job_id}"})
             return
 
         if path.startswith("/v1/ops/knowledge-bases/") and path.endswith("/rebuilds"):

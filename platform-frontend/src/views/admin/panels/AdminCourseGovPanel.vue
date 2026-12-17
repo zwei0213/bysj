@@ -181,6 +181,7 @@ async function handleTakedownVideo(vid) {
       expandedCourseId.value = ''
       await toggleExpandResources(current)
     }
+    emit('refresh')
   } catch (err) {
     errorTip.value = err.message || '视频合规下架失败'
   }
@@ -197,6 +198,7 @@ async function handleTakedownDoc(doc) {
       expandedCourseId.value = ''
       await toggleExpandResources(current)
     }
+    emit('refresh')
   } catch (err) {
     errorTip.value = err.message || '讲义合规下架失败'
   }

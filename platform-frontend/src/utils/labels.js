@@ -135,7 +135,7 @@ const DIALECT_LABELS = {
   postgresql: '企业级关系数据库',
 }
 
-const AUDIT_ACTION_LABELS = {
+export const AUDIT_ACTION_LABELS = {
   SELF_REGISTER: '用户自助注册',
   CHANGE_PASSWORD: '自主修改登录密码',
   CREATE_ORG: '新建组织节点',
@@ -213,7 +213,7 @@ const AUDIT_ACTION_LABELS = {
   REPORT_AI_QUALITY_ISSUE: '教师上报生成质量反馈',
 }
 
-const TARGET_TYPE_LABELS = {
+export const TARGET_TYPE_LABELS = {
   user: '用户账号',
   organization: '组织架构',
   role_permission: '角色权限',

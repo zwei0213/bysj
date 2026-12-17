@@ -15,7 +15,37 @@ from app.core.errors import AppError
 
 logger = logging.getLogger(__name__)
 
-_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+
+
+def _extract_json_payload(raw_text: str) -> Any:
+    """容错抽取大模型返回的结构化 JSON，兼容说明文字、思考标签及 Markdown 代码围栏。"""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("empty response")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    for match in _CODE_FENCE_RE.finditer(text):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch in "{[":
+            try:
+                parsed, _ = decoder.raw_decode(text, idx)
+                return parsed
+            except json.JSONDecodeError:
+                continue
+    raise json.JSONDecodeError("No valid JSON object or array found", text, 0)
 
 
 @dataclass
@@ -206,8 +236,7 @@ class LlmProviderClient:
             num_retries=0,
         )
         try:
-            cleaned = _CODE_FENCE_RE.sub("", res.content.strip()).strip()
-            return json.loads(cleaned), res
+            return _extract_json_payload(res.content), res
         except Exception as exc:
             raise AppError(
                 "AI_PROVIDER_INVALID_JSON",
@@ -231,7 +260,7 @@ class LlmProviderClient:
         image_data_url: str,
         *,
         prompt: str = "请准确提取图片中的全部文字、标题层级、表格与数学公式，以简洁清晰的 Markdown 输出（公式使用 LaTeX 语法），不要添加额外解释。",
-    ) -> LlmCallResult | None:
+    ) -> LlmCallResult:
         """调用阿里云百炼视觉 OCR 模型（默认 qwen-vl-ocr，输入约 ¥0.3/百万Token）提取扫描页内容。"""
         api_key, ocr_model = self.ensure_ocr_configured()
 
@@ -264,7 +293,11 @@ class LlmProviderClient:
                 **kwargs,
             )
             if not getattr(resp, "choices", None):
-                return None
+                raise AppError(
+                    "AI_PROVIDER_CALL_FAILED",
+                    f"视觉 OCR 模型 ({ocr_model}) 返回空响应 (choices 为空)",
+                    status_code=502,
+                )
             text = (getattr(resp.choices[0].message, "content", None) or "").strip()
             usage = getattr(resp, "usage", None)
             p_toks = getattr(usage, "prompt_tokens", None) or 600
@@ -277,9 +310,15 @@ class LlmProviderClient:
                 completion_tokens=int(c_toks),
                 degraded=not bool(text),
             )
+        except AppError:
+            raise
         except Exception as exc:
             logger.warning("Cloud OCR model '%s' failed: %s", ocr_model, exc)
-            return None
+            raise AppError(
+                "AI_PROVIDER_CALL_FAILED",
+                f"调用视觉 OCR 模型 ({ocr_model}) 失败：{exc}",
+                status_code=502,
+            ) from exc
 
 
 llm_client = LlmProviderClient()

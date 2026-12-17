@@ -44,6 +44,11 @@ class AsyncJobManager:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
+    def _spawn_webhook_task(self, job_id: str, snapshot: dict[str, Any]) -> None:
+        task = asyncio.create_task(self._send_webhook_if_configured(job_id, snapshot=snapshot))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     def _get_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
         with self._lock:
@@ -184,7 +189,7 @@ class AsyncJobManager:
             )
 
         if run_inline:
-            await self._execute_job(job_id)
+            await self._execute_job(job_id, await_webhook=False)
         else:
             self._spawn_job_task(job_id)
         return self.get_job(job_id)
@@ -222,13 +227,14 @@ class AsyncJobManager:
             )
 
         if run_inline:
-            await self._execute_job(job_id)
+            await self._execute_job(job_id, await_webhook=False)
         else:
             self._spawn_job_task(job_id)
         return self.get_job(job_id)
 
-    async def _execute_job(self, job_id: str) -> None:
+    async def _execute_job(self, job_id: str, *, await_webhook: bool = True) -> None:
         should_notify = False
+        snapshot_row: dict[str, Any] | None = None
         async with self._get_semaphore():
             with self._lock, self._conn() as conn:
                 row = conn.execute("SELECT * FROM ai_jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -255,6 +261,14 @@ class AsyncJobManager:
                         """,
                         (json.dumps(result, ensure_ascii=False), elapsed_ms, utc_now_iso(), job_id),
                     )
+                    done_row = conn.execute("SELECT * FROM ai_jobs WHERE job_id = ?", (job_id,)).fetchone()
+                    if done_row and done_row["callback_url"]:
+                        snapshot_row = {
+                            "callback_url": done_row["callback_url"],
+                            "retry_count": done_row["retry_count"],
+                            "request_id": done_row["request_id"],
+                            "body": self._row_to_public(done_row),
+                        }
                 should_notify = True
             except asyncio.CancelledError:
                 elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
@@ -283,28 +297,53 @@ class AsyncJobManager:
                         """,
                         (str(exc), elapsed_ms, utc_now_iso(), job_id),
                     )
+                    done_row = conn.execute("SELECT * FROM ai_jobs WHERE job_id = ?", (job_id,)).fetchone()
+                    if done_row and done_row["callback_url"]:
+                        snapshot_row = {
+                            "callback_url": done_row["callback_url"],
+                            "retry_count": done_row["retry_count"],
+                            "request_id": done_row["request_id"],
+                            "body": self._row_to_public(done_row),
+                        }
                 should_notify = True
 
-        if should_notify:
-            await self._send_webhook_if_configured(job_id)
+        if should_notify and snapshot_row is not None:
+            if await_webhook:
+                await self._send_webhook_if_configured(job_id, snapshot=snapshot_row)
+            else:
+                self._spawn_webhook_task(job_id, snapshot_row)
 
-    async def _send_webhook_if_configured(self, job_id: str) -> None:
-        with self._conn() as conn:
-            row = conn.execute("SELECT * FROM ai_jobs WHERE job_id = ?", (job_id,)).fetchone()
-        if not row or not row["callback_url"]:
-            return
+    async def _send_webhook_if_configured(
+        self,
+        job_id: str,
+        *,
+        snapshot: dict[str, Any] | None = None,
+    ) -> None:
+        if snapshot is None:
+            with self._conn() as conn:
+                row = conn.execute("SELECT * FROM ai_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row or not row["callback_url"]:
+                return
+            callback_url = row["callback_url"]
+            retry_count = row["retry_count"]
+            request_id = row["request_id"]
+            body_dict = self._row_to_public(row)
+        else:
+            callback_url = snapshot["callback_url"]
+            retry_count = snapshot["retry_count"]
+            request_id = snapshot["request_id"]
+            body_dict = snapshot["body"]
         try:
             safe_callback_url, pinned_ip = resolve_safe_outbound_target(
-                row["callback_url"],
+                callback_url,
                 allow_trusted_internal=True,
             )
         except AppError as exc:
             logger.warning("Blocked unsafe webhook callback_url for job %s: %s", job_id, exc.message)
             return
 
-        body_dict = self._row_to_public(row)
         raw_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
-        idem_key = f"cb_{row['job_id']}_r{row['retry_count']}_{row['status']}"
+        idem_key = f"cb_{body_dict['job_id']}_r{retry_count}_{body_dict['status']}"
         pinned_url, host_headers, sni_ext = build_pinned_request_args(safe_callback_url, pinned_ip)
 
         for attempt, delay in enumerate((0.0, *_WEBHOOK_RETRY_DELAYS)):
@@ -327,11 +366,11 @@ class AsyncJobManager:
                             "X-Webhook-Timestamp": ts,
                             "X-Webhook-Signature": sig,
                             "Idempotency-Key": idem_key,
-                            "X-Request-ID": row["request_id"],
+                            "X-Request-ID": request_id,
                         },
                         extensions=sni_ext or None,
                     )
-                    if resp.status_code < 500:
+                    if resp.status_code < 500 and resp.status_code not in (408, 429):
                         return
                     logger.warning("Webhook attempt %d returned HTTP %s for job %s", attempt + 1, resp.status_code, job_id)
             except Exception as exc:

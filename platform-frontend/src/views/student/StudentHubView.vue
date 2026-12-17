@@ -92,6 +92,16 @@ async function loadAll() {
 }
 
 function openRecommendation(rec) {
+  if (rec.item_type === 'document') {
+    const docId = rec.document_id || String(rec.item_id || '').replace(/^doc_/, '')
+    router.push({
+      path: `/student/courses/${rec.course_id}`,
+      query: {
+        docId,
+      },
+    })
+    return
+  }
   router.push({
     path: `/student/courses/${rec.course_id}`,
     query: {
@@ -253,7 +263,9 @@ onMounted(loadAll)
                 <span class="badge badge-link">{{ rec.priority_tag }} · {{ Math.round(rec.score * 100) }}%</span>
               </div>
               <div class="muted-text" style="font-size: 13px; margin-top: 3px;">{{ rec.reason }}</div>
-              <span class="jump-link" style="display: inline-block; margin-top: 6px;">跳转至 {{ formatSeconds(rec.start_sec) }} 开始阅读 →</span>
+              <span class="jump-link" style="display: inline-block; margin-top: 6px;">
+                {{ rec.item_type === 'document' ? '前往阅读课程讲义 →' : `跳转至 ${formatSeconds(rec.start_sec)} 开始阅读 →` }}
+              </span>
             </div>
           </div>
         </div>

@@ -261,7 +261,12 @@ async function sendQuestion(overrideQuestion = '') {
         target._statusText = ''
       } else {
         messages.value = messages.value.filter((m) => m.id !== tempUserId && m.id !== tempAsstId)
-        if (isNewThread && sendThreadSeq === threadSelectSeq) activeThreadId.value = ''
+        if (isNewThread && sendThreadSeq === threadSelectSeq) {
+          if (activeThreadId.value) {
+            loadThreads()
+          }
+          activeThreadId.value = ''
+        }
       }
       return
     }
@@ -370,6 +375,18 @@ async function handleFeedback(msg, payload) {
     const res = await studentApi.submitMessageFeedback(msg.id, payload)
     msg.feedback_vote = res.feedback_vote
     msg.is_bookmarked = res.is_bookmarked
+    for (const m of messages.value) {
+      if (m.id === msg.id) {
+        m.feedback_vote = res.feedback_vote
+        m.is_bookmarked = res.is_bookmarked
+      }
+    }
+    for (const bm of bookmarkedMessages.value) {
+      if (bm.id === msg.id) {
+        bm.feedback_vote = res.feedback_vote
+        bm.is_bookmarked = res.is_bookmarked
+      }
+    }
     if (viewMode.value === 'bookmarks' && payload.bookmarked === false) {
       bookmarkedMessages.value = bookmarkedMessages.value.filter((item) => item.id !== msg.id)
     }

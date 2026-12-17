@@ -53,11 +53,12 @@ const displayedNotes = computed(() => {
 })
 
 const activeChapter = computed(() => {
-  return (
-    chapters.value.find((ch) => currentSec.value >= ch.start_sec && currentSec.value < ch.end_sec) ||
-    chapters.value[chapters.value.length - 1] ||
-    null
-  )
+  const list = chapters.value
+  if (!list.length) return null
+  const matched = list.find((ch) => currentSec.value >= ch.start_sec && currentSec.value < ch.end_sec)
+  if (matched) return matched
+  if (currentSec.value < list[0].start_sec) return list[0]
+  return list[list.length - 1]
 })
 
 const currentSavedQuiz = computed(() => {
@@ -346,13 +347,23 @@ async function reportWatchEvent(eventType, completed, watchedSec = 15, targetVid
   }
 }
 
+let notesLoadSeq = 0
+
 async function loadNotes() {
+  const seq = ++notesLoadSeq
+  const targetVideoId = props.playback?.video_id
+  if (!targetVideoId) {
+    notes.value = []
+    return
+  }
   try {
-    const res = await studentApi.fetchNotes(props.playback.video_id, {
+    const res = await studentApi.fetchNotes(targetVideoId, {
       bookmarksOnly: bookmarksOnly.value,
     })
+    if (seq !== notesLoadSeq || props.playback?.video_id !== targetVideoId) return
     notes.value = res.items || []
   } catch {
+    if (seq !== notesLoadSeq) return
     notes.value = []
   }
 }
@@ -511,13 +522,22 @@ defineExpose({ seekTo })
             type="button"
             class="btn btn-outline"
             :disabled="launchingQuiz"
-            @click="emit('start-chapter-quiz', activeChapter || { chapter_id: null, title: playback?.title || '' })"
+            @click="emit('start-chapter-quiz', { ...(activeChapter || { chapter_id: null, title: playback?.title || '' }), force_new: false })"
           >
             <template v-if="launchingQuiz">正在生成测验...</template>
             <template v-else-if="currentSavedQuiz">
               {{ activeChapter ? (currentSavedQuiz.status === 'submitted' ? '查看本节测验' : '继续本节测验') : (currentSavedQuiz.status === 'submitted' ? '查看本讲测验' : '继续本讲测验') }}
             </template>
             <template v-else>{{ activeChapter ? '本节随堂测验' : '本讲随堂测验' }}</template>
+          </button>
+          <button
+            v-if="currentSavedQuiz?.status === 'submitted'"
+            type="button"
+            class="btn btn-ghost"
+            :disabled="launchingQuiz"
+            @click="emit('start-chapter-quiz', { ...(activeChapter || { chapter_id: null, title: playback?.title || '' }), force_new: true })"
+          >
+            重新出题
           </button>
         </div>
       </div>

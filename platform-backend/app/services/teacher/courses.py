@@ -533,6 +533,8 @@ def _upsert_course_roster_records(
         uname = rec.get("username", "").strip()
         if not uname:
             continue
+        if len(uname) > 64:
+            raise PlatformError("INVALID_USERNAME", f"学生账号 '{uname[:20]}...' 长度不能超过 64 个字符", status_code=400)
         dname = rec.get("display_name", "").strip() or uname
         email = rec.get("email", "").strip()
         grp = rec.get("group_name", "").strip() or default_group_name.strip()
@@ -646,6 +648,7 @@ def import_course_students_text(
                             "display_name": r[1].strip() if len(r) > 1 else "",
                             "email": r[2].strip() if len(r) > 2 else "",
                             "group_name": r[3].strip() if len(r) > 3 else "",
+                            "password": r[4].strip() if len(r) > 4 else "",
                         })
 
     enrolled, created_acc, updated = _upsert_course_roster_records(

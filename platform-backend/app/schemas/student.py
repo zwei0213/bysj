@@ -1,5 +1,5 @@
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class LearningEventDTO(BaseModel):
@@ -29,6 +29,14 @@ class TutorAskDTO(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     video_context: dict[str, Any] | None = None
 
+    @field_validator("question")
+    @classmethod
+    def _strip_non_empty_question(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("提问内容不能为空白字符")
+        return cleaned
+
 
 class MessageFeedbackDTO(BaseModel):
     vote: Literal["up", "down", "reported"] | None = None
@@ -43,6 +51,7 @@ class QuizSessionStartDTO(BaseModel):
     chapter_id: str | None = None
     wrong_record_ids: list[str] = Field(default_factory=list)
     count: int = Field(default=3, ge=1, le=25)
+    force_new: bool = False
 
 
 class QuizSubmissionDTO(BaseModel):

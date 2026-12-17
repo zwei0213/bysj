@@ -95,6 +95,7 @@ class ChunkUploadSession(Base):
     total_chunks: Mapped[int] = mapped_column(Integer, default=1)
     received_chunks_json: Mapped[list[int]] = mapped_column(JSON, default=list)
     temp_dir: Mapped[str] = mapped_column(String(500), default="")
+    video_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="uploading")
     created_at: Mapped[str] = mapped_column(String(40), default=utc_now_iso)
 

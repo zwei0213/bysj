@@ -456,54 +456,54 @@ function formatNotifContent(text) {
               <span>消息通知</span>
               <span v-if="unreadNotifCount > 0" class="notif-pill">{{ unreadNotifCount }}</span>
             </button>
-
-            <!-- 系统通知下拉面板 -->
-            <div v-if="showNotifPanel" class="popover-surface notif-dropdown" role="dialog" aria-label="系统通知中心">
-              <div class="section-header" style="margin-bottom: 8px;">
-                <strong style="font-size: 13px;">系统通知中心</strong>
-                <div style="display: flex; gap: 4px;">
-                  <button v-if="unreadNotifCount > 0" type="button" class="btn btn-sm btn-link" @click="markAllRead">
-                    全部标为已读
-                  </button>
-                  <button type="button" class="btn btn-sm" @click="showNotifPanel = false">关闭</button>
-                </div>
-              </div>
-
-              <p v-if="loadingNotifs" class="muted-text">正在同步通知...</p>
-              <div v-else-if="notifications.length" class="notif-list">
-                <div
-                  v-for="n in notifications"
-                  :key="n.id"
-                  class="notif-item"
-                  :class="{ unread: !n.is_read }"
-                  tabindex="0"
-                  @click="handleMarkRead(n)"
-                  @keydown.enter="handleMarkRead(n)"
-                >
-                  <div class="notif-item-head">
-                    <span class="notif-title">
-                      <span v-if="!n.is_read" class="unread-dot" aria-hidden="true"></span>
-                      {{ n.title || '系统消息' }}
-                    </span>
-                    <span class="label-text">{{ formatShortTime(n.created_at) }}</span>
-                  </div>
-                  <div class="notif-content">{{ formatNotifContent(n.content || n.message) }}</div>
-                  <div v-if="!n.is_read" style="margin-top: 4px;">
-                    <span class="cit-hint">点击标记已读</span>
-                  </div>
-                </div>
-              </div>
-              <div v-else class="empty-state empty-state-compact">
-                <div class="empty-state-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                </div>
-                <div class="empty-state-title">暂无个人通知</div>
-                <p class="empty-state-desc">课程审核、作业提醒与系统消息会出现在这里。</p>
-              </div>
-            </div>
           </div>
 
           <button type="button" class="btn btn-sm" @click="openTicketModal">工单支持</button>
+        </div>
+      </div>
+
+      <!-- 系统通知下拉面板（置于桌面顶栏之外，确保移动端 <= 860px 点击通知同样可见） -->
+      <div v-if="auth.isAuthenticated && showNotifPanel" class="popover-surface notif-dropdown" role="dialog" aria-label="系统通知中心">
+        <div class="section-header" style="margin-bottom: 8px;">
+          <strong style="font-size: 13px;">系统通知中心</strong>
+          <div style="display: flex; gap: 4px;">
+            <button v-if="unreadNotifCount > 0" type="button" class="btn btn-sm btn-link" @click="markAllRead">
+              全部标为已读
+            </button>
+            <button type="button" class="btn btn-sm" @click="showNotifPanel = false">关闭</button>
+          </div>
+        </div>
+
+        <p v-if="loadingNotifs" class="muted-text">正在同步通知...</p>
+        <div v-else-if="notifications.length" class="notif-list">
+          <div
+            v-for="n in notifications"
+            :key="n.id"
+            class="notif-item"
+            :class="{ unread: !n.is_read }"
+            tabindex="0"
+            @click="handleMarkRead(n)"
+            @keydown.enter="handleMarkRead(n)"
+          >
+            <div class="notif-item-head">
+              <span class="notif-title">
+                <span v-if="!n.is_read" class="unread-dot" aria-hidden="true"></span>
+                {{ n.title || '系统消息' }}
+              </span>
+              <span class="label-text">{{ formatShortTime(n.created_at) }}</span>
+            </div>
+            <div class="notif-content">{{ formatNotifContent(n.content || n.message) }}</div>
+            <div v-if="!n.is_read" style="margin-top: 4px;">
+              <span class="cit-hint">点击标记已读</span>
+            </div>
+          </div>
+        </div>
+        <div v-else class="empty-state empty-state-compact">
+          <div class="empty-state-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <div class="empty-state-title">暂无个人通知</div>
+          <p class="empty-state-desc">课程审核、作业提醒与系统消息会出现在这里。</p>
         </div>
       </div>
 
@@ -918,11 +918,11 @@ function formatNotifContent(text) {
 }
 
 .notif-dropdown {
-  position: absolute;
-  right: 0;
-  top: calc(100% + var(--spacing-8));
-  width: min(380px, 88vw);
-  max-height: 420px;
+  position: fixed;
+  right: 20px;
+  top: 54px;
+  width: min(380px, calc(100vw - 24px));
+  max-height: min(420px, calc(100vh - 72px));
   overflow-y: auto;
   padding: var(--spacing-16);
   z-index: var(--z-popover);

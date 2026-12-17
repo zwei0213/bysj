@@ -261,17 +261,21 @@ async def generate_questions_for_bank(
             else q.get("chapter_id")
         )
         item_vid = video_id or q.get("video_id") or (ch_to_vid.get(str(ch_id)) if ch_id else None)
+        raw_opts = q.get("options")
+        opts = raw_opts if isinstance(raw_opts, list) else []
+        raw_ans = q.get("answer")
+        ans = raw_ans if isinstance(raw_ans, list) and raw_ans else ["A"]
         item = QuestionBankItem(
             course_id=course_id,
             video_id=item_vid,
             chapter_id=ch_id,
-            question_type=q.get("question_type", "single_choice"),
-            stem=q.get("stem", ""),
-            options_json=q.get("options", []),
-            answer_json=q.get("answer", ["A"]),
-            explanation=q.get("explanation", ""),
-            difficulty=q.get("difficulty", "medium"),
-            knowledge_point=q.get("knowledge_point", "课程知识点"),
+            question_type=str(q.get("question_type") or "single_choice"),
+            stem=str(q.get("stem") or ""),
+            options_json=opts,
+            answer_json=ans,
+            explanation=str(q.get("explanation") or ""),
+            difficulty=str(q.get("difficulty") or "medium"),
+            knowledge_point=kp_str,
             review_status=QuestionReviewStatus.PENDING_REVIEW,
             source="ai",
         )
@@ -597,6 +601,10 @@ def update_course_exam(
     _, cur_end = _normalize_exam_time_str(exam.end_at, field_label="截止时间")
     if cur_start and cur_end and cur_end <= cur_start:
         raise PlatformError("INVALID_EXAM_TIME_RANGE", "截止时间必须晚于开放开始时间", status_code=400)
+
+    if exam.status == ExamPaperStatus.PUBLISHED and question_ids is not None:
+        if list(question_ids) != list(exam.question_ids_json or []):
+            raise PlatformError("EXAM_ALREADY_PUBLISHED", "试卷已发布，不可中途增删或替换题目", status_code=400)
 
     publishing = status == ExamPaperStatus.PUBLISHED
     if question_ids is not None or target_class_ids is not None or publishing:

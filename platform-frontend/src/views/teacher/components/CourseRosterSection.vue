@@ -113,6 +113,7 @@ async function removeClassGroup(cl) {
 
 function onPickRosterFile(e) {
   selectedRosterFile.value = e.target.files?.[0] || null
+  e.target.value = ''
 }
 
 async function handleImportRoster() {

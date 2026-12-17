@@ -151,7 +151,7 @@ async function handleDrawSpotCheck() {
 async function flagDrawnItemAsSample(rec) {
   try {
     await adminApi.createSpotCheckSample({
-      course_id: rec.course_id || drawForm.value.course_id || props.courses?.[0]?.id || 'global',
+      course_id: rec.course_id || drawForm.value.course_id || 'global',
       sample_type: rec.sample_type || 'tutor_reply',
       message_id: rec.message_id || null,
       input_text: rec.input_text || rec.question || rec.title || '抽检内容',
@@ -169,7 +169,7 @@ async function flagDrawnItemAsSample(rec) {
 
 async function submitManualSpotCheck() {
   if (!spotCheck.value.input_text.trim()) return
-  const targetCourseId = spotCheck.value.course_id || props.courses?.[0]?.id || 'global'
+  const targetCourseId = spotCheck.value.course_id || 'global'
   const hasCorrection = Boolean(spotCheck.value.corrected_output.trim())
   try {
     await adminApi.createSpotCheckSample({
@@ -486,7 +486,7 @@ watch([activeTab, filterCourseId, filterType, filterReason], () => setSamplePage
               <option value="question">智能生成试题</option>
             </select>
             <select v-model="spotCheck.course_id" class="select">
-              <option value="">默认首门课程 / 全站通用</option>
+              <option value="">全站通用（所有课程生效）</option>
               <option v-for="c in courses" :key="c.id" :value="c.id">{{ c.title }}</option>
             </select>
           </div>

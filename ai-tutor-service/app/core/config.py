@@ -54,7 +54,7 @@ class AiServiceSettings(BaseSettings):
     max_concurrent_jobs: int = 2
 
     # 出站 URL SSRF 防护与媒体流下载大小上限配置
-    allowed_internal_hosts: str = "platform-backend,127.0.0.1:8000,localhost:8000,testserver"
+    allowed_internal_hosts: str = "platform-backend,127.0.0.1:8000,localhost:8000,::1:8000,testserver"
     max_media_download_mb: int = 10240
 
     # AI 服务独占持久化目录（SQLite WAL 向量切片库、任务队列库、遥测库与模型缓存）

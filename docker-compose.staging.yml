@@ -1,8 +1,8 @@
 # Staging（预发布联调验收环境）叠加编排文件
-# 启动方式：
-#   docker compose --env-file .env.staging -f docker-compose.yml -f docker-compose.staging.yml up --build -d
+# 启动方式（务必指定独立 -p 项目名，避免与同机生产环境容器互相覆盖）：
+#   docker compose -p slp-staging --env-file .env.staging -f docker-compose.yml -f docker-compose.staging.yml up --build -d
 # 连同 Prometheus 监控告警一起启动：
-#   docker compose --env-file .env.staging -f docker-compose.yml -f docker-compose.staging.yml --profile monitoring up --build -d
+#   docker compose -p slp-staging --env-file .env.staging -f docker-compose.yml -f docker-compose.staging.yml --profile monitoring up --build -d
 
 services:
   postgres:

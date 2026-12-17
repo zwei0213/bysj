@@ -91,7 +91,7 @@ async function syncSelectedCourseDetails() {
   if (Array.isArray(props.course.documents)) courseDocuments.value = props.course.documents
 
   try {
-    const detail = await studentApi.fetchCourseDetail(props.course.id)
+    const detail = await teacherApi.fetchCourseDetail(props.course.id)
     if (detail) {
       editCourseForm.value.description = detail.description ?? editCourseForm.value.description
       editCourseForm.value.cover_url = detail.cover_url || editCourseForm.value.cover_url
@@ -167,6 +167,7 @@ function onPickDoc(e) {
   const f = e.target.files?.[0] || null
   selectedDocFile.value = f
   if (f && !docForm.value.title.trim()) docForm.value.title = f.name
+  e.target.value = ''
 }
 
 async function handleDocSubmit() {

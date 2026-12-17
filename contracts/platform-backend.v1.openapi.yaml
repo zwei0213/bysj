@@ -83,10 +83,10 @@ components:
       type: object
       required: [username, display_name, password]
       properties:
-        username: { type: string, minLength: 3, maxLength: 64 }
+        username: { type: string, minLength: 3, maxLength: 64, pattern: "^[A-Za-z0-9_.-]+$" }
         display_name: { type: string }
         email: { type: string }
-        password: { type: string, minLength: 1 }
+        password: { type: string, minLength: 8, maxLength: 128 }
         role: { type: string, enum: [student, teacher], default: student }
 
     RefreshTokenRequest:
@@ -171,6 +171,7 @@ components:
           type: array
           items: { type: string }
         count: { type: integer, minimum: 1, maximum: 25, default: 3 }
+        force_new: { type: boolean, default: false }
 
     QuizSubmissionRequest:
       type: object
@@ -519,7 +520,7 @@ components:
     AdminRetryRequest:
       type: object
       properties:
-        run_inline: { type: boolean, default: true }
+        run_inline: { type: boolean, default: false }
 
     SpotCheckDrawRequest:
       type: object
@@ -929,7 +930,11 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/TutorAskRequest" }
       responses:
-        "200": { description: SSE 增量流与完整落库结果 }
+        "200":
+          description: SSE 增量流与完整落库结果
+          content:
+            text/event-stream:
+              schema: { type: string }
         "429": { description: 超出角色每分钟 AI 调用限额 }
 
   /api/v1/tutor-threads/{thread_id}:
@@ -1002,7 +1007,11 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/TutorAskRequest" }
       responses:
-        "200": { description: SSE 增量流与完整落库结果 }
+        "200":
+          description: SSE 增量流与完整落库结果
+          content:
+            text/event-stream:
+              schema: { type: string }
         "429": { description: 超出角色每分钟 AI 调用限额 }
 
   /api/v1/tutor-messages/{message_id}/feedback:

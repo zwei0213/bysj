@@ -64,7 +64,7 @@ class CascadingAsrClient:
 
         tmp_dir = Path(settings.data_dir) / "tmp_media"
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        suffix = Path(media_url.split("?")[0]).suffix or ".mp4"
+        suffix = Path(urlparse(media_url).path).suffix or ".mp4"
         local_media = tmp_dir / f"asr_in_{uuid.uuid4().hex[:10]}{suffix}"
         extracted_wav = tmp_dir / f"asr_16k_{uuid.uuid4().hex[:10]}.wav"
 
@@ -95,7 +95,7 @@ class CascadingAsrClient:
                     f"不支持的语音识别策略 '{mode}'，当前仅支持阿里云百炼 (dashscope)。",
                     status_code=400,
                 )
-            dashscope_key = (settings.dashscope_api_key or "").strip() or (settings.openai_api_key or "").strip()
+            dashscope_key = self._resolve_dashscope_api_key()
             if not dashscope_key:
                 raise AppError(
                     "AI_API_NOT_CONFIGURED",
@@ -146,6 +146,7 @@ class CascadingAsrClient:
             timeout=120.0,
             transport=self._media_transport,
             follow_redirects=False,
+            trust_env=False,
         ) as client:
             for _hop in range(_MAX_MEDIA_REDIRECTS + 1):
                 req_url, host_headers, sni_ext = build_pinned_request_args(current_url, pinned_ip)
@@ -243,12 +244,23 @@ class CascadingAsrClient:
         return f"oss://{bucket}/{clean_key}"
 
     @staticmethod
+    def _resolve_dashscope_api_key() -> str:
+        explicit = (settings.dashscope_api_key or "").strip()
+        if explicit:
+            return explicit
+        # 管理后台在阿里云百炼模式下将统一网关密钥写入 openai_api_key；仅当网关指向百炼或未自定义第三方地址时允许复用，避免误把 OpenAI/DeepSeek 密钥发往百炼。
+        base_url = (settings.openai_base_url or "").strip().lower()
+        if not base_url or "dashscope" in base_url:
+            return (settings.openai_api_key or "").strip()
+        return ""
+
+    @staticmethod
     def _raise_for_dashscope_status(resp: httpx.Response, step: str) -> None:
         if resp.status_code >= 400:
             raise RuntimeError(f"{step}失败 (HTTP {resp.status_code}): {resp.text[:300]}")
 
     async def _transcribe_via_dashscope(self, wav_path: Path, duration_sec: int) -> list[dict[str, Any]]:
-        api_key = (settings.dashscope_api_key or "").strip() or (settings.openai_api_key or "").strip()
+        api_key = self._resolve_dashscope_api_key()
         api_base = (settings.dashscope_api_base or "https://dashscope.aliyuncs.com").strip().rstrip("/")
         if api_base.endswith("/api/v1"):
             api_base = api_base[:-7]
@@ -260,7 +272,7 @@ class CascadingAsrClient:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=300.0, transport=self._dashscope_transport) as client:
+        async with httpx.AsyncClient(timeout=300.0, transport=self._dashscope_transport, trust_env=False) as client:
             # 1. 获取临时 OSS 上传凭证
             policy_resp = await client.get(
                 f"{api_base}/api/v1/uploads",
@@ -337,12 +349,29 @@ class CascadingAsrClient:
             deadline = loop.time() + max(30.0, float(settings.dashscope_asr_timeout_seconds))
             poll_interval = 0.8
             transcription_url = ""
+            poll_errors = 0
             while loop.time() < deadline:
-                task_resp = await client.get(
-                    f"{api_base}/api/v1/tasks/{task_id}",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                )
-                task_resp.raise_for_status()
+                try:
+                    task_resp = await client.get(
+                        f"{api_base}/api/v1/tasks/{task_id}",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                    )
+                    if task_resp.status_code in (429, 500, 502, 503, 504):
+                        raise httpx.HTTPStatusError(
+                            f"Transient poll status {task_resp.status_code}",
+                            request=task_resp.request,
+                            response=task_resp,
+                        )
+                    task_resp.raise_for_status()
+                    poll_errors = 0
+                except (httpx.HTTPError, asyncio.TimeoutError) as poll_exc:
+                    poll_errors += 1
+                    if poll_errors >= 3:
+                        raise
+                    logger.warning("DashScope ASR poll transient error (%d/3): %s", poll_errors, poll_exc)
+                    await asyncio.sleep(poll_interval)
+                    poll_interval = min(3.0, poll_interval + 0.5)
+                    continue
                 output = (task_resp.json() or {}).get("output") or {}
                 task_status = str(output.get("task_status") or "").upper()
                 if task_status == "SUCCEEDED":

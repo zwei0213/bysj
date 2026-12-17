@@ -126,6 +126,7 @@ def resolve_safe_outbound_target(
             if is_prod:
                 raise AppError("UNSAFE_OUTBOUND_URL", f"无法解析目标主机域名: {host}", status_code=400) from exc
             return cleaned, None
+        first_v6: str | None = None
         for info in addr_infos:
             ip_str = info[4][0].split("%")[0]
             try:
@@ -136,8 +137,12 @@ def resolve_safe_outbound_target(
                 raise AppError("UNSAFE_OUTBOUND_URL", f"目标域名解析到受保护的链路本地/元数据地址: {host}", status_code=400)
             if is_prod and _is_private_or_loopback_ip(resolved_ip):
                 raise AppError("UNSAFE_OUTBOUND_URL", f"生产环境禁止目标域名解析到内网或回环地址: {host}", status_code=400)
-            if pinned_ip is None:
+            if isinstance(resolved_ip, ipaddress.IPv4Address) and pinned_ip is None:
                 pinned_ip = str(resolved_ip)
+            elif first_v6 is None:
+                first_v6 = str(resolved_ip)
+        if pinned_ip is None:
+            pinned_ip = first_v6
 
     return cleaned, pinned_ip
 

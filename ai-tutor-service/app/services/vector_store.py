@@ -137,7 +137,14 @@ def _split_chunks(text: str, max_chars: int = 480, overlap: int = 80) -> list[st
             if len(unit) <= max_chars:
                 buf = f"{tail}\n{unit}".strip() if tail and len(tail) + len(unit) + 1 <= max_chars else unit
             elif "```" in unit or "$$" in unit or ("\n|" in unit or unit.startswith("|")):
-                chunks.append(unit)
+                if len(unit) <= max_chars * 2:
+                    chunks.append(unit)
+                else:
+                    step = max(1, max_chars - overlap)
+                    for idx in range(0, len(unit), step):
+                        piece = unit[idx : idx + max_chars].strip()
+                        if piece:
+                            chunks.append(piece)
                 buf = ""
             else:
                 step = max(1, max_chars - overlap)
@@ -473,6 +480,15 @@ class CourseKnowledgeStore:
     async def delete_document_async(self, course_id: str, document_id: str) -> dict[str, Any]:
         return await _run_in_thread(self.delete_document, course_id, document_id)
 
+    def recover_stuck_indexes(self) -> int:
+        """启动时恢复因容器重启中断而卡在 indexing 状态的课程索引标记，避免状态永久锁死。"""
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE kb_courses SET status = ?, updated_at = ? WHERE status = 'indexing'",
+                (IndexStatus.FAILED, utc_now_iso()),
+            )
+            return cur.rowcount
+
     def _apply_rebuild(
         self,
         course_id: str,
@@ -488,9 +504,11 @@ class CourseKnowledgeStore:
                     )
                     for doc in docs
                 }
-            self._delete_qdrant_points(course_id=course_id)
+            if not docs:
+                self._delete_qdrant_points(course_id=course_id)
             best_non_degraded_dim = 0
             fallback_dim = _DEFAULT_EMBEDDING_DIM
+            current_doc_ids = {str(doc["document_id"]) for doc in docs}
             with self._conn() as conn:
                 for doc in docs:
                     vec_entry = (resolved_vectors or {}).get(doc["document_id"])
@@ -504,7 +522,7 @@ class CourseKnowledgeStore:
                         content=doc["content"],
                         metadata=json.loads(doc["metadata_json"] or "{}"),
                         prebuilt_vectors=prebuilt,
-                        skip_delete=True,
+                        skip_delete=False,
                         embedding_degraded=is_deg,
                     )
                     if not degraded and dim > best_non_degraded_dim:
@@ -514,6 +532,30 @@ class CourseKnowledgeStore:
                         "UPDATE kb_documents SET chunk_count = ? WHERE course_id = ? AND document_id = ?",
                         (cnt, course_id, doc["document_id"]),
                     )
+                if docs:
+                    client, cache_key = self._get_qdrant()
+                    flt = models.Filter(must=[models.FieldCondition(key="course_id", match=models.MatchValue(value=course_id))])
+                    stale_doc_ids: set[str] = set()
+                    with self._qdrant_op_lock(cache_key):
+                        for col in self._list_existing_collections(client):
+                            next_offset = None
+                            while True:
+                                pts, next_offset = client.scroll(
+                                    collection_name=col,
+                                    scroll_filter=flt,
+                                    limit=256,
+                                    offset=next_offset,
+                                    with_payload=["document_id"],
+                                    with_vectors=False,
+                                )
+                                for pt in pts:
+                                    doc_id_val = str((pt.payload or {}).get("document_id") or "")
+                                    if doc_id_val and doc_id_val not in current_doc_ids:
+                                        stale_doc_ids.add(doc_id_val)
+                                if next_offset is None:
+                                    break
+                    for stale_id in stale_doc_ids:
+                        self._delete_qdrant_points(course_id=course_id, document_id=stale_id)
                 active_dim = best_non_degraded_dim or fallback_dim
                 self._refresh_course_meta(conn, course_id, active_dim=active_dim)
         return self.get_course_status(course_id)
@@ -576,8 +618,12 @@ class CourseKnowledgeStore:
 
         query_dense = query_dense_override
         if query_dense is None:
-            embs = embedding_client.embed_texts_sync([query])
-            query_dense = embs[0] if embs else None
+            try:
+                embs = embedding_client.embed_texts_sync([query])
+                query_dense = embs[0] if embs else None
+            except Exception as exc:
+                logger.warning("Query embedding failed, falling back to sparse lexical search: %s", exc)
+                query_dense = None
         if query_dense is not None and len(query_dense) != active_dim:
             query_dense = None
         if not sparse_q.indices and not query_dense:
@@ -691,8 +737,12 @@ class CourseKnowledgeStore:
             return []
         if not await _run_in_thread(self._has_course_chunks, course_id):
             return []
-        embs = await embedding_client.embed_texts_async([query])
-        q_vec = embs[0] if embs else None
+        q_vec: list[float] | None = None
+        try:
+            embs = await embedding_client.embed_texts_async([query])
+            q_vec = embs[0] if embs else None
+        except Exception as exc:
+            logger.warning("Async query embedding failed, falling back to sparse lexical search: %s", exc)
         return await _run_in_thread(
             self.search,
             course_id,

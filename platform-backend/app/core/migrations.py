@@ -41,6 +41,8 @@ _INCREMENTAL_COLUMNS: list[tuple[str, str, str, str]] = [
     ("support_tickets", "assignee_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
     ("support_tickets", "assignee_name", "VARCHAR(80) DEFAULT ''", "VARCHAR(80) DEFAULT ''"),
     ("support_tickets", "updated_at", "VARCHAR(40) DEFAULT ''", "VARCHAR(40) DEFAULT ''"),
+    # chunk_upload_sessions
+    ("chunk_upload_sessions", "video_id", "VARCHAR(40) DEFAULT NULL", "VARCHAR(40) DEFAULT NULL"),
 ]
 
 

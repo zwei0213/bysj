@@ -133,6 +133,12 @@ async def cleanup_video_transcript_vectors(
             any_degraded = True
     return any_degraded
 
+def _next_video_order_index(db: Session, course_id: str) -> int:
+    """Compute the next sequential order_index so deletions never cause duplicate indices."""
+    max_order = db.scalar(select(func.max(VideoResource.order_index)).where(VideoResource.course_id == course_id)) or 0
+    return int(max_order) + 1
+
+
 async def upload_video_and_trigger_ai(
     db: Session,
     *,
@@ -151,13 +157,12 @@ async def upload_video_and_trigger_ai(
     est_size_mb = round(max(20.0, duration_sec * 0.15), 2)
     _check_course_storage_quota(course, est_size_mb)
 
-    existing_count = db.scalar(select(func.count()).select_from(VideoResource).where(VideoResource.course_id == course_id)) or 0
     video = VideoResource(
         course_id=course_id,
         title=title,
         media_url=validated_media_url,
         duration_sec=duration_sec,
-        order_index=existing_count + 1,
+        order_index=_next_video_order_index(db, course_id),
         file_size_mb=est_size_mb,
         outline_status=OutlineStatus.PROCESSING,
     )
@@ -303,13 +308,12 @@ async def upload_real_video_file_and_trigger_ai(
                     probed_duration = max(probed_duration, int(subtitle_segments[-1]["end_sec"]))
 
         resolved_title = title.strip() or (video_file.filename or "新上传授课视频").rsplit(".", 1)[0]
-        existing_count = db.scalar(select(func.count()).select_from(VideoResource).where(VideoResource.course_id == course_id)) or 0
         video = VideoResource(
             course_id=course_id,
             title=resolved_title,
             media_url=rel_media_url,
             duration_sec=probed_duration,
-            order_index=existing_count + 1,
+            order_index=_next_video_order_index(db, course_id),
             file_size_mb=size_mb,
             outline_status=OutlineStatus.PROCESSING,
             transcript_json=subtitle_segments or [],
@@ -555,11 +559,15 @@ async def complete_chunk_video_upload(
         course = ensure_course_owner_or_admin(db, sess.course_id, teacher)
         resolved_title = title.strip() or sess.title or Path(sess.filename).stem
         if sess.status == "completed":
-            existing_video = db.scalars(
-                select(VideoResource)
-                .where(VideoResource.course_id == course.id, VideoResource.title == resolved_title)
-                .order_by(VideoResource.created_at.desc())
-            ).first()
+            existing_video = (
+                db.get(VideoResource, sess.video_id)
+                if getattr(sess, "video_id", None)
+                else db.scalars(
+                    select(VideoResource)
+                    .where(VideoResource.course_id == course.id, VideoResource.title == resolved_title)
+                    .order_by(VideoResource.created_at.desc())
+                ).first()
+            )
             if existing_video:
                 return {
                     "video_id": existing_video.id,
@@ -574,8 +582,10 @@ async def complete_chunk_video_upload(
                 }
             raise PlatformError("UPLOAD_SESSION_CLOSED", "该分片上传会话已合并完成", status_code=400)
         if sess.status == "completing":
-            raise PlatformError("UPLOAD_COMPLETING", "该分片上传正在合并处理中，请稍后重试", status_code=409)
-        if sess.status != "uploading":
+            # 持有当前会话锁进入时若仍为 completing，说明上次合并因进程重启中断，若分片目录仍在则直接恢复合并
+            if not (sess.temp_dir and Path(sess.temp_dir).is_dir()):
+                raise PlatformError("UPLOAD_COMPLETING", "该分片上传正在合并处理中，请稍后重试", status_code=409)
+        elif sess.status != "uploading":
             raise PlatformError("UPLOAD_SESSION_CLOSED", "该分片上传会话已合并完成", status_code=400)
 
         temp_dir = Path(sess.temp_dir)
@@ -602,21 +612,19 @@ async def complete_chunk_video_upload(
         if subtitle_segments:
             probed_duration = max(probed_duration, int(subtitle_segments[-1]["end_sec"]))
 
-        existing_count = (
-            db.scalar(select(func.count()).select_from(VideoResource).where(VideoResource.course_id == course.id)) or 0
-        )
-
         video = VideoResource(
             course_id=course.id,
             title=resolved_title,
             media_url=rel_media_url,
             duration_sec=probed_duration,
-            order_index=existing_count + 1,
+            order_index=_next_video_order_index(db, course.id),
             file_size_mb=size_mb,
             outline_status=OutlineStatus.PROCESSING,
             transcript_json=subtitle_segments or [],
         )
         db.add(video)
+        db.flush()
+        sess.video_id = video.id
         sess.status = "completed"
         adjust_course_storage_used_mb(db, course.id, size_mb)
         db.commit()
@@ -841,6 +849,9 @@ async def retry_video_ai_job(
         raise
 
     _finalize_video_chapterization_submission(db, video, job_data)
+    if prev_status == OutlineStatus.PUBLISHED and (job_data.get("degraded") or job_data.get("status") == "failed"):
+        video.outline_status = prev_status
+        video.ai_job_id = prev_job_id
     record_audit(
         db,
         actor=teacher,
@@ -1107,17 +1118,22 @@ async def upload_course_document(
         index_status=DocumentIndexStatus.READY if not idx_res.get("degraded") else DocumentIndexStatus.STALE,
         file_size_mb=est_mb,
     )
-    db.add(doc)
-    adjust_course_storage_used_mb(db, course_id, doc.file_size_mb)
-    record_audit(
-        db,
-        actor=teacher,
-        action="UPLOAD_COURSE_DOCUMENT",
-        target_type="course_document",
-        target_id=doc.id,
-        detail=f"上传课程讲义《{title}》并构建 RAG 知识索引 ({doc.index_status})",
-    )
-    db.commit()
+    try:
+        db.add(doc)
+        adjust_course_storage_used_mb(db, course_id, doc.file_size_mb)
+        record_audit(
+            db,
+            actor=teacher,
+            action="UPLOAD_COURSE_DOCUMENT",
+            target_type="course_document",
+            target_id=doc.id,
+            detail=f"上传课程讲义《{title}》并构建 RAG 知识索引 ({doc.index_status})",
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        await ai_client.delete_document(course_id=course_id, document_id=doc_id, request_id=request_id)
+        raise
     return doc
 
 
@@ -1145,10 +1161,12 @@ async def upload_real_document_file(
                 caller_id=teacher.id,
             )
 
+        ocr_status: dict[str, Any] = {}
         file_format, extracted_text = await parse_document_bytes_async(
             orig_name,
             raw_bytes,
             cloud_ocr_fn=_cloud_ocr,
+            ocr_status_out=ocr_status,
         )
     except PlatformError:
         unlink_media_rel_url(rel_file_url)
@@ -1175,6 +1193,7 @@ async def upload_real_document_file(
         unlink_media_rel_url(rel_file_url)
         raise
 
+    ocr_degraded = bool(ocr_status.get("ocr_degraded"))
     doc = CourseDocument(
         id=doc_id,
         course_id=course_id,
@@ -1182,19 +1201,28 @@ async def upload_real_document_file(
         file_format=file_format,
         file_url=rel_file_url,
         content_text=extracted_text,
-        index_status=DocumentIndexStatus.READY if not idx_res.get("degraded") else DocumentIndexStatus.STALE,
+        index_status=(
+            DocumentIndexStatus.STALE
+            if (idx_res.get("degraded") or ocr_degraded)
+            else DocumentIndexStatus.READY
+        ),
         file_size_mb=size_mb,
     )
     try:
         db.add(doc)
         adjust_course_storage_used_mb(db, course_id, size_mb)
+        ocr_note = (
+            f"（注意：第 {','.join(str(p) for p in (ocr_status.get('failed_pages') or [])[:10])} 页扫描件 OCR 未完成，已标为待重建）"
+            if ocr_degraded
+            else ""
+        )
         record_audit(
             db,
             actor=teacher,
             action="UPLOAD_REAL_DOCUMENT_FILE",
             target_type="course_document",
             target_id=doc.id,
-            detail=f"上传真实资料文件《{resolved_title}》({file_format}, {size_mb}MB, 提取 {len(extracted_text)} 字) 并构建 RAG 索引",
+            detail=f"上传真实资料文件《{resolved_title}》({file_format}, {size_mb}MB, 提取 {len(extracted_text)} 字){ocr_note} 并构建 RAG 索引",
         )
         db.commit()
     except Exception:
@@ -1212,6 +1240,8 @@ async def upload_real_document_file(
         "extracted_chars": len(extracted_text),
         "chunk_count": idx_res.get("document_chunk_count", 0),
         "index_status": doc.index_status,
+        "ocr_degraded": ocr_degraded,
+        "ocr_failed_pages": ocr_status.get("failed_pages", []),
     }
 
 

@@ -144,6 +144,7 @@ async def _extract_pdf_markdown_async(
     raw_bytes: bytes,
     *,
     cloud_ocr_fn: Callable[[list[str]], Awaitable[list[str] | None]] | None = None,
+    ocr_status_out: dict[str, Any] | None = None,
 ) -> str:
     """混合 PDF 解析：数字文字页走 PyMuPDF，扫描/图片页交由独立 AI 服务执行云端 OCR。"""
     if cloud_ocr_fn is None:
@@ -159,6 +160,7 @@ async def _extract_pdf_markdown_async(
 
         # 仅对扫描页批量调用独立 AI 服务 OCR 接口（每批最多 20 页）
         cloud_results: dict[int, str] = {}
+        failed_pages: list[int] = []
         if scanned_indices:
             batch_size = 20
             for start in range(0, len(scanned_indices), batch_size):
@@ -168,11 +170,19 @@ async def _extract_pdf_markdown_async(
                     ocr_texts = await cloud_ocr_fn(img_urls)
                 except Exception:
                     ocr_texts = None
-                if ocr_texts:
-                    for page_i, txt in zip(batch_idxs, ocr_texts):
-                        cleaned = (txt or "").strip()
-                        if cleaned:
-                            cloud_results[page_i] = cleaned
+                if not ocr_texts:
+                    failed_pages.extend(i + 1 for i in batch_idxs)
+                    continue
+                for page_i, txt in zip(batch_idxs, ocr_texts):
+                    cleaned = (txt or "").strip()
+                    if cleaned:
+                        cloud_results[page_i] = cleaned
+                    else:
+                        failed_pages.append(page_i + 1)
+
+        if ocr_status_out is not None and failed_pages:
+            ocr_status_out["ocr_degraded"] = True
+            ocr_status_out["failed_pages"] = failed_pages
 
         combined = _finalize_pdf_hybrid_pages(
             page_texts,
@@ -192,12 +202,17 @@ async def parse_document_bytes_async(
     raw_bytes: bytes,
     *,
     cloud_ocr_fn: Callable[[list[str]], Awaitable[list[str] | None]] | None = None,
+    ocr_status_out: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     ext = Path(filename).suffix.lower()
     if not raw_bytes:
         raise PlatformError("EMPTY_FILE", "上传的文件内容为空", status_code=400)
     if ext == ".pdf":
-        combined = await _extract_pdf_markdown_async(raw_bytes, cloud_ocr_fn=cloud_ocr_fn)
+        combined = await _extract_pdf_markdown_async(
+            raw_bytes,
+            cloud_ocr_fn=cloud_ocr_fn,
+            ocr_status_out=ocr_status_out,
+        )
         if not combined:
             raise PlatformError(
                 "SCANNED_OR_EMPTY_PDF",

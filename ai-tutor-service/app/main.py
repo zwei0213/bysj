@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from typing import Any
 import uuid
@@ -69,12 +70,21 @@ def render_prometheus_metrics() -> str:
     return "\n".join(lines)
 
 
+def _prewarm_litellm() -> None:
+    try:
+        import litellm  # noqa: F401
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.validate_production_security()
     asr_client.cleanup_stale_tmp_media()
     telemetry_store.restore_persisted_provider_settings()
     job_manager.recover_interrupted_jobs()
+    knowledge_store.recover_stuck_indexes()
+    asyncio.create_task(asyncio.to_thread(_prewarm_litellm))
     yield
 
 

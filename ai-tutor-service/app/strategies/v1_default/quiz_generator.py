@@ -72,12 +72,17 @@ class V1KnowledgeQuizGenerator:
         course_chunks = await knowledge_store.list_course_chunks_async(course_id)
         used_reference_fallback = False
         if video_ids:
-            video_filtered = [
-                c
-                for c in course_chunks
-                if ((c.get("metadata") or {}).get("video_id") in video_ids)
-                or any(str(c.get("source_id") or "").startswith(f"transcript_{vid}_") for vid in video_ids)
-            ]
+            vid_set = set(video_ids)
+            video_filtered = []
+            for c in course_chunks:
+                meta_vid = (c.get("metadata") or {}).get("video_id")
+                src_id = str(c.get("source_id") or "")
+                matched_prefix = any(
+                    src_id.startswith(f"transcript_{vid}_") and src_id[len(f"transcript_{vid}_"):].isdigit()
+                    for vid in video_ids
+                )
+                if meta_vid in vid_set or matched_prefix:
+                    video_filtered.append(c)
             if video_filtered:
                 course_chunks = video_filtered
             elif reference_context:
@@ -173,6 +178,7 @@ class V1KnowledgeQuizGenerator:
             count=count,
             target_topics=target_topics,
             difficulty_pref=difficulty_pref,
+            allowed_question_types=set(q_types),
             allowed_chapter_ids=allowed_ch_ids,
             default_chapter_id=chapter_ids[0] if chapter_ids else None,
             default_video_id=video_ids[0] if video_ids else None,
@@ -236,6 +242,7 @@ def _normalize_and_sanitize_questions(
     count: int,
     target_topics: list[str],
     difficulty_pref: str,
+    allowed_question_types: set[str] | None = None,
     allowed_chapter_ids: set[str] | None = None,
     default_chapter_id: str | None = None,
     default_video_id: str | None = None,
@@ -243,6 +250,9 @@ def _normalize_and_sanitize_questions(
     normalized: list[dict[str, Any]] = []
     fallback_diff = difficulty_pref if difficulty_pref in ("easy", "medium", "hard") else "medium"
     fallback_topic = target_topics[0] if target_topics else "课程核心概念"
+    valid_types = (allowed_question_types & {"single_choice", "multiple_choice", "true_false"}) if allowed_question_types else {"single_choice", "multiple_choice", "true_false"}
+    if not valid_types:
+        valid_types = {"single_choice", "multiple_choice", "true_false"}
 
     def _try_normalize_candidate(candidate: Any) -> dict[str, Any] | None:
         if not isinstance(candidate, dict):
@@ -253,7 +263,7 @@ def _normalize_and_sanitize_questions(
             return None
 
         q_type = str(candidate.get("question_type") or "").strip()
-        if q_type not in ("single_choice", "multiple_choice", "true_false"):
+        if q_type not in valid_types:
             return None
 
         raw_opts = candidate.get("options")
@@ -275,6 +285,8 @@ def _normalize_and_sanitize_questions(
                         clean_opt_txt, _ = telemetry_store.sanitize_output_text(opt.strip())
                         opts.append({"key": key, "text": clean_opt_txt})
 
+        if q_type == "true_false":
+            opts = opts[:2]
         valid_keys = {o["key"] for o in opts}
         raw_ans = candidate.get("answer")
         if isinstance(raw_ans, str):
@@ -285,6 +297,8 @@ def _normalize_and_sanitize_questions(
             ans_list = []
 
         if len(opts) < 2 or not ans_list or not set(ans_list).issubset(valid_keys):
+            return None
+        if q_type == "true_false" and len(opts) != 2:
             return None
         if q_type in ("single_choice", "true_false") and len(ans_list) != 1:
             return None

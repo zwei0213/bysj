@@ -397,6 +397,7 @@ async def create_quiz_session(
         chapter_id=body.chapter_id,
         wrong_record_ids=body.wrong_record_ids,
         count=body.count,
+        force_new=body.force_new,
         request_id=get_request_id(request),
     )
     return ok_response(sanitize_session_for_student(session, db=db), request, status_code=201)

@@ -36,6 +36,11 @@ const batchCsv = ref('')
 const importingUsers = ref(false)
 
 watch(() => props.users, (list) => { localUsers.value = [...(list || [])] }, { immediate: true })
+watch([filterRole, filterKeyword], ([roleVal, kwVal]) => {
+  if (!roleVal && !kwVal.trim()) {
+    localUsers.value = [...(props.users || [])]
+  }
+})
 
 const orgMap = computed(() => Object.fromEntries((props.orgs || []).map((o) => [o.id, o])))
 
@@ -181,6 +186,7 @@ async function removeUser(user) {
 
 function onPickXlsx(e) {
   selectedXlsxFile.value = e.target.files?.[0] || null
+  e.target.value = ''
 }
 
 async function handleBatchImport() {

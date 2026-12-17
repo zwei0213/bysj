@@ -64,7 +64,7 @@ const router = createRouter({
   routes,
 })
 
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
   const auth = useAuthStore()
   if (to.meta.requiresAuth && !auth.isAuthenticated) {
     return { name: 'login' }
@@ -73,7 +73,9 @@ router.beforeEach((to) => {
     return '/'
   }
   if (to.path === '/teacher' && auth.role === 'teacher' && !auth.isTeacherApproved) {
-    return '/student'
+    await auth.refreshProfile()
+    if (!auth.isAuthenticated) return { name: 'login' }
+    if (!auth.isTeacherApproved) return '/student'
   }
   return true
 })

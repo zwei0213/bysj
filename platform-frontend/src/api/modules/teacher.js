@@ -33,6 +33,9 @@ export const teacherApi = {
   fetchCourses() {
     return apiRequest('/api/v1/teacher/courses')
   },
+  fetchCourseDetail(courseId) {
+    return apiRequest(`/api/v1/teacher/courses/${encodeURIComponent(courseId)}`)
+  },
   createCourse(payload) {
     return apiRequest('/api/v1/teacher/courses', {
       method: 'POST',

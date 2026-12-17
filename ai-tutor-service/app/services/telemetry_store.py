@@ -108,19 +108,19 @@ def _encrypt_json(obj: dict[str, Any]) -> str:
     return f"enc:v1:{token}"
 
 
-def _decrypt_json(raw_value: str) -> dict[str, Any]:
+def _decrypt_json(raw_value: str) -> tuple[dict[str, Any], bool]:
     if raw_value.startswith("enc:v1:"):
         try:
             plain = _build_fernet().decrypt(raw_value[7:].encode("ascii")).decode("utf-8")
-            return json.loads(plain)
+            return json.loads(plain), True
         except (InvalidToken, ValueError):
             logger.warning("Failed to decrypt persisted provider_gateway_secrets (ops key may have changed)")
-            return {}
+            return {}, False
     # 向后兼容存量明文配置
     try:
-        return json.loads(raw_value)
+        return json.loads(raw_value), True
     except ValueError:
-        return {}
+        return {}, False
 
 
 class TelemetryAndConfigStore:
@@ -472,10 +472,12 @@ class TelemetryAndConfigStore:
                 if cfg.get("active_provider") == "openai":
                     settings.ai_provider = cfg["active_provider"]
             if gw_row:
-                gw = _decrypt_json(gw_row["value_json"])
+                gw, _ = _decrypt_json(gw_row["value_json"])
                 for field in _GATEWAY_FIELDS:
                     if field in gw and gw[field] is not None:
                         val = str(gw[field])
+                        if field in _SECRET_GATEWAY_FIELDS and not val.strip():
+                            continue
                         if field == "asr_provider":
                             val = "dashscope"
                         setattr(settings, field, val)
@@ -493,9 +495,11 @@ class TelemetryAndConfigStore:
         patterns: list[tuple[str, re.Pattern[str]]] = []
         for raw_kw in sf.get("blocked_keywords") or []:
             kw = str(raw_kw or "").strip()
-            if kw:
+            if kw and kw not in kws:
                 kws.append(kw)
-                patterns.append((kw, re.compile(re.escape(kw), flags=re.IGNORECASE)))
+        kws.sort(key=len, reverse=True)
+        for kw in kws:
+            patterns.append((kw, re.compile(re.escape(kw), flags=re.IGNORECASE)))
         return in_enabled, out_enabled, tuple(kws), tuple(patterns)
 
     def _get_cached_config_and_safety(
@@ -593,7 +597,7 @@ class TelemetryAndConfigStore:
                 row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'runtime_config'").fetchone()
                 gw_row = conn.execute("SELECT value_json FROM runtime_kv WHERE key = 'provider_gateway_secrets'").fetchone()
                 cfg = json.loads(row["value_json"]) if row else self._default_runtime_config()
-                gw_persisted: dict[str, str] = _decrypt_json(gw_row["value_json"]) if gw_row else {}
+                gw_persisted, gw_decrypted_ok = _decrypt_json(gw_row["value_json"]) if gw_row else ({}, True)
 
                 if "active_provider" in patch and patch["active_provider"] == "openai":
                     cfg["active_provider"] = patch["active_provider"]
@@ -631,7 +635,7 @@ class TelemetryAndConfigStore:
                     if k in _SECRET_GATEWAY_FIELDS:
                         if v == "CLEAR":
                             pending_settings[k] = ""
-                            gw_persisted[k] = ""
+                            gw_persisted.pop(k, None)
                             gw_modified = True
                         elif v and "****" not in v:
                             pending_settings[k] = v
@@ -643,6 +647,13 @@ class TelemetryAndConfigStore:
                         gw_modified = True
 
                 if gw_modified:
+                    if not gw_decrypted_ok:
+                        # 密钥解密失败（例如轮换 AI_OPS_KEY）时尽量保留当前运行态已加载的密钥，避免无意清空
+                        for sec_field in _SECRET_GATEWAY_FIELDS:
+                            if sec_field not in gw_persisted:
+                                cur_val = getattr(settings, sec_field, "")
+                                if cur_val:
+                                    gw_persisted[sec_field] = cur_val
                     conn.execute(
                         "INSERT OR REPLACE INTO runtime_kv (key, value_json) VALUES ('provider_gateway_secrets', ?)",
                         (_encrypt_json(gw_persisted),),

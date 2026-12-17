@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import logging
+import re
 import threading
 from typing import Any
 import uuid
@@ -10,7 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import ExamPaperStatus, OutlineStatus, QuizSessionStatus, QuizSessionType, UserRole
+from app.core.enums import DocumentIndexStatus, ExamPaperStatus, OutlineStatus, QuizSessionStatus, QuizSessionType, UserRole
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import ClassGroup, Course, CourseDocument, CourseExam, Enrollment, LearningEvent, OutlineVersion, QuizSession, TutorMessage, User, VideoResource, WrongQuestionRecord
 
@@ -157,7 +158,12 @@ def _resolve_chapter_context(
         chapter_ids = [str(chapter_id)]
 
     if not resolved_vid and not chapter_id:
-        docs = db.scalars(select(CourseDocument).where(CourseDocument.course_id == course_id)).all()
+        docs = db.scalars(
+            select(CourseDocument).where(
+                CourseDocument.course_id == course_id,
+                CourseDocument.index_status != DocumentIndexStatus.REMOVED,
+            )
+        ).all()
         doc_parts: list[str] = []
         for d in docs[:6]:
             if d.title:
@@ -368,6 +374,7 @@ async def start_student_quiz_session(
     chapter_id: str | None = None,
     wrong_record_ids: list[str] | None = None,
     count: int = 4,
+    force_new: bool = False,
     request_id: str | None = None,
 ) -> QuizSession:
     course = db.get(Course, course_id)
@@ -603,26 +610,29 @@ async def start_student_quiz_session(
         )
         resolved_session_video_id = resolved_vid
         resolved_session_chapter_id = chapter_id
+        if video_id and not resolved_vid:
+            raise PlatformError("VIDEO_NOT_FOUND", "指定的课程视频不存在或尚未发布提纲", status_code=404)
 
-        # 同一课程/视频/章节的随堂测试只生成一次并持久保存，再次打开直接返回历史场次
-        practice_stmt = select(QuizSession).where(
-            QuizSession.course_id == course_id,
-            QuizSession.user_id == user.id,
-            QuizSession.session_type == QuizSessionType.CHAPTER_PRACTICE,
-        )
-        practice_stmt = (
-            practice_stmt.where(QuizSession.video_id == resolved_vid)
-            if resolved_vid
-            else practice_stmt.where(QuizSession.video_id.is_(None))
-        )
-        practice_stmt = (
-            practice_stmt.where(QuizSession.chapter_id == chapter_id)
-            if chapter_id
-            else practice_stmt.where(QuizSession.chapter_id.is_(None))
-        )
-        existing_practice = db.scalars(practice_stmt.order_by(QuizSession.created_at.desc())).first()
-        if existing_practice:
-            return existing_practice
+        # 同一课程/视频/章节的随堂测试默认复用历史场次，仅在显式 force_new=True 时重新生成
+        if not force_new:
+            practice_stmt = select(QuizSession).where(
+                QuizSession.course_id == course_id,
+                QuizSession.user_id == user.id,
+                QuizSession.session_type == QuizSessionType.CHAPTER_PRACTICE,
+            )
+            practice_stmt = (
+                practice_stmt.where(QuizSession.video_id == resolved_vid)
+                if resolved_vid
+                else practice_stmt.where(QuizSession.video_id.is_(None))
+            )
+            practice_stmt = (
+                practice_stmt.where(QuizSession.chapter_id == chapter_id)
+                if chapter_id
+                else practice_stmt.where(QuizSession.chapter_id.is_(None))
+            )
+            existing_practice = db.scalars(practice_stmt.order_by(QuizSession.created_at.desc())).first()
+            if existing_practice:
+                return existing_practice
 
         if chapter_id:
             title = f"章节随堂测验 · {ch_title}" if ch_title else "章节随堂测验"
@@ -821,9 +831,9 @@ def submit_student_quiz_session(
         for q in questions:
             qid = q["id"]
             q_stem = q.get("stem")
-            std_ans = sorted(str(x).upper() for x in (q.get("answer") or []))
-            user_ans = sorted(str(x).upper() for x in (answers.get(qid) or []))
-            is_correct = std_ans == user_ans
+            std_ans = sorted(str(x).strip().upper() for x in (q.get("answer") or []) if str(x).strip())
+            user_ans = sorted(str(x).strip().upper() for x in (answers.get(qid) or []) if str(x).strip())
+            is_correct = bool(std_ans) and std_ans == user_ans
             if is_correct:
                 earned += per_score
                 for cand in existing_wrong_records:
@@ -1005,6 +1015,14 @@ async def build_student_dashboard(
     weak_points = list({w.knowledge_point for w in wrongs})
 
     enrolled_course_ids = [e.course_id for e in enrollments]
+    course_map = (
+        {
+            c.id: c
+            for c in db.scalars(select(Course).where(Course.id.in_(enrolled_course_ids))).all()
+        }
+        if enrolled_course_ids
+        else {}
+    )
 
     published_videos = (
         list(
@@ -1048,6 +1066,35 @@ async def build_student_dashboard(
                 "knowledge_points": ch.get("knowledge_points") or [],
             })
 
+    course_docs = (
+        list(
+            db.scalars(
+                select(CourseDocument).where(
+                    CourseDocument.course_id.in_(enrolled_course_ids),
+                    CourseDocument.index_status != DocumentIndexStatus.REMOVED,
+                )
+            ).all()
+        )
+        if enrolled_course_ids
+        else []
+    )
+    for doc in course_docs:
+        doc_kp = re.sub(r"\.(pdf|docx?|pptx?|txt|md)$", "", str(doc.title or "").strip(), flags=re.IGNORECASE)
+        course_obj = course_map.get(doc.course_id)
+        course_prefix = f"{course_obj.title} · " if course_obj else ""
+        candidates.append({
+            "item_id": f"doc_{doc.id}",
+            "item_type": "document",
+            "course_id": doc.course_id,
+            "video_id": None,
+            "chapter_id": None,
+            "document_id": doc.id,
+            "start_sec": None,
+            "title": f"{course_prefix}{doc.title}",
+            "summary": str(doc.content_text or "").strip()[:300],
+            "knowledge_points": [doc_kp] if doc_kp else [],
+        })
+
     rec_items: list[dict[str, Any]] = []
     if candidates and enrolled_course_ids:
         recent_asks = db.scalars(
@@ -1073,14 +1120,6 @@ async def build_student_dashboard(
         )
         rec_items = rec_res.get("items", [])
 
-    course_map = (
-        {
-            c.id: c
-            for c in db.scalars(select(Course).where(Course.id.in_([e.course_id for e in enrollments]))).all()
-        }
-        if enrollments
-        else {}
-    )
     course_cards = [
         {
             "course_id": enr.course_id,

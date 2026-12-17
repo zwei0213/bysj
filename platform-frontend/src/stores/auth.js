@@ -82,7 +82,11 @@ export const useAuthStore = defineStore('auth', () => {
       user.value = me
       localStorage.setItem('slp_user', JSON.stringify(me))
       return me
-    } catch {
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) {
+        logout()
+        return null
+      }
       return user.value
     }
   }

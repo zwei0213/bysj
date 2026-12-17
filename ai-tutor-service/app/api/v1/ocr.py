@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 from app.core.config import settings
+from app.core.errors import AppError
 from app.core.schemas import ok_response
 from app.core.url_safety import validate_ocr_image_uri
 from app.providers.llm_provider import llm_client
@@ -33,12 +34,15 @@ async def create_ocr_extractions(body: OcrExtractionRequestDTO, request: Request
     total_completion_tokens = 0
     model_used = (settings.openai_ocr_model or "qwen-vl-ocr").strip()
     any_success = False
+    last_error: AppError | None = None
 
     async def _run_one(idx: int, img_url: str) -> dict[str, Any]:
-        nonlocal total_prompt_tokens, total_completion_tokens, any_success, model_used
+        nonlocal total_prompt_tokens, total_completion_tokens, any_success, model_used, last_error
         async with sem:
-            res = await llm_client.extract_ocr_markdown(img_url)
-            if res is None:
+            try:
+                res = await llm_client.extract_ocr_markdown(img_url)
+            except AppError as exc:
+                last_error = exc
                 return {"index": idx, "text": "", "ok": False}
             total_prompt_tokens += res.prompt_tokens
             total_completion_tokens += res.completion_tokens
@@ -49,6 +53,7 @@ async def create_ocr_extractions(body: OcrExtractionRequestDTO, request: Request
 
     pages = await asyncio.gather(*[_run_one(i, img) for i, img in enumerate(validated_images)])
     latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+    all_success = bool(pages) and all(p["ok"] for p in pages)
 
     telemetry_store.record_usage(
         capability="pdf_ocr",
@@ -57,14 +62,17 @@ async def create_ocr_extractions(body: OcrExtractionRequestDTO, request: Request
         prompt_tokens=total_prompt_tokens,
         completion_tokens=total_completion_tokens,
         provider=(settings.ai_provider or "openai").lower().strip(),
-        degraded=not any_success,
+        degraded=not all_success,
     )
+
+    if not any_success and last_error is not None:
+        raise last_error
 
     return ok_response(
         {
             "pages": pages,
             "model": model_used,
-            "degraded": not any_success,
+            "degraded": not all_success,
         },
         request,
     )

@@ -62,6 +62,7 @@ function removeQueueItem(idx) {
 
 function onPickSubtitle(e) {
   selectedSubtitleFile.value = e.target.files?.[0] || null
+  e.target.value = ''
 }
 
 function getChunkSizeBytes(file) {
@@ -126,6 +127,20 @@ async function executeWithRetry(fn, { maxRetries = MAX_CHUNK_RETRIES, onRetry = 
   }
 }
 
+function applyUploadResult(item, uploadResult, defaultDetailText) {
+  item.progress = 100
+  item.status = 'done'
+  if (uploadResult?.job_status === 'failed' || uploadResult?.outline_status === 'failed') {
+    item.jobFailed = true
+    item.jobError = uploadResult?.error_message || 'AI 章节切分任务触发失败'
+    item.detailText = `视频已上传，但 AI 章节切分触发失败：${item.jobError}`
+    return
+  }
+  item.jobFailed = false
+  item.jobError = ''
+  item.detailText = defaultDetailText
+}
+
 async function uploadSingleItem(item, kps, targetCourseId, signal = null) {
   const shouldAbort = () => isUnmounted || Boolean(signal?.aborted) || props.course?.id !== targetCourseId
   const file = item.file
@@ -135,7 +150,7 @@ async function uploadSingleItem(item, kps, targetCourseId, signal = null) {
   item.detailText = ''
 
   if (!useChunked) {
-    await executeWithRetry(
+    const uploadResult = await executeWithRetry(
       async () => {
         const fd = new FormData()
         fd.append('video_file', file)
@@ -145,7 +160,7 @@ async function uploadSingleItem(item, kps, targetCourseId, signal = null) {
         fd.append('title', item.title.trim())
         fd.append('knowledge_points', kps.join(','))
         item.detailText = '整包直传中...'
-        await teacherApi.uploadVideoFile(targetCourseId, fd, (pct) => {
+        return teacherApi.uploadVideoFile(targetCourseId, fd, (pct) => {
           item.progress = pct
         }, { signal })
       },
@@ -157,9 +172,7 @@ async function uploadSingleItem(item, kps, targetCourseId, signal = null) {
         },
       }
     )
-    item.progress = 100
-    item.status = 'done'
-    item.detailText = '上传完成，已触发章节切分'
+    applyUploadResult(item, uploadResult, '上传完成，已触发章节切分')
     return
   }
 
@@ -257,10 +270,10 @@ async function uploadSingleItem(item, kps, targetCourseId, signal = null) {
     completePayload.subtitle_text = await selectedSubtitleFile.value.text()
   }
 
-  await executeWithRetry(
+  const uploadResult = await executeWithRetry(
     async () => {
       item.detailText = '正在合并分片并启动智能语音转写...'
-      await teacherApi.completeVideoChunkUpload(targetCourseId, uploadId, completePayload)
+      return teacherApi.completeVideoChunkUpload(targetCourseId, uploadId, completePayload)
     },
     {
       maxRetries: 3,
@@ -271,9 +284,11 @@ async function uploadSingleItem(item, kps, targetCourseId, signal = null) {
     }
   )
   sessionStorage.removeItem(resumeCacheKey)
-  item.progress = 100
-  item.status = 'done'
-  item.detailText = `分片合并完成（共 ${totalChunks} 片${skippedCount ? `，续传跳过 ${skippedCount} 片` : ''}）`
+  applyUploadResult(
+    item,
+    uploadResult,
+    `分片合并完成（共 ${totalChunks} 片${skippedCount ? `，续传跳过 ${skippedCount} 片` : ''}）`
+  )
 }
 
 function handleOnlineResume() {
@@ -324,12 +339,16 @@ async function handleVideoBatchSubmit() {
     .filter(Boolean)
 
   let okCount = 0
+  const aiFailedItems = []
   try {
     for (const item of pendingItems) {
       if (isUnmounted || signal.aborted || props.course?.id !== targetCourseId) break
       try {
         await uploadSingleItem(item, kps, targetCourseId, signal)
         okCount += 1
+        if (item.jobFailed) {
+          aiFailedItems.push({ title: item.title, error: item.jobError || 'AI 章节切分触发失败' })
+        }
       } catch (err) {
         if (err?.aborted) {
           item.status = 'pending'
@@ -344,7 +363,17 @@ async function handleVideoBatchSubmit() {
     if (!isUnmounted && !signal.aborted && props.course?.id === targetCourseId && okCount > 0) {
       selectedSubtitleFile.value = null
       videoQueue.value = videoQueue.value.filter((i) => i.status !== 'done')
-      emit('notify', `成功上传 ${okCount} 个授课视频并启动后台智能章节切分任务。`)
+      if (aiFailedItems.length === okCount) {
+        const detail = aiFailedItems.map((x) => `《${x.title}》(${x.error})`).join('；')
+        emit('error', `视频已上传，但智能章节切分任务触发失败：${detail}。请检查 AI 服务状态后在课程大纲区重试。`)
+      } else if (aiFailedItems.length > 0) {
+        const aiOkCount = okCount - aiFailedItems.length
+        const detail = aiFailedItems.map((x) => `《${x.title}》(${x.error})`).join('；')
+        emit('notify', `成功上传 ${okCount} 个授课视频，其中 ${aiOkCount} 个已启动后台智能章节切分任务。`)
+        emit('error', `以下视频的智能章节切分触发失败：${detail}。`)
+      } else {
+        emit('notify', `成功上传 ${okCount} 个授课视频并启动后台智能章节切分任务。`)
+      }
       emit('refresh-courses')
       if (!videoQueue.value.length) emit('switch-outline')
     }

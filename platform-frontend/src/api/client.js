@@ -214,6 +214,11 @@ export async function apiStreamRequest(
       }
       onEvent(evName, parsed)
       if (evName === 'done') donePayload = parsed
+    } else if (evName === 'error') {
+      const err = new Error(jsonText || '流式请求失败')
+      err.code = 'STREAM_ERROR'
+      err.isStreamEventError = true
+      throw err
     }
   }
 

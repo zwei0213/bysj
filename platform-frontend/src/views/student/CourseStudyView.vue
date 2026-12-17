@@ -174,12 +174,19 @@ async function loadCourse() {
     await nextTick()
     if (seq !== loadCourseSeq) return
 
+    const queryDocId = route.query.docId ? String(route.query.docId) : ''
     const queryChapterId = route.query.chapterId ? String(route.query.chapterId) : ''
     const initialVid = route.query.videoId ? String(route.query.videoId) : (course.value.videos?.[0]?.id || '')
     const rawSeek = Number(route.query.seek || 0)
     const initialSeek = Number.isFinite(rawSeek) && rawSeek > 0 ? rawSeek : 0
 
-    if (queryChapterId) {
+    if (queryDocId) {
+      if (initialVid) {
+        await selectVideo(initialVid, 0)
+        if (seq !== loadCourseSeq || needsEnrollment.value || errorBanner.value) return
+      }
+      await handleOpenDocument({ source_type: 'document', document_id: queryDocId })
+    } else if (queryChapterId) {
       if (route.query.videoId && initialVid) {
         await selectVideo(initialVid, 0)
         if (seq !== loadCourseSeq || needsEnrollment.value || errorBanner.value) return
@@ -250,6 +257,15 @@ watch(
   }
 )
 
+watch(
+  () => route.query.docId,
+  (newDocId) => {
+    if (newDocId && course.value) {
+      handleOpenDocument({ source_type: 'document', document_id: String(newDocId) })
+    }
+  }
+)
+
 const mediaRefreshedVideos = new Set()
 
 async function handleEnrollNow() {
@@ -282,7 +298,7 @@ async function selectVideo(videoId, initialSeek = 0) {
     }
   } catch (err) {
     if (seq !== selectVideoSeq) return
-    if (err?.code === 'COURSE_NOT_ENROLLED' || err?.status === 403) {
+    if (err?.code === 'COURSE_NOT_ENROLLED') {
       needsEnrollment.value = true
       return
     }
@@ -404,6 +420,7 @@ async function launchQuiz(sessionType, extra = {}) {
       video_id: extra.video_id || null,
       chapter_id: extra.chapter_id || null,
       count: extra.count || 3,
+      force_new: Boolean(extra.force_new),
     })
     activeQuizSession.value = sess
     await refreshCourseMeta()
@@ -696,7 +713,7 @@ onUnmounted(() => {
               :saved-practice-sessions="savedQuizSessions"
               @context-change="liveVideoCtx = $event"
               @ask-at-current="handleAskAtCurrent"
-              @start-chapter-quiz="(ch) => launchQuiz('chapter_practice', { video_id: selectedVideoId, chapter_id: ch?.chapter_id || null })"
+              @start-chapter-quiz="(ch) => launchQuiz('chapter_practice', { video_id: selectedVideoId, chapter_id: ch?.chapter_id || null, force_new: Boolean(ch?.force_new) })"
               @media-error="handleVideoMediaError"
             />
 
@@ -808,15 +825,26 @@ onUnmounted(() => {
           <section v-show="activeStudyTab === 'exams'" class="card study-section-card">
             <div class="section-header" style="flex-wrap: wrap; gap: 10px;">
               <h2 class="section-title">课程随堂测试与测验</h2>
-              <button
-                v-if="!savedCoursePractice"
-                type="button"
-                class="btn btn-primary btn-sm"
-                :disabled="launchingQuiz"
-                @click="launchQuiz('chapter_practice', { video_id: null, chapter_id: null })"
-              >
-                {{ launchingQuiz ? '正在生成测验...' : '生成课程测试' }}
-              </button>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                <button
+                  v-if="!savedCoursePractice"
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="launchingQuiz"
+                  @click="launchQuiz('chapter_practice', { video_id: null, chapter_id: null })"
+                >
+                  {{ launchingQuiz ? '正在生成测验...' : '生成课程测试' }}
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="btn btn-outline btn-sm"
+                  :disabled="launchingQuiz"
+                  @click="launchQuiz('chapter_practice', { video_id: null, chapter_id: null, force_new: true })"
+                >
+                  {{ launchingQuiz ? '正在生成测验...' : '重新生成课程测试' }}
+                </button>
+              </div>
             </div>
 
             <div class="doc-section">

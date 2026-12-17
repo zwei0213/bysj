@@ -1,12 +1,24 @@
+import asyncio
+from collections import OrderedDict
+import hashlib
 import logging
 import time
 from typing import Any
+from app.core.config import settings
 from app.core.errors import AppError
 from app.core.text_utils import lexical_cosine_similarity
 from app.providers.embedding_provider import cosine_similarity, embedding_client
 from app.services.telemetry_store import telemetry_store
 
 logger = logging.getLogger(__name__)
+_EMBED_CACHE_MAX = 512
+_EMBED_CACHE: OrderedDict[str, list[float]] = OrderedDict()
+_RECOMMEND_EMBED_TIMEOUT_SEC = 2.5
+
+
+def _embed_cache_key(model_name: str, text: str) -> str:
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+    return f"{model_name}:{digest}"
 
 
 def _compute_text_similarity(
@@ -84,24 +96,47 @@ class V1RuleSimilarityRecommender:
         dense_map: dict[str, list[float]] = {}
         used_dense = False
         is_degraded = False
-        if (weak_points or asked_keywords) and cand_texts and embedding_client._resolve_litellm_embedding_kwargs():
+        emb_kwargs = embedding_client._resolve_litellm_embedding_kwargs()
+        if (weak_points or asked_keywords) and cand_texts and emb_kwargs:
+            model_key = str(emb_kwargs.get("model") or settings.openai_embedding_model or "default")
             unique_texts = list(
                 dict.fromkeys(
                     [*weak_points, *asked_keywords, *(full for _, _, full in cand_texts if full)]
                 )
             )
-            try:
-                vecs, emb_degraded = await embedding_client.embed_texts_with_status_async(unique_texts)
-                if len(vecs) == len(unique_texts):
-                    dense_map = dict(zip(unique_texts, vecs))
-                    used_dense = True
-                    is_degraded = bool(emb_degraded)
+            missing_texts: list[str] = []
+            for txt in unique_texts:
+                ck = _embed_cache_key(model_key, txt)
+                cached_vec = _EMBED_CACHE.get(ck)
+                if cached_vec is not None:
+                    _EMBED_CACHE.move_to_end(ck)
+                    dense_map[txt] = cached_vec
                 else:
+                    missing_texts.append(txt)
+
+            if missing_texts:
+                try:
+                    vecs, emb_degraded = await asyncio.wait_for(
+                        embedding_client.embed_texts_with_status_async(missing_texts),
+                        timeout=_RECOMMEND_EMBED_TIMEOUT_SEC,
+                    )
+                    if len(vecs) == len(missing_texts):
+                        for txt, vec in zip(missing_texts, vecs):
+                            ck = _embed_cache_key(model_key, txt)
+                            _EMBED_CACHE[ck] = vec
+                            _EMBED_CACHE.move_to_end(ck)
+                            if len(_EMBED_CACHE) > _EMBED_CACHE_MAX:
+                                _EMBED_CACHE.popitem(last=False)
+                            dense_map[txt] = vec
+                        used_dense = True
+                        is_degraded = bool(emb_degraded)
+                    else:
+                        is_degraded = True
+                except (asyncio.TimeoutError, AppError, Exception) as exc:
+                    logger.warning("Recommendation dense embedding fallback triggered: %s", exc)
                     is_degraded = True
-            except (AppError, Exception) as exc:
-                logger.warning("Recommendation dense embedding fallback triggered: %s", exc)
-                dense_map = {}
-                is_degraded = True
+            else:
+                used_dense = True
 
         scored: list[dict[str, Any]] = []
         for idx, (item, item_topics, full_text) in enumerate(cand_texts):
@@ -144,6 +179,7 @@ class V1RuleSimilarityRecommender:
                 "course_id": item.get("course_id", course_id),
                 "video_id": item.get("video_id"),
                 "chapter_id": item.get("chapter_id"),
+                "document_id": item.get("document_id"),
                 "start_sec": item.get("start_sec"),
                 "title": title,
                 "score": round(min(0.99, max(0.1, score)), 3),

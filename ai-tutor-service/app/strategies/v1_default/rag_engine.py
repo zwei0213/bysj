@@ -514,25 +514,23 @@ class V1CourseRagEngine:
         - 本地离线模式或政策拦截分支按语义片段流式推送，最后输出完整结构化 `event="done"` 供业务后端落库。
         """
         started = time.perf_counter()
-        llm_client.ensure_api_configured()
-        course_id: str = payload["course_id"]
-        question: str = payload["question"].strip()
-        video_ctx: dict[str, Any] | None = payload.get("video_context")
-        policy: dict[str, Any] = payload.get("tutor_policy") or {}
-        history_turns = _extract_recent_history(payload.get("conversation_history"))
-
-        # 快速前置拦截（同步覆盖历史轮次与禁答话题）
-        guardrail_block = self._check_input_guardrails(question, history_turns, policy)
-        if guardrail_block is not None:
-            for i in range(0, len(guardrail_block["answer"]), 10):
-                yield {"event": "delta", "delta": guardrail_block["answer"][i : i + 10]}
-                await asyncio.sleep(0.015)
-            yield {"event": "done", "data": guardrail_block}
-            return
-
-        # 云端 LLM 真实流式路径：校验 API 配置 -> 指代消解双路检索 -> 跨 token 滑动窗口脱敏 -> 实时流式推送与遥测
         try:
             llm_client.ensure_api_configured()
+            course_id: str = payload["course_id"]
+            question: str = payload["question"].strip()
+            video_ctx: dict[str, Any] | None = payload.get("video_context")
+            policy: dict[str, Any] = payload.get("tutor_policy") or {}
+            history_turns = _extract_recent_history(payload.get("conversation_history"))
+
+            # 快速前置拦截（同步覆盖历史轮次与禁答话题）
+            guardrail_block = self._check_input_guardrails(question, history_turns, policy)
+            if guardrail_block is not None:
+                for i in range(0, len(guardrail_block["answer"]), 10):
+                    yield {"event": "delta", "delta": guardrail_block["answer"][i : i + 10]}
+                    await asyncio.sleep(0.015)
+                yield {"event": "done", "data": guardrail_block}
+                return
+
             yield {"event": "status", "status": "retrieving", "message": "正在检索课程知识库..."}
             hits = await self._retrieve_context_hits(
                 course_id=course_id,

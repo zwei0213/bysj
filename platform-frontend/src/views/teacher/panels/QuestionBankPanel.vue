@@ -241,6 +241,8 @@ function onManualTypeChange() {
       { key: 'D', text: '' },
     ]
     manualForm.value.answer = ['A']
+  } else if (manualForm.value.question_type === 'single_choice' && manualForm.value.answer.length > 1) {
+    manualForm.value.answer = [manualForm.value.answer[0] || 'A']
   }
 }
 
@@ -362,9 +364,8 @@ async function saveOrReviewQuestion(q, nextStatus = null) {
       review_status: targetStatus,
     })
     q.review_status = targetStatus
-    if (!nextStatus) {
-      q._expandedEdit = false
-    }
+    delete q._editBackup
+    q._expandedEdit = false
     emit('notify', nextStatus ? `题目状态已更新为：${formatStatus(targetStatus)}` : '题目修改已保存。')
   } catch (err) {
     emit('notify', `题目操作失败：${err.message}`)

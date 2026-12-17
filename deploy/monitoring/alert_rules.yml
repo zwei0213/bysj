@@ -15,7 +15,7 @@ groups:
         expr: up{job="ai-tutor-service"} == 0
         for: 1m
         labels:
-          severity: high
+          severity: critical
           team: ai
         annotations:
           summary: "AI 助教服务不可达（主站已进入降级兜底模式）"
@@ -32,7 +32,7 @@ groups:
           description: "最近 5 分钟内 AI 服务发生超过 5 次远端大模型降级回退，请检查 API Key 配额或推理节点延迟。"
 
       - alert: AiAsyncJobFailures
-        expr: ai_tutor_jobs_count{status="failed"} > 3
+        expr: delta(ai_tutor_jobs_count{status="failed"}[15m]) > 3
         for: 5m
         labels:
           severity: warning

@@ -6,7 +6,7 @@ import re
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
-from app.core.enums import InboxStatus, OutlineStatus, QuizSessionStatus
+from app.core.enums import DocumentIndexStatus, InboxStatus, OutlineStatus, QuizSessionStatus
 from app.core.errors import PlatformError, utc_now_iso
 from app.models.entities import CourseDocument, CourseFaq, CourseTutorConfig, Enrollment, LearningEvent, OutlineVersion, QualitySample, QuestionBankItem, QuizSession, TutorMessage, UnansweredQuestion, User, VideoResource, WrongQuestionRecord
 from app.services.audit_helper import record_audit
@@ -55,13 +55,30 @@ async def resolve_unanswered_inbox_item(
     item.resolved_at = utc_now_iso()
 
     if pin_as_faq:
-        faq = CourseFaq(
-            course_id=item.course_id,
-            question=item.question[:280],
-            answer=item.teacher_answer,
-            is_pinned=True,
-        )
-        db.add(faq)
+        q_prefix = item.question[:280]
+        existing_faq = db.scalars(
+            select(CourseFaq).where(CourseFaq.course_id == item.course_id, CourseFaq.question == q_prefix)
+        ).first()
+        if existing_faq:
+            existing_faq.answer = item.teacher_answer
+            existing_faq.is_pinned = True
+        else:
+            faq = CourseFaq(
+                course_id=item.course_id,
+                question=q_prefix,
+                answer=item.teacher_answer,
+                is_pinned=True,
+            )
+            db.add(faq)
+
+    record_audit(
+        db,
+        actor=teacher,
+        action="RESOLVE_UNANSWERED_QUESTION",
+        target_type="unanswered_question",
+        target_id=item.id,
+        detail=f"教师回复收件箱问题（回流知识库：{'尝试同步' if sync_to_kb else '否'}，沉淀精选问答：{'是' if pin_as_faq else '否'}）",
+    )
 
     if sync_to_kb:
         qa_metadata = dict(item.video_context_json or {})
@@ -87,14 +104,6 @@ async def resolve_unanswered_inbox_item(
         )
         item.synced_to_kb = not idx.get("degraded", False)
 
-    record_audit(
-        db,
-        actor=teacher,
-        action="RESOLVE_UNANSWERED_QUESTION",
-        target_type="unanswered_question",
-        target_id=item.id,
-        detail=f"教师回复收件箱问题（回流知识库：{'是' if item.synced_to_kb else '否'}，沉淀精选问答：{'是' if pin_as_faq else '否'}）",
-    )
     db.commit()
     return item
 
@@ -310,7 +319,10 @@ async def build_teacher_course_analytics(
     request_id: str | None = None,
 ) -> dict[str, Any]:
     ensure_course_owner_or_admin(db, course_id, teacher)
-    enroll_count = db.scalar(select(func.count()).select_from(Enrollment).where(Enrollment.course_id == course_id)) or 0
+    enrolled_student_ids = set(
+        db.scalars(select(Enrollment.student_id).where(Enrollment.course_id == course_id)).all()
+    )
+    enroll_count = len(enrolled_student_ids)
     videos = db.scalars(
         select(VideoResource).where(VideoResource.course_id == course_id).order_by(VideoResource.order_index)
     ).all()
@@ -324,8 +336,8 @@ async def build_teacher_course_analytics(
     video_stats = []
     for vid in videos:
         v_events = events_by_video[vid.id]
-        completed_users = len({e.user_id for e in v_events if e.completed})
-        completion_rate = round((completed_users / max(1, enroll_count)) * 100, 1)
+        completed_users = len({e.user_id for e in v_events if e.completed and e.user_id in enrolled_student_ids})
+        completion_rate = min(100.0, round((completed_users / max(1, enroll_count)) * 100, 1))
         skip_count = sum(1 for ev in v_events if ev.event_type == "skip_segment")
         replay_count = sum(1 for ev in v_events if ev.event_type == "replay_segment")
         bucket_counts: Counter[int] = Counter()
@@ -417,7 +429,12 @@ async def build_teacher_course_analytics(
                     _add_known_kp(kp)
                 _add_known_kp(ch.get("title"))
 
-    for doc_title in db.scalars(select(CourseDocument.title).where(CourseDocument.course_id == course_id)).all():
+    for doc_title in db.scalars(
+        select(CourseDocument.title).where(
+            CourseDocument.course_id == course_id,
+            CourseDocument.index_status != DocumentIndexStatus.REMOVED,
+        )
+    ).all():
         cleaned_doc = re.sub(r"\.(pdf|docx?|pptx?|txt|md)$", "", str(doc_title or "").strip(), flags=re.IGNORECASE)
         _add_known_kp(cleaned_doc)
 
