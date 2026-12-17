@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any, Callable, Coroutine
 import uuid
+import weakref
 import httpx
 from app.core.config import settings
 from app.core.errors import AppError
@@ -32,7 +33,9 @@ class AsyncJobManager:
         self._override_dir = storage_dir
         self._lock = threading.RLock()
         self._initialized_path: str | None = None
-        self._semaphore: asyncio.Semaphore | None = None
+        self._semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+            weakref.WeakKeyDictionary()
+        )
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._handlers: dict[str, Callable[[dict[str, Any]], Coroutine[Any, Any, dict[str, Any]]]] = {}
 
@@ -42,9 +45,13 @@ class AsyncJobManager:
         task.add_done_callback(self._background_tasks.discard)
 
     def _get_semaphore(self) -> asyncio.Semaphore:
-        if self._semaphore is None:
-            self._semaphore = asyncio.Semaphore(max(1, settings.max_concurrent_jobs))
-        return self._semaphore
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            sem = self._semaphores.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(max(1, settings.max_concurrent_jobs))
+                self._semaphores[loop] = sem
+            return sem
 
     def _db_path(self) -> Path:
         base = Path(self._override_dir or settings.data_dir)
@@ -256,7 +263,7 @@ class AsyncJobManager:
                     conn.execute(
                         """
                         UPDATE ai_jobs
-                        SET status = 'failed', progress = 100, error_message = ?,
+                        SET status = 'cancelled', progress = 100, error_message = ?,
                             duration_ms = ?, updated_at = ?
                         WHERE job_id = ?
                         """,

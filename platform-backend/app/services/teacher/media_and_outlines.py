@@ -10,7 +10,7 @@ from typing import Any
 import uuid
 import weakref
 from fastapi import UploadFile
-from sqlalchemy import delete, func, select
+from sqlalchemy import Numeric, case, cast, delete, Float, func, select, update
 from sqlalchemy.orm import Session
 from app.clients.ai_service_client import ai_client
 from app.core.config import settings
@@ -68,6 +68,24 @@ def _get_upload_lock(upload_id: str) -> _UploadLock:
             lock = _UploadLock()
             _UPLOAD_LOCKS[upload_id] = lock
         return lock
+
+
+def adjust_course_storage_used_mb(db: Session, course_id: str, delta_mb: float) -> float:
+    """原子增减课程已用存储空间（避免跨异步 IO 后内存读改写回造成并发覆盖，兼容 SQLite 与 PostgreSQL）。"""
+    delta = float(delta_mb or 0.0)
+    raw_expr = func.coalesce(Course.storage_used_mb, 0.0) + delta
+    rounded_expr = cast(func.round(cast(raw_expr, Numeric(12, 2)), 2), Float)
+    bounded_expr = case((raw_expr < 0.0, 0.0), else_=rounded_expr)
+    db.execute(
+        update(Course)
+        .where(Course.id == course_id)
+        .values(storage_used_mb=bounded_expr)
+    )
+    course_obj = db.get(Course, course_id)
+    if course_obj is not None:
+        db.refresh(course_obj, attribute_names=["storage_used_mb"])
+        return float(course_obj.storage_used_mb or 0.0)
+    return 0.0
 
 
 def _check_course_storage_quota(course: Course, additional_mb: float) -> None:
@@ -144,7 +162,7 @@ async def upload_video_and_trigger_ai(
         outline_status=OutlineStatus.PROCESSING,
     )
     db.add(video)
-    course.storage_used_mb = round((course.storage_used_mb or 0.0) + est_size_mb, 2)
+    adjust_course_storage_used_mb(db, course_id, est_size_mb)
     db.commit()
     video_id_val = video.id
 
@@ -201,7 +219,7 @@ def _finalize_video_chapterization_submission(db: Session, video: VideoResource,
         video.ai_job_id = job_data.get("job_id")
     if job_data.get("status") == "succeeded" and job_data.get("result"):
         apply_chapterization_result_to_video(db, video, job_data["result"])
-    elif job_data.get("status") == "failed" and video.outline_status == OutlineStatus.PROCESSING:
+    elif job_data.get("status") in ("failed", "cancelled") and video.outline_status == OutlineStatus.PROCESSING:
         video.outline_status = OutlineStatus.FAILED
 
 
@@ -297,7 +315,7 @@ async def upload_real_video_file_and_trigger_ai(
             transcript_json=subtitle_segments or [],
         )
         db.add(video)
-        course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
+        adjust_course_storage_used_mb(db, course_id, size_mb)
         db.commit()
     except Exception:
         db.rollback()
@@ -600,7 +618,7 @@ async def complete_chunk_video_upload(
         )
         db.add(video)
         sess.status = "completed"
-        course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
+        adjust_course_storage_used_mb(db, course.id, size_mb)
         db.commit()
     except Exception:
         db.rollback()
@@ -752,7 +770,7 @@ async def sync_video_ai_job(
     if j_status == "succeeded" and job_data.get("result") and video.outline_status == OutlineStatus.PROCESSING:
         apply_chapterization_result_to_video(db, video, job_data["result"])
         db.commit()
-    elif j_status == "failed" and video.outline_status == OutlineStatus.PROCESSING:
+    elif j_status in ("failed", "cancelled") and video.outline_status == OutlineStatus.PROCESSING:
         video.outline_status = OutlineStatus.FAILED
         db.commit()
 
@@ -957,7 +975,7 @@ async def _sync_published_outline_chunks(
             if int(s.get("start_sec", 0)) >= ch_start and int(s.get("start_sec", 0)) < max(ch_end, ch_start + 1)
         )
         try:
-            await ai_client.upsert_document(
+            idx_res = await ai_client.upsert_document(
                 course_id=video.course_id,
                 document_id=f"transcript_{video.id}_{ch.get('order_index', 1)}",
                 title=f"{video.title} - {ch.get('title', '')}",
@@ -972,6 +990,15 @@ async def _sync_published_outline_chunks(
                 caller_role=teacher.role,
                 caller_id=teacher.id,
             )
+            if isinstance(idx_res, dict) and idx_res.get("degraded"):
+                err_msg = str(idx_res.get("error") or "AI 知识库同步服务暂不可达")
+                if video.transcript_json and raise_on_sync_error:
+                    raise PlatformError(
+                        "AI_KB_SYNC_FAILED",
+                        f"同步视频提纲切片至 AI 知识库失败: {err_msg}",
+                        status_code=502,
+                    )
+                logger.warning("Outline chapter KB sync degraded for %s: %s", video.id, err_msg)
         except PlatformError as exc:
             if video.transcript_json and raise_on_sync_error:
                 raise
@@ -1081,7 +1108,7 @@ async def upload_course_document(
         file_size_mb=est_mb,
     )
     db.add(doc)
-    course.storage_used_mb = round((course.storage_used_mb or 0.0) + doc.file_size_mb, 2)
+    adjust_course_storage_used_mb(db, course_id, doc.file_size_mb)
     record_audit(
         db,
         actor=teacher,
@@ -1160,7 +1187,7 @@ async def upload_real_document_file(
     )
     try:
         db.add(doc)
-        course.storage_used_mb = round((course.storage_used_mb or 0.0) + size_mb, 2)
+        adjust_course_storage_used_mb(db, course_id, size_mb)
         record_audit(
             db,
             actor=teacher,
@@ -1244,8 +1271,9 @@ async def delete_course_document(
         raise PlatformError("DOCUMENT_NOT_FOUND", "讲义资料不存在", status_code=404)
     course = ensure_course_owner_or_admin(db, doc.course_id, teacher)
 
+    new_storage_used = float(course.storage_used_mb or 0.0)
     if doc.index_status != DocumentIndexStatus.REMOVED:
-        course.storage_used_mb = round(max(0.0, (course.storage_used_mb or 0.0) - (doc.file_size_mb or 0.0)), 2)
+        new_storage_used = adjust_course_storage_used_mb(db, doc.course_id, -(doc.file_size_mb or 0.0))
 
     file_url_bak = doc.file_url
     doc_course_id = doc.course_id
@@ -1264,7 +1292,7 @@ async def delete_course_document(
 
     safe_unlink_media_if_unreferenced(db, file_url_bak)
     await ai_client.delete_document(course_id=doc_course_id, document_id=doc_id_bak, request_id=request_id)
-    return {"deleted": True, "id": document_id, "storage_used_mb": course.storage_used_mb}
+    return {"deleted": True, "id": document_id, "storage_used_mb": new_storage_used}
 
 
 async def delete_course_video(
@@ -1284,8 +1312,9 @@ async def delete_course_video(
     video_course_id = video.course_id
     video_id_bak = video.id
 
+    new_storage_used = float(course.storage_used_mb or 0.0)
     if not video.is_hidden:
-        course.storage_used_mb = round(max(0.0, (course.storage_used_mb or 0.0) - (video.file_size_mb or 0.0)), 2)
+        new_storage_used = adjust_course_storage_used_mb(db, video.course_id, -(video.file_size_mb or 0.0))
 
     title_bak = video.title
     db.execute(delete(VideoNote).where(VideoNote.video_id == video.id))
@@ -1310,7 +1339,7 @@ async def delete_course_video(
             request_id=request_id,
         )
     safe_unlink_media_if_unreferenced(db, media_url_bak)
-    return {"deleted": True, "id": video_id, "storage_used_mb": course.storage_used_mb}
+    return {"deleted": True, "id": video_id, "storage_used_mb": new_storage_used}
 
 
 async def update_course_video(

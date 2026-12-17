@@ -239,17 +239,22 @@ def _collect_course_report_table(
         if not org_student_ids:
             return headers, []
         enr_stmt = enr_stmt.where(Enrollment.student_id.in_(org_student_ids))
+    raw_enrs = list(db.scalars(enr_stmt).all())
     all_enrs = [
-        e for e in db.scalars(enr_stmt).all() if _in_date_window(e.created_at, start_date, end_date)
+        e for e in raw_enrs if _in_date_window(e.created_at, start_date, end_date)
     ]
     if org_student_ids is not None and not course_id:
-        matched_course_ids = {e.course_id for e in all_enrs}
+        matched_course_ids = {e.course_id for e in raw_enrs}
         courses = [c for c in courses if c.id in matched_course_ids]
         if not courses:
             return headers, []
         c_ids = [c.id for c in courses]
 
-    class_student_filter: set[str] | None = {e.student_id for e in all_enrs} if class_id else None
+    class_student_filter: set[str] | None = (
+        org_student_ids
+        if org_student_ids is not None
+        else ({e.student_id for e in raw_enrs} if class_id else None)
+    )
 
     enr_counts: dict[str, int] = defaultdict(int)
     for e in all_enrs:

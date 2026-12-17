@@ -41,6 +41,7 @@ const STATUS_LABELS = {
   running: '正在执行',
   succeeded: '执行成功',
   failed: '执行失败',
+  cancelled: '已取消',
   dead_letter: '死信告警',
 
   // 问题样本与质检状态
@@ -369,4 +370,24 @@ export function formatLocalDateTime(ts, withSeconds = false) {
   const pad = (n) => String(n).padStart(2, '0')
   const base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
   return withSeconds ? `${base}:${pad(d.getSeconds())}` : base
+}
+
+export function parseLocalDateBoundaryMs(dateStr, endOfDay = false) {
+  if (!dateStr) return null
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr).trim())
+  if (m) {
+    const dt = new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      endOfDay ? 23 : 0,
+      endOfDay ? 59 : 0,
+      endOfDay ? 59 : 0,
+      endOfDay ? 999 : 0
+    )
+    return dt.getTime()
+  }
+  const ms = Date.parse(dateStr)
+  if (Number.isNaN(ms)) return null
+  return endOfDay ? ms + 86399999 : ms
 }

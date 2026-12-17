@@ -429,38 +429,32 @@ async def resolve_sample_item(
             msg.is_blocked = status == "blocked"
             blocked_message = bool(msg.is_blocked)
 
+    sync_payload: dict[str, Any] | None = None
     if status in ("corrected", "synced_eval"):
         effective_correction = (sample.corrected_output or sample.admin_note or "").strip()
         if effective_correction or not sample.synced_to_ai_eval:
-            res = await ai_client.ops_submit_feedback_sample(
-                {
-                    "sample_id": sample.id,
-                    "course_id": sample.course_id,
-                    "sample_type": sample.sample_type,
-                    "source_reason": sample.source_reason,
-                    "input_text": sample.input_text,
-                    "model_output": sample.model_output,
-                    "expected_correction": effective_correction,
-                    "status": status,
-                },
-                request_id=request_id,
-            )
-            sample.synced_to_ai_eval = not res.get("degraded", False)
-    else:
-        sample.synced_to_ai_eval = False
-        await ai_client.ops_submit_feedback_sample(
-            {
+            sync_payload = {
                 "sample_id": sample.id,
                 "course_id": sample.course_id,
                 "sample_type": sample.sample_type,
                 "source_reason": sample.source_reason,
-                "input_text": sample.input_text,
+                "input_text": (sample.input_text or "").strip() or "课程样本",
                 "model_output": sample.model_output,
-                "expected_correction": sample.corrected_output or None,
+                "expected_correction": effective_correction,
                 "status": status,
-            },
-            request_id=request_id,
-        )
+            }
+    else:
+        sample.synced_to_ai_eval = False
+        sync_payload = {
+            "sample_id": sample.id,
+            "course_id": sample.course_id,
+            "sample_type": sample.sample_type,
+            "source_reason": sample.source_reason,
+            "input_text": (sample.input_text or "").strip() or "课程样本",
+            "model_output": sample.model_output,
+            "expected_correction": sample.corrected_output or None,
+            "status": status,
+        }
 
     from app.core.enums import zh_audit_status
 
@@ -472,14 +466,25 @@ async def resolve_sample_item(
         target_id=sample.id,
         detail=f"处置为 {zh_audit_status(sample.status)}（前台回答屏蔽：{'是' if blocked_message else '否'}）",
     )
+    res_message_id = sample.message_id
+    res_corrected_output = sample.corrected_output
+    res_synced = sample.synced_to_ai_eval
     db.commit()
+
+    if sync_payload is not None:
+        res = await ai_client.ops_submit_feedback_sample(sync_payload, request_id=request_id)
+        if status in ("corrected", "synced_eval"):
+            res_synced = not res.get("degraded", False)
+            sample.synced_to_ai_eval = res_synced
+            db.commit()
+
     return {
-        "id": sample.id,
-        "status": sample.status,
-        "message_id": sample.message_id,
+        "id": sample_id,
+        "status": status,
+        "message_id": res_message_id,
         "message_blocked": blocked_message,
-        "corrected_output": sample.corrected_output,
-        "synced_to_ai_eval": sample.synced_to_ai_eval,
+        "corrected_output": res_corrected_output,
+        "synced_to_ai_eval": res_synced,
     }
 
 
@@ -500,7 +505,6 @@ async def delete_sample_item(
             msg.is_blocked = False
 
     db.delete(sample)
-    await ai_client.ops_delete_feedback_sample(sample_id, request_id=request_id)
     record_audit(
         db,
         actor=admin,
@@ -510,4 +514,5 @@ async def delete_sample_item(
         detail="删除问题样本记录并清理 AI 纠偏池条目",
     )
     db.commit()
+    await ai_client.ops_delete_feedback_sample(sample_id, request_id=request_id)
     return {"id": sample_id, "deleted": True}

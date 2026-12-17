@@ -32,12 +32,13 @@ class LlmProviderClient:
     def _resolve_litellm_params(self, *, timeout_seconds: float | None = None) -> tuple[str, dict[str, Any]] | None:
         effective_timeout = float(timeout_seconds if timeout_seconds is not None else settings.llm_timeout_seconds)
         provider = settings.ai_provider.lower().strip()
-        if provider == "openai" and settings.openai_api_key.strip():
+        api_key = (settings.openai_api_key or "").strip() or (settings.dashscope_api_key or "").strip()
+        if provider == "openai" and api_key:
             model = settings.openai_model.strip() or "qwen-plus"
             if model.startswith("openai/"):
                 model = model[len("openai/"):]
             kwargs: dict[str, Any] = {
-                "api_key": settings.openai_api_key.strip(),
+                "api_key": api_key,
                 "custom_llm_provider": "openai",
                 "timeout": effective_timeout,
             }
@@ -62,24 +63,28 @@ class LlmProviderClient:
         system_prompt: str,
         user_prompt: str,
         *,
+        history_messages: list[dict[str, str]] | None = None,
         temperature: float = 0.3,
         timeout_seconds: float | None = None,
         num_retries: int | None = None,
     ) -> LlmCallResult:
-        est_prompt_tokens = max(12, (len(system_prompt) + len(user_prompt)) // 2)
+        history_chars = sum(len(m.get("content", "")) for m in (history_messages or []))
+        est_prompt_tokens = max(12, (len(system_prompt) + len(user_prompt) + history_chars) // 2)
         self.ensure_api_configured()
         resolved = self._resolve_litellm_params(timeout_seconds=timeout_seconds)
         assert resolved is not None
         provider_name, call_kwargs = resolved
         retries = (0 if call_kwargs["timeout"] >= 90.0 else 1) if num_retries is None else num_retries
+        messages = [
+            {"role": "system", "content": system_prompt},
+            *(history_messages or []),
+            {"role": "user", "content": user_prompt},
+        ]
         try:
             import litellm
 
             resp = await litellm.acompletion(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+                messages=messages,
                 temperature=temperature,
                 num_retries=retries,
                 **call_kwargs,
@@ -122,6 +127,7 @@ class LlmProviderClient:
         system_prompt: str,
         user_prompt: str,
         *,
+        history_messages: list[dict[str, str]] | None = None,
         temperature: float = 0.3,
         state_out: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
@@ -133,14 +139,16 @@ class LlmProviderClient:
         if state_out is not None:
             state_out.update({"provider": f"{provider_name}-stream", "degraded": False})
         emitted = False
+        messages = [
+            {"role": "system", "content": system_prompt},
+            *(history_messages or []),
+            {"role": "user", "content": user_prompt},
+        ]
         try:
             import litellm
 
             stream = await litellm.acompletion(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+                messages=messages,
                 temperature=temperature,
                 stream=True,
                 **call_kwargs,
@@ -207,6 +215,17 @@ class LlmProviderClient:
                 status_code=502,
             ) from exc
 
+    def ensure_ocr_configured(self) -> tuple[str, str]:
+        api_key = (settings.openai_api_key or "").strip() or (settings.dashscope_api_key or "").strip()
+        ocr_model = (settings.openai_ocr_model or "qwen-vl-ocr").strip()
+        if not api_key or not ocr_model:
+            raise AppError(
+                "AI_API_NOT_CONFIGURED",
+                "未配置视觉 OCR 模型 API Key：请在管理后台「模型与安全设置 -> 模型推理通道、网关与密钥」或 .env 中填写 API Key。",
+                status_code=400,
+            )
+        return api_key, ocr_model
+
     async def extract_ocr_markdown(
         self,
         image_data_url: str,
@@ -214,10 +233,7 @@ class LlmProviderClient:
         prompt: str = "请准确提取图片中的全部文字、标题层级、表格与数学公式，以简洁清晰的 Markdown 输出（公式使用 LaTeX 语法），不要添加额外解释。",
     ) -> LlmCallResult | None:
         """调用阿里云百炼视觉 OCR 模型（默认 qwen-vl-ocr，输入约 ¥0.3/百万Token）提取扫描页内容。"""
-        api_key = (settings.openai_api_key or settings.dashscope_api_key).strip()
-        ocr_model = (settings.openai_ocr_model or "qwen-vl-ocr").strip()
-        if not api_key or not ocr_model:
-            return None
+        api_key, ocr_model = self.ensure_ocr_configured()
 
         if ocr_model.startswith("openai/"):
             ocr_model = ocr_model[len("openai/"):]

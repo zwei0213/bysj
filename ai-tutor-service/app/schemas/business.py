@@ -98,9 +98,13 @@ class RecommendationDTO(BaseModel):
     candidate_items: list[dict[str, Any]] = Field(default_factory=list)
     learner_history: dict[str, Any] = Field(default_factory=dict)
     top_k: int = Field(default=4, ge=1, le=10)
+    caller_role: str | None = None
+    caller_id: str | None = None
 
 
 class QuestionClusterDTO(BaseModel):
     course_id: str = Field(..., min_length=1)
     questions: list[dict[str, Any]] = Field(default_factory=list)
     known_knowledge_points: list[str] = Field(default_factory=list)
+    caller_role: str | None = None
+    caller_id: str | None = None

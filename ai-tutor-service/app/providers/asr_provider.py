@@ -95,7 +95,7 @@ class CascadingAsrClient:
                     f"不支持的语音识别策略 '{mode}'，当前仅支持阿里云百炼 (dashscope)。",
                     status_code=400,
                 )
-            dashscope_key = (settings.dashscope_api_key or settings.openai_api_key).strip()
+            dashscope_key = (settings.dashscope_api_key or "").strip() or (settings.openai_api_key or "").strip()
             if not dashscope_key:
                 raise AppError(
                     "AI_API_NOT_CONFIGURED",
@@ -248,7 +248,7 @@ class CascadingAsrClient:
             raise RuntimeError(f"{step}失败 (HTTP {resp.status_code}): {resp.text[:300]}")
 
     async def _transcribe_via_dashscope(self, wav_path: Path, duration_sec: int) -> list[dict[str, Any]]:
-        api_key = (settings.dashscope_api_key or settings.openai_api_key).strip()
+        api_key = (settings.dashscope_api_key or "").strip() or (settings.openai_api_key or "").strip()
         api_base = (settings.dashscope_api_base or "https://dashscope.aliyuncs.com").strip().rstrip("/")
         if api_base.endswith("/api/v1"):
             api_base = api_base[:-7]

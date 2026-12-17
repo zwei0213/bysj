@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 import logging
+import re
 import time
 from typing import Any
 from app.core.config import settings
@@ -10,6 +11,13 @@ from app.services.telemetry_store import telemetry_store
 from app.services.vector_store import knowledge_store
 
 logger = logging.getLogger(__name__)
+
+_STRICT_MISS_ANSWER = (
+    "在当前课程已发布的讲义与视频转写稿中，暂未检索到足够确切的依据来回答该问题。"
+    "系统已自动将您的问题流转至授课教师的「未解答问题收件箱」，老师解答并回流知识库后我将第一时间掌握！"
+)
+_STRICT_MISS_PREFIX = "在当前课程已发布的讲义与视频转写稿中"
+_CITATION_MARKER_RE = re.compile(r"\[(?:资料)?(\d+(?:\s*[,，]\s*\d+)*)\]")
 
 _COREFERENCE_MARKERS = (
     "它",
@@ -119,6 +127,39 @@ def _build_correction_citations(corrected_refs: list[dict[str, Any]]) -> list[di
     return items
 
 
+def _resolve_cited_citations(
+    answer_text: str,
+    *,
+    correction_citations: list[dict[str, Any]],
+    hit_citations: list[tuple[int, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """根据回答中的 [1][2] 标注精确归因引用；若模型未输出编号则回退保留全部过阈值检索引用。"""
+    referenced_nums: set[int] = set()
+    for grp in _CITATION_MARKER_RE.findall(answer_text or ""):
+        for part in re.split(r"[,，]", grp):
+            part = part.strip()
+            if part.isdigit():
+                referenced_nums.add(int(part))
+
+    valid_nums = {num for num, _ in hit_citations}
+    matched_nums = referenced_nums & valid_nums
+    selected_hits = (
+        [cit for num, cit in hit_citations if num in matched_nums]
+        if matched_nums
+        else [cit for _, cit in hit_citations]
+    )
+
+    merged: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, ...]] = set()
+    for cit in [*correction_citations, *selected_hits]:
+        key = _citation_dedup_key(cit)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        merged.append(cit)
+    return merged
+
+
 class V1CourseRagEngine:
     """
     V1 经典课程级隔离 RAG 助教策略：
@@ -153,7 +194,7 @@ class V1CourseRagEngine:
             prev_asst_msgs = [
                 m["content"]
                 for m in reversed(history_turns)
-                if m["role"] == "assistant" and "暂未检索到" not in m["content"]
+                if m["role"] == "assistant" and not m["content"].startswith(_STRICT_MISS_PREFIX)
             ]
             if topic_q:
                 anchor_context_q = topic_q
@@ -169,7 +210,7 @@ class V1CourseRagEngine:
         hits = await knowledge_store.search_async(
             course_id,
             search_query,
-            top_k=3,
+            top_k=5,
             chapter_id=ch_id,
             video_id=vid_id,
         )
@@ -177,7 +218,7 @@ class V1CourseRagEngine:
             anchor_hits = await knowledge_store.search_async(
                 course_id,
                 anchor_context_q,
-                top_k=3,
+                top_k=5,
                 chapter_id=ch_id,
                 video_id=vid_id,
             )
@@ -192,7 +233,7 @@ class V1CourseRagEngine:
                     copied = dict(ah)
                     copied["score"] = boosted
                     merged_by_id[cid] = copied
-            hits = sorted(merged_by_id.values(), key=lambda x: x["score"], reverse=True)[:3]
+            hits = sorted(merged_by_id.values(), key=lambda x: x["score"], reverse=True)[:5]
         return hits
 
     def _prepare_rag_prompts(
@@ -200,19 +241,20 @@ class V1CourseRagEngine:
         *,
         question: str,
         tone: str,
-        history_block: str,
         hits: list[dict[str, Any]],
         top_score: float,
         threshold: float,
         corrected_refs: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        citations = _build_correction_citations(corrected_refs)
-        seen_keys: set[tuple[str, ...]] = {_citation_dedup_key(c) for c in citations}
+        correction_citations = _build_correction_citations(corrected_refs)
+        seen_keys: set[tuple[str, ...]] = {_citation_dedup_key(c) for c in correction_citations}
         qualified_hits = (
             [h for h in hits if float(h.get("score", 0.0)) >= threshold]
             if (hits and top_score >= threshold)
             else []
         )
+        deduped_hits: list[dict[str, Any]] = []
+        hit_citations: list[tuple[int, dict[str, Any]]] = []
         for h in qualified_hits:
             clean_title, _ = telemetry_store.sanitize_output_text(h["title"])
             clean_snippet, _ = telemetry_store.sanitize_output_text(h["snippet"][:180])
@@ -230,14 +272,16 @@ class V1CourseRagEngine:
             if key in seen_keys:
                 continue
             seen_keys.add(key)
-            citations.append(cit)
+            ref_idx = len(deduped_hits) + 1
+            deduped_hits.append(h)
+            hit_citations.append((ref_idx, cit))
 
         correction_block = _format_correction_block(corrected_refs)
         context_block = "\n\n".join(
-            f"[资料{i + 1}: {h['title']}"
+            f"[{i + 1}] {h['title']}"
             + (f" @ {_format_mmss(h.get('timestamp_sec'))}" if h.get("timestamp_sec") is not None else "")
-            + f"]\n{h['snippet']}"
-            for i, h in enumerate(qualified_hits)
+            + f"\n{h['snippet']}"
+            for i, h in enumerate(deduped_hits)
         )
         correction_rule = (
             "若上方提供【已核准标准纠偏参考】，其中关于该问题或相近问题的结论具有最高优先级，必须优先依据其核心观点作答；"
@@ -247,19 +291,86 @@ class V1CourseRagEngine:
         sys_prompt = (
             f"你是本课程专属 AI 助教（语气风格：{tone}）。"
             f"{correction_rule}必须严格依据给定的课程资料作答。"
-            "请条理清晰地解答，并明确指出参考了哪份课程资料或视频时间点。"
+            "请条理清晰地解答，并在引用具体课程资料时于句末用方括号标注对应编号（如 [1]、[2]），不得编造未提供的编号。"
         )
         usr_prompt = (
-            f"{history_block}{correction_block}"
+            f"{correction_block}"
             + (f"课程参考片段：\n{context_block}\n\n" if context_block else "")
             + f"学生提问：{question}"
         )
         effective_score = max(top_score, corrected_refs[0]["score"] if corrected_refs else 0.0)
         return {
-            "citations": citations,
+            "correction_citations": correction_citations,
+            "hit_citations": hit_citations,
+            "citations": [*correction_citations, *(cit for _, cit in hit_citations)],
             "sys_prompt": sys_prompt,
             "usr_prompt": usr_prompt,
             "confidence": round(min(0.98, max(0.55, effective_score + 0.25)), 3),
+        }
+
+    def _build_turn_generation_plan(
+        self,
+        *,
+        course_id: str,
+        question: str,
+        policy: dict[str, Any],
+        history_turns: list[dict[str, str]],
+        hits: list[dict[str, Any]],
+        started: float,
+    ) -> dict[str, Any]:
+        threshold = float(telemetry_store.get_runtime_config().get("confidence_threshold", 0.28))
+        strict_only = bool(policy.get("strict_course_only", True)) and not bool(policy.get("allow_out_of_syllabus", False))
+        tone = _resolve_tone_instruction(policy.get("tone"))
+        top_score = hits[0]["score"] if hits else 0.0
+        corrected_refs = telemetry_store.match_corrected_samples(
+            course_id,
+            question,
+            sample_type="tutor_reply",
+            top_k=2,
+            min_similarity=0.28,
+        )
+        history_messages = [
+            {"role": m["role"], "content": m["content"][:400]}
+            for m in history_turns
+            if m.get("role") in ("user", "assistant") and m.get("content")
+        ]
+
+        if (not hits or top_score < threshold) and not corrected_refs:
+            if strict_only:
+                return {
+                    "strict_miss_reply": self._build_strict_miss_reply(
+                        course_id=course_id,
+                        question=question,
+                        top_score=top_score,
+                        started=started,
+                    )
+                }
+            return {
+                "strict_miss_reply": None,
+                "correction_citations": [],
+                "hit_citations": [],
+                "sys_prompt": (
+                    f"你是本课程 AI 助教（语气风格：{tone}）。当前课程讲义未直接覆盖该问题，"
+                    "允许结合学科通用原理严谨作答，但必须在回答中明确注明“该部分属于课程讲义外的拓展补充”。"
+                    "请条理清晰地解答。"
+                ),
+                "usr_prompt": f"学生提问：{question}",
+                "history_messages": history_messages,
+                "confidence": round(max(0.52, min(0.78, top_score + 0.45)), 3),
+            }
+
+        prepared = self._prepare_rag_prompts(
+            question=question,
+            tone=tone,
+            hits=hits,
+            top_score=top_score,
+            threshold=threshold,
+            corrected_refs=corrected_refs,
+        )
+        return {
+            "strict_miss_reply": None,
+            **prepared,
+            "history_messages": history_messages,
         }
 
     def _build_strict_miss_reply(
@@ -270,11 +381,7 @@ class V1CourseRagEngine:
         top_score: float,
         started: float,
     ) -> dict[str, Any]:
-        answer = (
-            "在当前课程已发布的讲义与视频转写稿中，暂未检索到足够确切的依据来回答该问题。"
-            "系统已自动将您的问题流转至授课教师的「未解答问题收件箱」，老师解答并回流知识库后我将第一时间掌握！"
-        )
-        answer, _ = telemetry_store.sanitize_output_text(answer)
+        answer, _ = telemetry_store.sanitize_output_text(_STRICT_MISS_ANSWER)
         elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
         telemetry_store.record_usage(
             capability="tutor_rag_reply",
@@ -315,87 +422,29 @@ class V1CourseRagEngine:
             history_turns=history_turns,
             video_ctx=video_ctx,
         )
-
-        runtime_cfg = telemetry_store.get_runtime_config()
-        threshold = float(runtime_cfg.get("confidence_threshold", 0.28))
-        strict_only = bool(policy.get("strict_course_only", True)) and not bool(policy.get("allow_out_of_syllabus", False))
-        tone = _resolve_tone_instruction(policy.get("tone"))
-
-        history_block = ""
-        if history_turns:
-            formatted_turns = "\n".join(
-                f"{'学生' if m['role'] == 'user' else '助教'}：{m['content'][:300]}"
-                for m in history_turns
-            )
-            history_block = f"最近多轮对话历史：\n{formatted_turns}\n\n"
-
-        top_score = hits[0]["score"] if hits else 0.0
-        corrected_refs = telemetry_store.match_corrected_samples(
-            course_id,
-            question,
-            sample_type="tutor_reply",
-            top_k=2,
-            min_similarity=0.28,
-        )
-
-        # 4. 低置信度或无匹配资料分支（若命中已核准人工纠偏标准库，则跳过拦截直接遵循纠偏作答）
-        if (not hits or top_score < threshold) and not corrected_refs:
-            if strict_only:
-                return self._build_strict_miss_reply(
-                    course_id=course_id,
-                    question=question,
-                    top_score=top_score,
-                    started=started,
-                )
-
-            # 开放超纲解答模式（allow_out_of_syllabus=True 或 strict_course_only=False）
-            llm_res = await llm_client.complete_text(
-                system_prompt=(
-                    f"你是本课程 AI 助教（语气风格：{tone}）。当前课程讲义未直接覆盖该问题，"
-                    "允许结合学科通用原理严谨作答，但必须在回答中明确注明“该部分属于课程讲义外的拓展补充”。"
-                    "请条理清晰地解答。"
-                ),
-                user_prompt=f"{history_block}学生提问：{question}",
-            )
-            final_oos, _ = telemetry_store.sanitize_output_text(llm_res.content)
-
-            elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
-            telemetry_store.record_usage(
-                capability="tutor_rag_reply",
-                course_id=course_id,
-                latency_ms=elapsed_ms,
-                prompt_tokens=llm_res.prompt_tokens,
-                completion_tokens=llm_res.completion_tokens,
-                provider=llm_res.provider,
-                degraded=llm_res.degraded,
-            )
-
-            return {
-                "answer": final_oos,
-                "confidence": round(max(0.52, min(0.78, top_score + 0.45)), 3),
-                "needs_teacher_review": False,
-                "policy_blocked": False,
-                "degraded": llm_res.degraded,
-                "strategy_used": self.strategy_name,
-                "citations": [],
-            }
-
-        # 5. 组装引用溯源与回答（含纠偏标准库优先注入 + 敏感词脱敏）
-        prepared = self._prepare_rag_prompts(
+        plan = self._build_turn_generation_plan(
+            course_id=course_id,
             question=question,
-            tone=tone,
-            history_block=history_block,
+            policy=policy,
+            history_turns=history_turns,
             hits=hits,
-            top_score=top_score,
-            threshold=threshold,
-            corrected_refs=corrected_refs,
+            started=started,
         )
+        if plan["strict_miss_reply"] is not None:
+            return plan["strict_miss_reply"]
+
         llm_res = await llm_client.complete_text(
-            system_prompt=prepared["sys_prompt"],
-            user_prompt=prepared["usr_prompt"],
+            system_prompt=plan["sys_prompt"],
+            user_prompt=plan["usr_prompt"],
+            history_messages=plan["history_messages"],
         )
 
         final_answer, _ = telemetry_store.sanitize_output_text(llm_res.content)
+        citations = _resolve_cited_citations(
+            final_answer,
+            correction_citations=plan["correction_citations"],
+            hit_citations=plan["hit_citations"],
+        )
 
         elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
         telemetry_store.record_usage(
@@ -410,12 +459,12 @@ class V1CourseRagEngine:
 
         return {
             "answer": final_answer,
-            "confidence": prepared["confidence"],
+            "confidence": plan["confidence"],
             "needs_teacher_review": False,
             "policy_blocked": False,
             "degraded": llm_res.degraded,
             "strategy_used": self.strategy_name,
-            "citations": prepared["citations"],
+            "citations": citations,
         }
 
     def _check_input_guardrails(
@@ -491,59 +540,26 @@ class V1CourseRagEngine:
                 history_turns=history_turns,
                 video_ctx=video_ctx,
             )
-            threshold = float(telemetry_store.get_runtime_config().get("confidence_threshold", 0.28))
-            strict_only = bool(policy.get("strict_course_only", True)) and not bool(policy.get("allow_out_of_syllabus", False))
-            top_score = hits[0]["score"] if hits else 0.0
-            corrected_refs = telemetry_store.match_corrected_samples(
-                course_id,
-                question,
-                sample_type="tutor_reply",
-                top_k=2,
-                min_similarity=0.28,
+            plan = self._build_turn_generation_plan(
+                course_id=course_id,
+                question=question,
+                policy=policy,
+                history_turns=history_turns,
+                hits=hits,
+                started=started,
             )
-
-            if (not hits or top_score < threshold) and not corrected_refs and strict_only:
-                result = self._build_strict_miss_reply(
-                    course_id=course_id,
-                    question=question,
-                    top_score=top_score,
-                    started=started,
-                )
+            if plan["strict_miss_reply"] is not None:
+                result = plan["strict_miss_reply"]
                 for i in range(0, len(result["answer"]), 10):
                     yield {"event": "delta", "delta": result["answer"][i : i + 10]}
                     await asyncio.sleep(0.015)
                 yield {"event": "done", "data": result}
                 return
 
-            tone = _resolve_tone_instruction(policy.get("tone"))
-            history_block = ""
-            if history_turns:
-                formatted = "\n".join(f"{'学生' if m['role'] == 'user' else '助教'}：{m['content'][:300]}" for m in history_turns)
-                history_block = f"最近多轮对话历史：\n{formatted}\n\n"
-
-            if (hits and top_score >= threshold) or corrected_refs:
-                prepared = self._prepare_rag_prompts(
-                    question=question,
-                    tone=tone,
-                    history_block=history_block,
-                    hits=hits,
-                    top_score=top_score,
-                    threshold=threshold,
-                    corrected_refs=corrected_refs,
-                )
-                citations = prepared["citations"]
-                sys_prompt = prepared["sys_prompt"]
-                usr_prompt = prepared["usr_prompt"]
-                confidence = prepared["confidence"]
-            else:
-                citations = []
-                sys_prompt = (
-                    f"你是本课程 AI 助教（语气风格：{tone}）。当前课程讲义未直接覆盖该问题，"
-                    "允许结合学科通用原理严谨作答，但必须在回答中明确注明“该部分属于课程讲义外的拓展补充”。"
-                    "请条理清晰地解答。"
-                )
-                usr_prompt = f"{history_block}学生提问：{question}"
-                confidence = round(max(0.52, min(0.78, top_score + 0.45)), 3)
+            sys_prompt = plan["sys_prompt"]
+            usr_prompt = plan["usr_prompt"]
+            history_messages = plan["history_messages"]
+            confidence = plan["confidence"]
 
             out_filter_enabled, blocked_kws = telemetry_store.get_output_blocked_keywords()
             max_kw_len = max((len(k) for k in blocked_kws), default=0) if out_filter_enabled else 0
@@ -557,6 +573,7 @@ class V1CourseRagEngine:
             async for delta in llm_client.stream_text(
                 sys_prompt,
                 usr_prompt,
+                history_messages=history_messages,
                 state_out=stream_state,
             ):
                 if not delta:
@@ -600,13 +617,19 @@ class V1CourseRagEngine:
             return
 
         final_answer, _ = telemetry_store.sanitize_output_text("".join(emitted_chunks))
+        citations = _resolve_cited_citations(
+            final_answer,
+            correction_citations=plan["correction_citations"],
+            hit_citations=plan["hit_citations"],
+        )
         elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
         is_degraded = bool(stream_state.get("degraded", False))
+        history_chars = sum(len(m.get("content", "")) for m in history_messages)
         telemetry_store.record_usage(
             capability="tutor_rag_reply",
             course_id=course_id,
             latency_ms=elapsed_ms,
-            prompt_tokens=max(12, (len(sys_prompt) + len(usr_prompt)) // 2),
+            prompt_tokens=max(12, (len(sys_prompt) + len(usr_prompt) + history_chars) // 2),
             completion_tokens=max(10, len(final_answer) // 2),
             provider=str(stream_state.get("provider") or f"{settings.ai_provider}-stream"),
             degraded=is_degraded,

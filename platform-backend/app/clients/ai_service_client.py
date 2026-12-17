@@ -632,7 +632,7 @@ class AiServiceClient:
                 return None
             return [str(p.get("text") or "") for p in pages]
         except Exception as exc:
-            logger.warning("Cloud PDF OCR degraded to local RapidOCR: %s", exc)
+            logger.warning("Cloud PDF OCR failed: %s", exc)
             return None
 
 

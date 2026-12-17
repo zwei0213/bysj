@@ -700,9 +700,7 @@ class TelemetryAndConfigStore:
         return sanitized, matched
 
     def check_rate_limit(self, caller_role: str | None, caller_id: str | None) -> bool:
-        cid = (caller_id or "").strip()
-        if not cid:
-            return True
+        cid = (caller_id or "").strip() or "_anonymous"
 
         role = (caller_role or "student").lower().strip() or "student"
         raw_cfg, _ = self._get_cached_config_and_safety()

@@ -204,7 +204,10 @@ def _validate_external_http_url(raw_url: str, *, allow_private_in_dev: bool, err
 def _extract_same_origin_media_path(clean_url: str) -> str | None:
     parsed = urlparse(clean_url)
     if parsed.scheme in ("http", "https") and parsed.hostname:
-        eff_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            eff_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            return None
         pub = urlparse(settings.public_backend_origin or "")
         pub_port = pub.port or (443 if pub.scheme == "https" else 80) if pub.scheme else None
         if (

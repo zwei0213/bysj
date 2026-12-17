@@ -108,32 +108,47 @@ def _build_sparse_vector(text: str) -> models.SparseVector:
     )
 
 
-def _split_chunks(text: str, max_chars: int = 380, overlap: int = 60) -> list[str]:
-    """段落感知 + 滑动重叠切块，兼顾 Markdown 标题完整性和跨段上下文连贯性。"""
-    paragraphs = [p.strip() for p in re.split(r"\n{2,}|\r\n\r\n|(?<=[。！？!?])\s+", text) if p.strip()]
+def _split_chunks(text: str, max_chars: int = 480, overlap: int = 80) -> list[str]:
+    """段落感知 + 滑动重叠切块，保护代码块/表格/公式完整性并兼顾跨段上下文连贯性。"""
+    raw_blocks = [b.strip() for b in re.split(r"\n{2,}|\r\n\r\n", text or "") if b.strip()]
+    units: list[str] = []
+    for blk in raw_blocks:
+        if len(blk) <= max_chars:
+            units.append(blk)
+            continue
+        is_structured = "```" in blk or "$$" in blk or ("\n|" in blk or blk.startswith("|"))
+        if is_structured and len(blk) <= max_chars * 2:
+            units.append(blk)
+            continue
+        sub_parts = [p.strip() for p in re.split(r"(?<=[。！？!?])\s+|\n", blk) if p.strip()]
+        units.extend(sub_parts or [blk])
+
     chunks: list[str] = []
     buf = ""
-    for para in paragraphs:
-        if len(buf) + len(para) + 1 <= max_chars:
-            buf = f"{buf}\n{para}".strip() if buf else para
+    for unit in units:
+        if len(buf) + len(unit) + 1 <= max_chars:
+            buf = f"{buf}\n{unit}".strip() if buf else unit
         else:
             if buf:
                 chunks.append(buf)
                 tail = buf[-overlap:] if overlap > 0 and len(buf) > overlap else ""
             else:
                 tail = ""
-            if len(para) <= max_chars:
-                buf = f"{tail}\n{para}".strip() if tail and len(tail) + len(para) + 1 <= max_chars else para
+            if len(unit) <= max_chars:
+                buf = f"{tail}\n{unit}".strip() if tail and len(tail) + len(unit) + 1 <= max_chars else unit
+            elif "```" in unit or "$$" in unit or ("\n|" in unit or unit.startswith("|")):
+                chunks.append(unit)
+                buf = ""
             else:
                 step = max(1, max_chars - overlap)
-                for idx in range(0, len(para), step):
-                    piece = para[idx : idx + max_chars].strip()
+                for idx in range(0, len(unit), step):
+                    piece = unit[idx : idx + max_chars].strip()
                     if piece:
                         chunks.append(piece)
                 buf = ""
     if buf:
         chunks.append(buf)
-    return chunks or [text[:max_chars]]
+    return chunks or [(text or "")[:max_chars]]
 
 
 def _chunk_id_to_uuid(chunk_id: str) -> str:
@@ -220,7 +235,7 @@ class CourseKnowledgeStore:
                             CREATE TABLE IF NOT EXISTS kb_courses (
                                 course_id TEXT PRIMARY KEY,
                                 status TEXT NOT NULL DEFAULT 'unindexed',
-                                active_dim INTEGER NOT NULL DEFAULT 64,
+                                active_dim INTEGER NOT NULL DEFAULT 1024,
                                 chunk_count INTEGER NOT NULL DEFAULT 0,
                                 last_built_at TEXT,
                                 updated_at TEXT NOT NULL
@@ -240,7 +255,7 @@ class CourseKnowledgeStore:
                         )
                         course_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kb_courses)")}
                         if "active_dim" not in course_cols:
-                            conn.execute("ALTER TABLE kb_courses ADD COLUMN active_dim INTEGER NOT NULL DEFAULT 64")
+                            conn.execute("ALTER TABLE kb_courses ADD COLUMN active_dim INTEGER NOT NULL DEFAULT 1024")
                         if "chunk_count" not in course_cols:
                             conn.execute("ALTER TABLE kb_courses ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0")
                         doc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(kb_documents)")}
@@ -278,8 +293,7 @@ class CourseKnowledgeStore:
         skip_delete: bool = False,
         embedding_degraded: bool = False,
     ) -> tuple[int, int, bool]:
-        if not skip_delete:
-            self._delete_qdrant_points(course_id=course_id, document_id=document_id)
+        # 先完成切块与外部向量嵌入计算，确认成功后再清理旧向量并写入 Qdrant，防止嵌入失败造成旧索引丢失
         raw_chunks = _split_chunks(content)
         if prebuilt_vectors is not None:
             dense_vectors = prebuilt_vectors
@@ -287,9 +301,6 @@ class CourseKnowledgeStore:
         else:
             dense_vectors, degraded = embedding_client.embed_texts_with_status_sync([f"{title}\n{p}" for p in raw_chunks])
         dim = len(dense_vectors[0]) if dense_vectors and dense_vectors[0] else _DEFAULT_EMBEDDING_DIM
-
-        client, cache_key = self._get_qdrant()
-        collection = self._ensure_collection(client, cache_key, dim)
 
         points: list[models.PointStruct] = []
         for idx, piece in enumerate(raw_chunks):
@@ -311,6 +322,11 @@ class CourseKnowledgeStore:
                     },
                 )
             )
+
+        client, cache_key = self._get_qdrant()
+        collection = self._ensure_collection(client, cache_key, dim)
+        if not skip_delete:
+            self._delete_qdrant_points(course_id=course_id, document_id=document_id)
         if points:
             with self._qdrant_op_lock(cache_key):
                 for start in range(0, len(points), _QDRANT_UPSERT_BATCH_SIZE):
@@ -335,7 +351,7 @@ class CourseKnowledgeStore:
         conn.execute(
             """
             INSERT INTO kb_courses (course_id, status, active_dim, chunk_count, last_built_at, updated_at)
-            VALUES (?, ?, COALESCE(?, 64), COALESCE(?, 0), ?, ?)
+            VALUES (?, ?, COALESCE(?, 1024), COALESCE(?, 0), ?, ?)
             ON CONFLICT(course_id) DO UPDATE SET
                 status = excluded.status,
                 active_dim = COALESCE(?, kb_courses.active_dim),
@@ -464,12 +480,20 @@ class CourseKnowledgeStore:
         doc_vectors: dict[str, tuple[list[list[float]], bool]] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            resolved_vectors = doc_vectors
+            if resolved_vectors is None and docs:
+                resolved_vectors = {
+                    doc["document_id"]: embedding_client.embed_texts_with_status_sync(
+                        [f"{doc['title']}\n{p}" for p in _split_chunks(doc["content"])]
+                    )
+                    for doc in docs
+                }
             self._delete_qdrant_points(course_id=course_id)
             best_non_degraded_dim = 0
             fallback_dim = _DEFAULT_EMBEDDING_DIM
             with self._conn() as conn:
                 for doc in docs:
-                    vec_entry = (doc_vectors or {}).get(doc["document_id"])
+                    vec_entry = (resolved_vectors or {}).get(doc["document_id"])
                     prebuilt = vec_entry[0] if vec_entry is not None else None
                     is_deg = vec_entry[1] if vec_entry is not None else False
                     cnt, dim, degraded = self._upsert_qdrant_chunks(
@@ -492,8 +516,6 @@ class CourseKnowledgeStore:
                     )
                 active_dim = best_non_degraded_dim or fallback_dim
                 self._refresh_course_meta(conn, course_id, active_dim=active_dim)
-                if not docs:
-                    self._set_course_status(conn, course_id, "ready", active_dim=active_dim, chunk_count=0, last_built_at=utc_now_iso())
         return self.get_course_status(course_id)
 
     def _begin_rebuild(self, course_id: str) -> list[dict[str, Any]]:
@@ -524,6 +546,11 @@ class CourseKnowledgeStore:
             await _run_in_thread(self._mark_rebuild_failed, course_id)
             raise
 
+    def _has_course_chunks(self, course_id: str) -> bool:
+        with self._conn() as conn:
+            c_row = conn.execute("SELECT chunk_count FROM kb_courses WHERE course_id = ?", (course_id,)).fetchone()
+        return bool(c_row and int(c_row["chunk_count"]) > 0)
+
     def search(
         self,
         course_id: str,
@@ -534,8 +561,7 @@ class CourseKnowledgeStore:
         video_id: str | None = None,
         query_dense_override: list[float] | None = None,
     ) -> list[dict[str, Any]]:
-        sparse_q = _build_sparse_vector(query)
-        if not sparse_q.indices:
+        if not (query or "").strip():
             return []
 
         with self._conn() as conn:
@@ -543,7 +569,8 @@ class CourseKnowledgeStore:
         if not c_row or int(c_row["chunk_count"]) <= 0:
             return []
 
-        active_dim = int(c_row["active_dim"] or 64)
+        sparse_q = _build_sparse_vector(query)
+        active_dim = int(c_row["active_dim"] or _DEFAULT_EMBEDDING_DIM)
         client, cache_key = self._get_qdrant()
         active_collection = self._collection_name(active_dim)
 
@@ -553,6 +580,8 @@ class CourseKnowledgeStore:
             query_dense = embs[0] if embs else None
         if query_dense is not None and len(query_dense) != active_dim:
             query_dense = None
+        if not sparse_q.indices and not query_dense:
+            return []
 
         course_filter = models.Filter(
             must=[models.FieldCondition(key="course_id", match=models.MatchValue(value=course_id))]
@@ -572,18 +601,20 @@ class CourseKnowledgeStore:
                 return []
 
             for col_name in search_collections:
-                sparse_hits = client.query_points(
-                    collection_name=col_name,
-                    query=sparse_q,
-                    using="sparse",
-                    query_filter=course_filter,
-                    limit=recall_limit,
-                    with_payload=True,
-                ).points
-                for pt in sparse_hits:
-                    pl = pt.payload or {}
-                    cid = str(pl.get("chunk_id") or pt.id)
-                    candidates[cid] = {"payload": pl, "lexical": max(0.0, float(pt.score)), "dense": 0.0}
+                if sparse_q.indices:
+                    sparse_hits = client.query_points(
+                        collection_name=col_name,
+                        query=sparse_q,
+                        using="sparse",
+                        query_filter=course_filter,
+                        limit=recall_limit,
+                        with_payload=True,
+                    ).points
+                    for pt in sparse_hits:
+                        pl = pt.payload or {}
+                        cid = str(pl.get("chunk_id") or pt.id)
+                        entry = candidates.setdefault(cid, {"payload": pl, "lexical": 0.0, "dense": 0.0})
+                        entry["lexical"] = max(entry["lexical"], max(0.0, float(pt.score)))
 
                 if col_name == active_collection and query_dense:
                     dense_hits = client.query_points(
@@ -600,23 +631,21 @@ class CourseKnowledgeStore:
                         entry = candidates.setdefault(cid, {"payload": pl, "lexical": 0.0, "dense": 0.0})
                         entry["dense"] = max(0.0, float(pt.score))
 
-        scored: list[tuple[float, dict[str, Any]]] = []
+        scored: list[tuple[float, float, dict[str, Any]]] = []
         for entry in candidates.values():
             # 短查询-长段落 L2 归一化稀疏余弦受长度比压缩，乘以校准系数并保持单文档/多文档分数稳定
             lexical_sim = min(0.98, entry["lexical"] * 2.1)
             dense_sim = min(0.98, entry["dense"])
-            if active_dim > 64 and query_dense:
-                sim = max(lexical_sim * 0.85, 0.58 * dense_sim + 0.42 * lexical_sim)
+            if query_dense:
+                raw_sim = max(lexical_sim * 0.85, 0.58 * dense_sim + 0.42 * lexical_sim)
             else:
-                sim = (
-                    0.30 * dense_sim + 0.70 * lexical_sim
-                    if lexical_sim < 0.08
-                    else max(lexical_sim, 0.42 * dense_sim + 0.65 * lexical_sim)
-                )
+                raw_sim = lexical_sim
 
+            sim = raw_sim
             pl = entry["payload"]
             meta = pl.get("metadata") or {}
-            if sim > 0.05:
+            # 仅对具备基本相关性的切片应用章节/视频/教师答疑加权，防止低相关噪声被硬抬过阈值
+            if raw_sim >= 0.16:
                 if chapter_id and meta.get("chapter_id") == chapter_id:
                     sim += 0.14
                 if video_id and meta.get("video_id") == video_id:
@@ -625,11 +654,11 @@ class CourseKnowledgeStore:
                     sim += 0.12
 
             if sim > 0.02:
-                scored.append((min(0.99, round(sim, 4)), pl))
+                scored.append((min(0.99, round(sim, 4)), min(0.99, round(raw_sim, 4)), pl))
 
         scored.sort(key=lambda item: item[0], reverse=True)
 
-        def _format_hit(score: float, pl: dict[str, Any]) -> dict[str, Any]:
+        def _format_hit(score: float, raw_score: float, pl: dict[str, Any]) -> dict[str, Any]:
             meta = pl.get("metadata") or {}
             ts = meta.get("start_sec")
             if ts is None:
@@ -641,12 +670,13 @@ class CourseKnowledgeStore:
                 "title": pl["title"],
                 "snippet": pl["snippet"],
                 "score": score,
+                "raw_score": raw_score,
                 "video_id": meta.get("video_id"),
                 "chapter_id": meta.get("chapter_id"),
                 "timestamp_sec": ts,
             }
 
-        return [_format_hit(score, pl) for score, pl in scored[:top_k]]
+        return [_format_hit(score, raw_score, pl) for score, raw_score, pl in scored[:top_k]]
 
     async def search_async(
         self,
@@ -657,6 +687,10 @@ class CourseKnowledgeStore:
         chapter_id: str | None = None,
         video_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        if not (query or "").strip():
+            return []
+        if not await _run_in_thread(self._has_course_chunks, course_id):
+            return []
         embs = await embedding_client.embed_texts_async([query])
         q_vec = embs[0] if embs else None
         return await _run_in_thread(

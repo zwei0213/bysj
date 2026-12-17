@@ -10,6 +10,7 @@ import {
   formatProvider,
   formatDialect,
   formatLocalDateTime,
+  parseLocalDateBoundaryMs,
 } from '../../../utils/labels'
 import PaginationBar from '../../../components/PaginationBar.vue'
 import { usePagination } from '../../../composables/usePagination'
@@ -137,7 +138,7 @@ function formatTicketCategory(val) {
 
 function formatAuditDetail(detail) {
   if (!detail) return '常规管理操作留痕'
-  const knownStatusRe = 'published|pending_review|draft|draft_review|rejected|closed|archived|takedown|approved|pending|corrected|blocked|synced_eval|queued_for_harness_eval|queued|running|succeeded|failed|dead_letter|open|in_progress|resolved|processing'
+  const knownStatusRe = 'published|pending_review|draft|draft_review|rejected|closed|archived|takedown|approved|pending|corrected|blocked|synced_eval|queued_for_harness_eval|queued|running|succeeded|failed|cancelled|dead_letter|open|in_progress|resolved|processing'
   return String(detail)
     .replace(/\brole=(\w+)/g, (_, r) => `角色：${formatRole(r)}`)
     .replace(/\bactive=(True|False|true|false)/g, (_, v) => `启用状态：${String(v).toLowerCase() === 'true' ? '正常' : '已停用'}`)
@@ -171,8 +172,8 @@ function formatAuditDetail(detail) {
 
 const displayedAuditLogs = computed(() => {
   const actKw = auditFilters.value.action.trim().toLowerCase()
-  const startMs = auditFilters.value.startDate ? Date.parse(auditFilters.value.startDate) : null
-  const endMs = auditFilters.value.endDate ? Date.parse(auditFilters.value.endDate) + 86399000 : null
+  const startMs = parseLocalDateBoundaryMs(auditFilters.value.startDate, false)
+  const endMs = parseLocalDateBoundaryMs(auditFilters.value.endDate, true)
 
   return localAuditLogs.value.filter((l) => {
     if (auditFilters.value.role && l.actor_role !== auditFilters.value.role) return false

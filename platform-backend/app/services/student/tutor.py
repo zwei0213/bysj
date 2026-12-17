@@ -436,7 +436,7 @@ async def record_message_feedback(
                 if reason:
                     existing_sample.admin_note = reason
                 sample = existing_sample
-                q_text = sample.input_text
+                q_text = (sample.input_text or "").strip() or "课程提问"
             else:
                 prev_user_msg = db.scalars(
                     select(TutorMessage)
@@ -447,7 +447,7 @@ async def record_message_feedback(
                     )
                     .order_by(TutorMessage.created_at.desc())
                 ).first()
-                q_text = prev_user_msg.content if prev_user_msg else ""
+                q_text = ((prev_user_msg.content or "").strip() if prev_user_msg else "") or "课程提问"
                 sample = QualitySample(
                     course_id=msg.course_id,
                     message_id=msg.id,

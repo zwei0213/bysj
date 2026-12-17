@@ -1,97 +1,82 @@
 # 智能学习平台 (v1.0) —— 全功能技术实现拆解文档
 
-本文档按模块列出平台**契约层、AI 助教服务、学生端、教师端、管理员六大治理域**各功能背后的技术方案、核心算法/数据结构以及对应源码位置，便于技术评审与后续二次开发。
+本文档基于当前仓库源码，按**总体技术栈、契约与安全机制、AI 助教服务、学生端、教师端、管理员六大治理域**拆解各模块技术方案与源码定位。
 
 ---
 
 ## 一、总体技术栈速览
 
-| 分层 | 核心技术选型 | 选型工程考量 |
+| 分层 | 核心技术选型 | 工程实现要点 |
 | :--- | :--- | :--- |
-| **展现层 (`platform-frontend`)** | **Vue 3 (`<script setup>` Composition API)** + **Vite 5** + **Pinia** + **Vue Router 4** + **原生 CSS Design Tokens** | 无重型 UI 库依赖，单文件组件职责清晰，构建产物体积小，便于维护样式与交互 |
-| **业务层 (`platform-backend`)** | **Python 3.12** + **FastAPI** + **SQLAlchemy 2.0 (Typed ORM)** + **Pydantic v2** + **SQLite / PostgreSQL** | 强类型 DTO 校验、四层架构（`api -> services -> clients -> models`），通过 `DATABASE_URL` 切换关系数据库 |
-| **契约层 (`contracts`)** | **OpenAPI 3.1.0 (YAML)** + **Python 标准库 `http.server` 零依赖 Mock Server** | 双方唯一耦合边界；即使未安装任何第三方包也能秒级拉起契约 Mock 供前端与业务后端联调 |
-| **AI 能力层 (`ai-tutor-service`)** | **FastAPI** + **`typing.Protocol` 策略模式** + **Qdrant 混合检索引擎** + **`litellm` OpenAI 兼容网关（百炼 / DeepSeek / OpenAI）** | 严格无业务状态；通过 `litellm` 统一对接阿里云百炼 / OpenAI 兼容模型与嵌入服务，支持挂载 V2 模块 |
-| **安全与可观测** | **PBKDF2-HMAC-SHA256 密码哈希** + **HS256 JWT + RBAC** + **双密钥常量时间校验 (`X-Service-Key` / `X-Ops-Key`)** + **Webhook HMAC-SHA256 验签** + **`X-Request-ID` 全链路追踪** | 零平台编译依赖，完整覆盖端到端认证、跨服务双平面鉴权与异步回调防伪造/防重放 |
-| **质量与部署** | **Pytest** + **`httpx.ASGITransport` 双服务协议联调** + **Docker 多阶段构建** + **Nginx 1.27** + **Docker Compose** | 单条命令即可在内存完成跨服务全链路回归验证，容器镜像支持直接编排部署 |
+| **展现层 (`platform-frontend`)** | **Vue 3 (`^3.4.38`, `<script setup>`)** + **Vite 5 (`^5.4.2`)** + **Pinia (`^2.2.2`)** + **Vue Router 4** + **`marked` / `katex` / `dompurify`** + **原生 CSS Design Tokens** | 无重型 UI 框架依赖；支持 SSE 流式 Markdown + LaTeX 公式渲染、XSS 净化、大文件分片续传与 SVG 成绩曲线 |
+| **业务层 (`platform-backend`)** | **Python 3.12** + **FastAPI** + **SQLAlchemy 2.0 (24 张表)** + **Pydantic v2** + **SQLite WAL / PostgreSQL 16 (`psycopg`)** + **`PyMuPDF` / `openpyxl`** | 四层解耦（`api -> services -> clients -> models`）；支持增量表结构迁移、分片断点续传、HTTP 206 视频流与多格式文档解析 |
+| **契约层 (`contracts`)** | **OpenAPI 3.1.0 YAML** | `ai-tutor-service.v1.openapi.yaml`（22 路径）与 `platform-backend.v1.openapi.yaml`（107 路径）与 FastAPI 路由 100% 对齐 |
+| **AI 能力层 (`ai-tutor-service`)** | **FastAPI** + **`typing.Protocol` 策略模式** + **Qdrant (`dense + sparse` 混合检索)** + **`litellm`（OpenAI 兼容网关）** + **PyAV + DashScope Paraformer-v2** + **SQLite WAL** | 严格无业务状态；默认对接阿里云百炼（`qwen-plus` / `text-embedding-v4` / `qwen-vl-ocr` / `paraformer-v2`），支持独立 Qdrant 服务与 V2 策略挂载 |
+| **安全与可观测** | **Argon2id (`pwdlib`) + 兼容 PBKDF2** + **HS256 JWT (12h/14d)** + **三角色权限矩阵** + **双密钥常量时间校验** + **HMAC-SHA256 Webhook** + **Fernet 网关密钥加密** + **Prometheus `/metrics`** | 覆盖端到端认证、滑动窗口限流、出站 SSRF IP Pinning 防护、XLSX 公式注入防御与全链路 `X-Request-ID` |
+| **部署与运维** | **Docker 多阶段构建** + **Nginx 1.27** + **Docker Compose (Prod / Staging)** + **Prometheus + Alert Rules** | 非 root 容器 (`uid=10001`)、Nginx 屏蔽 `/internal/` 与 `/metrics`、Staging 可选拉起 Prometheus 监控 |
 
 ---
 
-## 二、契约层与跨服务解耦机制所用技术
+## 二、契约层、跨服务通信与安全机制
 
-| 解耦机制 / 功能点 | 所用具体技术与实现方式 | 关键源码位置 |
+| 机制 / 功能点 | 具体技术与实现细节 | 关键源码位置 |
 | :--- | :--- | :--- |
-| **OpenAPI 契约冻结** | 采用 **OpenAPI 3.1.0 YAML** 明确定义路径、请求/响应 JSON Schema、鉴权 Scheme 与 Webhook 载荷；通过 **PyYAML** 在验收脚本中自动做语法完整性检查 | [ai-tutor-service.v1.openapi.yaml](../contracts/ai-tutor-service.v1.openapi.yaml)、[platform-backend.v1.openapi.yaml](../contracts/platform-backend.v1.openapi.yaml) |
-| **零依赖契约 Mock Server** | 使用 Python 内置标准库 `http.server.HTTPServer` 与 `BaseHTTPRequestHandler` 实现轻量契约桩服务，模拟 `202 Accepted` 异步任务、RAG 引用与结构化试题返回 | [mock_ai_server.py](../contracts/mock_ai_server.py) |
-| **统一响应信封与规范化异常处理** | 基于 FastAPI 全局异常处理器 `@app.exception_handler` 拦截自定义异常与 `RequestValidationError`（`422` 字段级错误明细），统一输出 `{data, meta}` 与 `{error}` 信封 | [ai-tutor-service/app/core/errors.py](../ai-tutor-service/app/core/errors.py)、[platform-backend/app/core/errors.py](../platform-backend/app/core/errors.py) |
-| **全链路 Request-ID 追踪** | 基于 Starlette `@app.middleware("http")` 中间件读取或生成 `X-Request-ID`，挂载至 `request.state`，由 `AiServiceClient` 跨服务透传至 AI 服务与 Webhook 回调头 | [platform-backend/app/main.py](../platform-backend/app/main.py)、[ai_service_client.py](../platform-backend/app/clients/ai_service_client.py) |
-| **双平面独立鉴权（业务 vs 运营）** | 使用 FastAPI 路由级依赖注入 `Depends(verify_service_key)` 与 `Depends(verify_ops_key)` 分别校验 `X-Service-Key` 和 `X-Ops-Key`，内部采用 `secrets.compare_digest` 常量时间比对防止时序侧信道攻击 | [ai-tutor-service/app/core/security.py](../ai-tutor-service/app/core/security.py) |
-| **异步长任务协议与幂等控制** | 采用 `asyncio.create_task` 后台协程执行长任务，HTTP 立即返回 `202 Accepted` 与 `Location: /v1/jobs/{job_id}`；建立 `Idempotency-Key -> job_id` 内存+JSON 持久化映射表防止网络重试重复触发算法 | [job_manager.py](../ai-tutor-service/app/services/job_manager.py) |
-| **Webhook 签名防伪造与消费幂等** | 发送端使用 `hmac.new(secret, f"{timestamp}.{raw_body}", hashlib.sha256)` 生成 `X-Webhook-Signature`；接收端验签后写入业务库 `WebhookReceipt` 主键表去重，确保重复回调绝对幂等 | [webhooks.py](../platform-backend/app/api/internal/webhooks.py) |
-| **防腐层超时与优雅降级** | 工程端封装唯一 HTTP 客户端 `AiServiceClient`（基于 `httpx.AsyncClient` 设置超时阈值），捕获连接失败或 `5xx` 时自动返回 `degraded: true` 安全兜底结构，绝不拖垮主站 | [ai_service_client.py](../platform-backend/app/clients/ai_service_client.py) |
+| **OpenAPI 契约同步** | 使用 OpenAPI 3.1.0 YAML 定义全部路径、Schema、鉴权 Scheme 与错误结构，与两边 FastAPI `app.openapi()` 完全一致 | [ai-tutor-service.v1.openapi.yaml](../contracts/ai-tutor-service.v1.openapi.yaml)、[platform-backend.v1.openapi.yaml](../contracts/platform-backend.v1.openapi.yaml) |
+| **统一信封与异常拦截** | FastAPI 全局异常处理将 `PlatformError`/`AppError`、`RequestValidationError` (422)、`StarletteHTTPException` 统一输出为 `{error: {code, message, details, request_id}}`；成功响应由 `ok_response` 包装为 `{data, meta}` | [ai-tutor-service/app/core/errors.py](../ai-tutor-service/app/core/errors.py)、[platform-backend/app/core/errors.py](../platform-backend/app/core/errors.py) |
+| **全链路 `X-Request-ID`** | 前端 `makeRequestId()` 生成 `web_*`，后端中间件生成 `req_<12hex>`，经 `AiServiceClient` 透传至 AI 服务与 Webhook 回调 | [platform-backend/app/main.py](../platform-backend/app/main.py)、[client.js](../platform-frontend/src/api/client.js) |
+| **双平面密钥隔离** | AI 服务 `/v1/*` 依赖 `verify_service_key`（`X-Service-Key`），`/v1/ops/*` 依赖 `verify_ops_key`（`X-Ops-Key`），采用 `secrets.compare_digest` 校验；生产启动强制两密钥不同且长度 ≥24 | [ai-tutor-service/app/core/security.py](../ai-tutor-service/app/core/security.py)、[ai-tutor-service/app/core/config.py](../ai-tutor-service/app/core/config.py) |
+| **异步作业与幂等 Webhook** | `job_manager.py` 以 SQLite WAL (`async_jobs.db`) 持久化任务，受 `asyncio.Semaphore(MAX_CONCURRENT_JOBS)` 控制并发；支持 24h `Idempotency-Key` 去重；回调附带 `X-Webhook-Timestamp` 与 `X-Webhook-Signature`（HMAC-SHA256），最多重试 3 次；后端 `WebhookReceipt` 主键去重 + 300s 时间窗防重放 | [job_manager.py](../ai-tutor-service/app/services/job_manager.py)、[webhooks.py](../platform-backend/app/api/internal/webhooks.py) |
+| **SSRF 防护与 DNS Pinning** | `url_safety.py` 拦截云元数据主机、链路本地/CGNAT 地址及生产环境私网/回环 IP（`ALLOWED_INTERNAL_HOSTS` 白名单除外），并通过固定解析 IP + Host/SNI 绑定防止 DNS Rebinding | [url_safety.py](../ai-tutor-service/app/core/url_safety.py)、[storage_service.py](../platform-backend/app/services/storage_service.py) |
+| **防腐层连接池与超限/超时治理** | `AiServiceClient` 复用 `httpx.AsyncClient`（最大 32 连接），回环地址禁用代理探测，断连自动重建重试 1 次；默认超时 300s，运维探针 6s，推理类故障显式抛 `502`，推荐/聚类/运维查询支持降级兜底 | [ai_service_client.py](../platform-backend/app/clients/ai_service_client.py) |
 
 ---
 
-## 三、AI 助教服务（`ai-tutor-service`）逐项功能技术拆解
+## 三、AI 助教服务（`ai-tutor-service`）技术拆解
 
-| 需求编号与功能名称 | 核心实现技术与算法细节 | 关键源码位置 |
+| 功能模块 | 核心实现技术与算法细节 | 关键源码位置 |
 | :--- | :--- | :--- |
-| **V1/V2 可插拔策略底座** | 使用 Python `typing.Protocol` 定义五大抽象策略协议（章节化、RAG、出题、推荐、提问聚类），通过 `StrategyRegistry` 结合运行时 `feature_flags` 动态解析实现类，V2 新算法无需改动路由层 | [interfaces.py](../ai-tutor-service/app/strategies/interfaces.py)、[registry.py](../ai-tutor-service/app/strategies/registry.py) |
-| **多模型推理适配层** | `LlmProviderClient` 基于 `litellm` 封装统一文本、流式与结构化 JSON 生成接口：支持 OpenAI 兼容协议（阿里云百炼 DashScope / DeepSeek / 通义千问 / vLLM / OpenAI），未配置 API Key 或异常时显式报错 | [llm_provider.py](../ai-tutor-service/app/providers/llm_provider.py) |
-| **2c & 2d：视频自动语音识别 (ASR)、章节化提纲与秒级跳转节点** | 1. **云端级联 ASR (`CascadingAsrClient`)**：通过 **PyAV (`av`)** 免外部 `ffmpeg.exe` 提取 16kHz 单声道音轨并探测真实时长；支持 **阿里云百炼 Paraformer-v2** 与 **OpenAI 兼容 `/audio/transcriptions`** 云端语音识别（无音轨视频自动生成基础占位草稿）；<br>2. **语义时间窗聚合**：按语义组块切分为结构化章节并调用 LLM 提炼标题、内容提要与知识点；<br>3. **转写副产品自动入库**：自动将每章对应的秒级字幕写入课程知识库（携带 `video_id` 与 `start_sec` 元数据），支撑问答秒级溯源 | [asr_provider.py](../ai-tutor-service/app/providers/asr_provider.py)、[chapterizer.py](../ai-tutor-service/app/strategies/v1_default/chapterizer.py) |
-| **2b：课程资料分块与课程隔离向量/混合索引** | 1. **语义自适应分块 (`_split_chunks`)**：优先按双换行段落与中文句末标点切分（默认窗口 320 字符），避免硬截断破坏公式上下文；<br>2. **中英文混合轻量分词 (`tokenize_mixed`)**：同时提取英文/数字词元、中文字符二元组（CJK Bigram）与单字特征，兼顾专业缩写（如 `RoPE`、`d_k`）与中文短语召回；<br>3. **课程隔离混合检索 (`CourseKnowledgeStore`)**：基于嵌入式/远端 **Qdrant (`dense + sparse`)** 多向量索引与 SQLite WAL 元数据备份，按 `course_id` 独立分桶存储与平滑 IDF 加权语义召回，物理杜绝跨课程串味 | [vector_store.py](../ai-tutor-service/app/services/vector_store.py)、[text_utils.py](../ai-tutor-service/app/core/text_utils.py) |
-| **3b：AI 助教 RAG 问答、边看边问与引导追问** | 1. **双向安全护栏**：前置执行全局敏感词匹配与教师课程级 `forbidden_topics` 拦截；<br>2. **边看边问上下文加权**：当携带 `video_context` 时，对命中当前 `chapter_id` (+0.14) 与 `video_id` (+0.08) 的知识切片动态提权，并对教师权威回流问答 `teacher_qa` (+0.12) 赋予最高优先级；<br>3. **低置信度拒答分流**：检索最高分低于 `confidence_threshold` 且开启严格本课范围时，返回 `needs_teacher_review=True` 驱动教师收件箱流转；<br>4. **快捷指令与追问**：支持 `explain_simply`（通俗类比）、`give_example`（实例拆解）、`summarize_key_points`（要点提炼）Prompt 切换，并生成 3 条引导追问 | [rag_engine.py](../ai-tutor-service/app/strategies/v1_default/rag_engine.py) |
-| **3c & 3e：智能结构化出题与个性化薄弱点测验** | 1. **无状态画像注入**：在 `personalized_diagnostic` 模式下读取工程端请求体传入的 `weak_knowledge_points` 与近期错题题干作为第一优先命题靶点；<br>2. **知识锚定多题型合成**：结合课程知识库真实片段生成 `single_choice`（单选）、`multiple_choice`（多选）、`true_false`（判断）三类严格符合 Pydantic Schema 的 JSON 题目，附带答案、解析、难度与 `chapter_id` | [quiz_generator.py](../ai-tutor-service/app/strategies/v1_default/quiz_generator.py) |
-| **3f：轻量个性化学习内容推荐** | 基于多因子可解释规则评分模型：基础分 `0.50` + 命中错题薄弱知识点 `+0.35`（标记“薄弱点攻坚”）+ 命中近期向助教提问词 `+0.20`（标记“疑问延伸”）+ 未完成章节 `+0.15`（标记“进度衔接”），按得分降序输出推荐单元与中文解释理由 | [recommender.py](../ai-tutor-service/app/strategies/v1_default/recommender.py) |
-| **学情高频提问盲区聚类** | 过滤中文口语停用词后，优先向课程已知知识点对齐归类，未命中则基于英文术语正则与中文短语提取主题簇标签，按提问频次与未解答率排序并生成课堂补充教学建议 | [question_clusterer.py](../ai-tutor-service/app/strategies/v1_default/question_clusterer.py) |
-| **AI 算力遥测、样本回收与热配置** | 采用 `time.perf_counter()` 统计每次推理毫秒级延迟，按模块聚合调用量、Token 消耗与估算算力成本（USD），持久化评测候选样本池与运行时安全/V2 开关配置 | [telemetry_store.py](../ai-tutor-service/app/services/telemetry_store.py) |
+| **五大策略协议与注册表** | 定义 `ChapterizerStrategy`、`KnowledgeRagStrategy`、`AssessmentGeneratorStrategy`、`RecommenderStrategy`、`QuestionClusterStrategy` 五个 `Protocol`，通过 `StrategyRegistry` 统一管理并向 `/v1/ops/health` 暴露 `feature_flags` 状态 | [interfaces.py](../ai-tutor-service/app/strategies/interfaces.py)、[registry.py](../ai-tutor-service/app/strategies/registry.py) |
+| **LiteLLM 多模型网关** | `LlmProviderClient` 基于 `litellm.acompletion` 对接 OpenAI 兼容网关（`AI_PROVIDER=openai`），支持同步文本、结构化 JSON（自动剥离 Markdown 代码块并校验）、SSE 流式（兼容 `reasoning_content` 思考阶段状态）与视觉 OCR（`qwen-vl-ocr`）；未配置 Key 时显式抛 `AI_API_NOT_CONFIGURED` | [llm_provider.py](../ai-tutor-service/app/providers/llm_provider.py)、[embedding_provider.py](../ai-tutor-service/app/providers/embedding_provider.py) |
+| **视频语音识别 (ASR) 与语义章节化** | 1. **DashScope ASR (`CascadingAsrClient`)**：通过 **PyAV (`av`)** 免外部 `ffmpeg` 提取 16kHz 单声道 WAV 并探测时长（无音轨返回 `silent_video`），经阿里云百炼 `getPolicy` 上传临时 OSS 并轮询 `paraformer-v2` 获取毫秒级字幕（上限 950MB WAV）；<br>2. **TextTiling 语义切分 (`V1SemanticChapterizer`)**：超 60 段字幕按时间轴均匀采样至最多 150 段，结合词法/向量相似度波谷与过渡词正则切分为 2~8 章，调用 LLM 生成标题/提要/知识点并强制时间轴单调全覆盖；仅当 `index_immediately=True` 时才写入知识库 | [asr_provider.py](../ai-tutor-service/app/providers/asr_provider.py)、[chapterizer.py](../ai-tutor-service/app/strategies/v1_default/chapterizer.py) |
+| **课程隔离 Qdrant 混合检索引擎** | 支持本地嵌入式 Qdrant（`.ai_runtime_data/qdrant_data/`，开启 SQLite WAL）或远端 `QDRANT_URL`，元数据落盘 `knowledge_index.db`。文档按 380 字符（重叠 60）语义分块；同时写入 `dense`（Cosine 稠密向量）与 `sparse`（`blake2b` 哈希 + 亚线性 TF + 词性权重）；查询按 `course_id` 物理过滤并融合 `0.58 * dense + 0.42 * lexical`，支持 `chapter_id` (+0.14)、`video_id` (+0.08) 与 `teacher_qa` (+0.12) 上下文提权 | [vector_store.py](../ai-tutor-service/app/services/vector_store.py)、[text_utils.py](../ai-tutor-service/app/core/text_utils.py) |
+| **RAG 助教问答、流式生成与护栏** | 支持同步与 `/v1/tutor/replies/stream` SSE 流式；前置输入+最近 6 轮历史敏感词与课程 `forbidden_topics` 拦截；短问句/指代词自动触发历史锚点二次检索融合；命中管理员纠偏样本池（`corrected`/`synced_eval`，相似度 ≥0.28）自动注入权威参考；低置信度（`< 0.28`）在严格模式下返回 `needs_teacher_review=True`；流式输出采用滑动窗口 holdback 实时脱敏 | [rag_engine.py](../ai-tutor-service/app/strategies/v1_default/rag_engine.py) |
+| **智能出题、推荐与提问聚类** | 1. **出题 (`V1KnowledgeQuizGenerator`)**：支持 `teacher_bank` / `chapter_practice` / `personalized_diagnostic`（无学习历史报 `NO_LEARNING_HISTORY`），检索最多 6 个锚定片段生成单选/多选/判断并校验 Schema；<br>2. **推荐 (`V1RuleSimilarityRecommender`)**：基础分 0.50 + 薄弱点匹配（最高 +0.40）+ 近期提问匹配（最高 +0.30）+ 未完成加权（+0.15 / 已完成 -0.20）；<br>3. **聚类 (`V1QuestionHotspotClusterer`)**：消解追问指代后优先由 LLM 批量归纳（上限 40 条），异常时回退已知知识点匹配与词法短语提取 | [quiz_generator.py](../ai-tutor-service/app/strategies/v1_default/quiz_generator.py)、[recommender.py](../ai-tutor-service/app/strategies/v1_default/recommender.py)、[question_clusterer.py](../ai-tutor-service/app/strategies/v1_default/question_clusterer.py) |
+| **遥测、纠偏样本池与加密热配置** | `ops_telemetry.db` 记录每次推理耗时、Token 与估算费用；`runtime_kv` 使用由 `AI_OPS_KEY` 派生的 **Fernet** 密钥加密存储模型网关敏感配置，支持重启自动恢复与管理端在线热更新 | [telemetry_store.py](../ai-tutor-service/app/services/telemetry_store.py) |
 
 ---
 
-## 四、学生端逐项功能技术拆解
+## 四、学生端功能技术拆解
 
-| 功能模块 | 前端实现技术 (`platform-frontend`) | 后端实现技术 (`platform-backend`) | 关键源码位置 |
+| 功能模块 | 前端实现 (`platform-frontend`) | 后端实现 (`platform-backend`) | 关键源码位置 |
 | :--- | :--- | :--- | :--- |
-| **1：多角色登录与 RBAC 访问控制** | Pinia `useAuthStore` 管理响应式登录态并同步 `localStorage`；Vue Router `router.beforeEach` 校验路由 `meta.roles` | `pwdlib` (Argon2id) 与存量 `pbkdf2$` 加盐哈希校验密码；`HS256 JWT` 令牌签发与验签；FastAPI `require_roles` 依赖守卫 | [security.py](../platform-backend/app/core/security.py)、[auth.js](../platform-frontend/src/stores/auth.js) |
-| **3a：视频播放 + 章节提纲联动跳转** | 原生 `<video>` 与模拟授课画布双模式兼容；通过 `computed` 实时计算 `currentSec` 命中的活跃章节高亮；自定义带蓝色章节锚点刻度的进度条，通过 `defineExpose({ seekTo })` 暴露秒级跳转接口 | 查询 `VideoResource` 关联的 `published_version_id` 对应 `OutlineVersion` JSON；对学生角色严格校验 `outline_status == "published"`，未发布返回 `403` | [VideoChapterPlayer.vue](../platform-frontend/src/components/VideoChapterPlayer.vue)、[student_service.py](../platform-backend/app/services/student_service.py) |
-| **视频完整文字稿搜索与点击跳秒** | 基于 Vue `computed` 对 `transcript_segments` 做毫秒级本地关键词实时过滤，当前播放秒数所在句子自动高亮，点击任意句子调用 `seekTo(seg.start_sec)` | 复用 AI 章节化流水线产出的秒级对齐 `transcript_json` 字段随播放接口一次性下发 | [VideoChapterPlayer.vue](../platform-frontend/src/components/VideoChapterPlayer.vue) |
-| **时间戳笔记与重点书签** | 输入笔记自动捕获播放器当前 `currentSec`，支持勾选“重点书签”星标徽章，点击笔记时间标签一键跳回对应视频位置 | SQLAlchemy `VideoNote` 实体持久化（按 `timestamp_sec` 升序索引查询），支持增删与按课程/视频过滤 | [student.py](../platform-backend/app/api/v1/student.py) |
-| **边看边问 AI 助教、引用溯源跳回与反馈** | 播放器暂停提问时通过自定义事件将 `{video_id, chapter_id, chapter_title, timestamp_sec}` 实时传给助教侧栏；渲染置信度徽章、快捷指令芯片与出处卡片，点击视频出处自动跨视频切换并跳至对应秒数 | `TutorThread` / `TutorMessage` 持久化多轮会话；读取 `CourseTutorConfig` 注入课程回答策略；当学生点踩/举报时自动创建 `QualitySample` 并调用 `/v1/ops/feedback-samples` 推送至 AI 评测池 | [AiTutorPanel.vue](../platform-frontend/src/components/AiTutorPanel.vue)、[CourseStudyView.vue](../platform-frontend/src/views/student/CourseStudyView.vue) |
-| **章节自测、专项练习与个性化测验** | `QuizRunnerModal` 弹窗组件统一承载单选（单值覆盖）、多选（数组切换）、判断三种题型；交卷后原位展开标准答案、解析与“跳回关联章节复习”按钮 | 创建 `QuizSession` 快照，下发前端前脱敏剔除标准答案 `answer` 字段防止作弊；个性化测验自动查询 `WrongQuestionRecord` 与近期 `TutorMessage` 组装 `learner_profile` 传给 AI 服务 | [QuizRunnerModal.vue](../platform-frontend/src/components/QuizRunnerModal.vue)、[student_service.py](../platform-backend/app/services/student_service.py) |
-| **3d：错题本自动归集与复盘管理** | 支持按知识点模糊检索与“仅看未掌握”过滤、在线编辑错因复盘心得、切换已掌握状态、一键基于错题启动靶向强化测验 | 交卷批改时对答错题目自动在 `WrongQuestionRecord` 中按知识点+题干幂等合并，重复答错自动递增 `wrong_count` 并重置 `is_mastered=False` | [WrongBookView.vue](../platform-frontend/src/views/student/WrongBookView.vue) |
-| **个人学习仪表盘与智能推荐** | 响应式 4 宫格 KPI 卡片 + CSS 动态高度比例成绩柱状图 + 带匹配度与优先级标签的推荐跳转卡片 | SQLAlchemy `func.sum` 汇总 `LearningEvent` 学习时长、查询打卡天数与历次 `QuizSession` 得分曲线，实时调用 AI 推荐接口组装学习建议 | [StudentHubView.vue](../platform-frontend/src/views/student/StudentHubView.vue) |
+| **认证、注册与通知中心** | `LoginView.vue` 登录/自助注册；`AppShell.vue` 顶部通知中心（未读角标、单条/一键已读）、工单弹窗、修改密码、多公告轮播 | Argon2id 密码校验、HS256 JWT (12h Access / 14d Refresh)、滑动窗口限流、`UserNotification` 站内通知 | [security.py](../platform-backend/app/core/security.py)、[auth.js](../platform-frontend/src/stores/auth.js)、[AppShell.vue](../platform-frontend/src/components/AppShell.vue) |
+| **课程目录、选课与个人仪表盘** | `StudentCatalogView.vue` 分类标签/关键词/精选检索与服务端分页；`StudentHubView.vue` 4 宫格 KPI、学习建议卡片与 **640×180 SVG 成绩曲线** | `Course` 状态/精选过滤、`Enrollment` 幂等选课、`LearningEvent` 时长/打卡聚合及调用 AI 推荐接口 | [StudentCatalogView.vue](../platform-frontend/src/views/student/StudentCatalogView.vue)、[StudentHubView.vue](../platform-frontend/src/views/student/StudentHubView.vue)、[study.py](../platform-backend/app/services/student/study.py) |
+| **视频播放、提纲、文字稿与笔记** | `VideoChapterPlayer.vue`：HTML5 `<video>`（0.75x~2.0x 倍速、章节进度条刻度、无媒体源计时阅读模式）、15s 学习心跳与快进/回看上报、可搜索文字稿跳秒、时间戳笔记与重点书签 CRUD | `GET /api/v1/videos/{id}/playback` 签发限时签名媒体 URL 并严格校验 `outline_status == "published"`；`/media/*` 支持 HTTP `206` 范围流；`VideoNote` 按时间戳持久化 | [VideoChapterPlayer.vue](../platform-frontend/src/components/VideoChapterPlayer.vue)、[media.py](../platform-backend/app/api/v1/media.py) |
+| **SSE 流式 AI 助教与引用溯源** | `AiTutorPanel.vue`：多会话线程管理、收藏视图切换、SSE 流式打字机（支持中断与同步回退）、`marked + katex + DOMPurify`（带 200 条 LRU 缓存）渲染公式与代码、点击视频出处跨视频跳秒/点击讲义出处展开高亮片段、点赞/点踩/举报/收藏 | `TutorThread` / `TutorMessage` 持久化、注入 `CourseTutorConfig`、流式代理 AI `/v1/tutor/replies/stream`（写锁先释放再流式）、低置信度入 `UnansweredQuestion`、点踩/举报入 `QualitySample` 并同步 AI | [AiTutorPanel.vue](../platform-frontend/src/components/AiTutorPanel.vue)、[markdown.js](../platform-frontend/src/utils/markdown.js)、[tutor.py](../platform-backend/app/services/student/tutor.py) |
+| **自测、个性化诊断与教师组卷考试** | `CourseStudyView.vue` + `QuizRunnerModal.vue`：承载章节练习、个性化测验、错题重练与教师限时组卷考试（倒计时、交卷原位解析、跳回关联章节） | `QuizSession` 支持 4 种类型；考前剥离答案；交卷采用线程锁 + 原子条件更新防并发重交；自动批改并更新 `WrongQuestionRecord` | [QuizRunnerModal.vue](../platform-frontend/src/components/QuizRunnerModal.vue)、[assessments.py](../platform-backend/app/services/student/assessments.py) |
+| **错题本管理** | `WrongBookView.vue`：按课程/知识点检索、仅看未掌握过滤、在线保存复盘笔记、一键发起错题重练、跳回视频章节 | `WrongQuestionRecord` 按知识点+题干幂等累加 `wrong_count`，重练答对自动标记 `is_mastered=True` | [WrongBookView.vue](../platform-frontend/src/views/student/WrongBookView.vue) |
 
 ---
 
-## 五、教师端逐项功能技术拆解
+## 五、教师端功能技术拆解
 
 | 功能模块 | 所用具体技术与实现方式 | 关键源码位置 |
 | :--- | :--- | :--- |
-| **2a & 2b：真实视频 (`.mp4`) 与多格式资料 (`.pdf`/`.docx`/`.pptx`/`.md`) 上传解析** | 1. **大文件流式落盘与静态 Range 流服务**：`storage_service.py` 按 256KB 分块流式写入本地对象存储目录 `.storage/`，通过 Starlette `StaticFiles` 挂载 `/media` 支持浏览器 `<video>` 拖拽进度条 (`206 Partial Content`)；<br>2. **多格式全文解析 (`file_parser_service.py`)**：集成 **pypdf**（逐页提取 PDF 正文并标注页码）、**python-docx**（提取 Word 段落与表格）、原生 `zipfile + ElementTree`（提取 `.pptx` 幻灯片文本）以及 `.srt/.vtt` 字幕时间轴解析，上传后同步写入课程专属 RAG 索引 | [file_parser_service.py](../platform-backend/app/services/file_parser_service.py)、[storage_service.py](../platform-backend/app/services/storage_service.py)、[CourseResourcesPanel.vue](../platform-frontend/src/views/teacher/panels/CourseResourcesPanel.vue) |
-| **AI 提纲人工校准（拆/合/改）与版本历史回滚** | 1. **不可变多版本模型**：数据库设计 `OutlineVersion` 版本表（`version_no` 递增），每次 AI 生成或教师人工校准均新增快照而不覆盖旧版；<br>2. **前端结构化章节编辑器**：基于深拷贝 JSON 数组实现章节标题/摘要/起止秒数双向绑定编辑、时间中点二分**拆分章节**、相邻区间自动合并去重知识点**合并章节**；<br>3. **Human-in-the-Loop 发布门禁**：仅当教师点击“审核发布此版”更新 `VideoResource.published_version_id` 后，学生端才解锁可见，同时自动将该版章节字幕增量同步至 AI 知识库 | [OutlineVersion 模型](../platform-backend/app/models/entities.py)、[TeacherStudioView.vue](../platform-frontend/src/views/teacher/TeacherStudioView.vue) |
-| **AI 批量命题与逐题审题发布** | 调用 AI 出题接口批量生成默认处于 `pending_review` 状态的 `QuestionBankItem`；教师可在前端直接修改题干与解析并一键标记 `approved`（采纳）或 `rejected`（淘汰），采纳题目进入课程已发布题库 | [teacher.py](../platform-backend/app/api/v1/teacher.py) |
-| **未解答问题收件箱（一键回流知识库 + FAQ）** | 当学生提问触发 AI 低置信度（`needs_teacher_review=True`）时，后端自动写入 `UnansweredQuestion` 队列；教师填写权威解答提交后，后端自动调用 `PUT /v1/knowledge-bases/{course_id}/documents/teacher_qa_{id}` 写入向量库（带权威加权），并可选同步写入 `CourseFaq` 置顶展示，实现“AI 助教越用越懂这门课” | [resolve_unanswered_inbox_item](../platform-backend/app/services/teacher_service.py) |
-| **助教行为边界配置** | `CourseTutorConfig` 持久化每门课独立的“仅限本课程资料”“是否允许超纲”“语气风格（严谨鼓励/苏格拉底启发/简明定义）”及“禁答话题词表”，每次学生提问时随请求体动态注入 AI 服务执行 | [teacher.py](../platform-backend/app/api/v1/teacher.py) |
-| **学情看板（回看热力图 + 提问热点聚类 + 测验薄弱点）** | 1. **观看热力图**：对 `LearningEvent` 按 60 秒时间桶聚合计数，其中 `replay_segment`（反复回看）赋予 2 倍热度权重，前端按热度映射深浅色阶条；<br>2. **提问盲区聚类**：提取课程历史提问流调用 AI 聚类接口识别高频疑惑主题；<br>3. **班级薄弱点排行**：基于 `Counter` 聚合全班错题知识点频次 Top 6 | [build_teacher_course_analytics](../platform-backend/app/services/teacher_service.py) |
+| **课程管理、班级与花名册导入** | 课程草稿/提审/结课/归档生命周期、封面上传（≤10MB）、教学班级 CRUD；支持文本或 **`.xlsx`/`.csv`** 批量导入学生并自动建号分班 | [CourseResourcesPanel.vue](../platform-frontend/src/views/teacher/panels/CourseResourcesPanel.vue)、[CourseRosterSection.vue](../platform-frontend/src/views/teacher/components/CourseRosterSection.vue)、[courses.py](../platform-backend/app/services/teacher/courses.py) |
+| **视频分片断点续传与文档多格式解析** | 1. **分片上传 (`CourseVideoBatchUploader.vue`)**：文件 `>5MB` 自动分片（2MB/4MB/16MB），`ChunkUploadSession` 持久化已收分片，`sessionStorage` 断点续传 + 最多 6 次指数退避重试 + 断网重连自动续传，合并后 PyAV 探测时长并触发 AI 章节化；<br>2. **文档解析 (`file_parser_service.py`)**：PDF 优先 `PyMuPDF + pymupdf4llm` 提取 Markdown（失败回退 `pypdf`），对 `<15` 字符扫描页经 HTTP 调用 AI 服务 `/v1/ocr/extractions`（150 DPI，≤20 页/批）；支持 `PPTX`（含备注）、`DOCX`、`MD/TXT/CSV`、`SRT/VTT` | [CourseVideoBatchUploader.vue](../platform-frontend/src/views/teacher/components/CourseVideoBatchUploader.vue)、[file_parser_service.py](../platform-backend/app/services/file_parser_service.py)、[media_and_outlines.py](../platform-backend/app/services/teacher/media_and_outlines.py) |
+| **AI 提纲人工校准与版本发布** | 3 秒轮询/Webhook 同步 AI 章节任务；前端支持拖拽排序、增删、中点二分拆分、合并、单章 AI 重生成；每次保存生成不可变 `OutlineVersion` 快照，点击发布后先同步章节转写切片至 AI 知识库再向学生端解锁 | [OutlineCalibrationPanel.vue](../platform-frontend/src/views/teacher/panels/OutlineCalibrationPanel.vue) |
+| **题库审核与正式组卷 (`TeacherExamPanel`)** | AI 批量出题默认入库 `pending_review`，支持人工编辑/采纳/淘汰及手动录入；教师从 `approved` 题库勾选组建 `CourseExam`，配置考试时间窗、时长、最大作答次数与目标班级并发布 | [QuestionBankPanel.vue](../platform-frontend/src/views/teacher/panels/QuestionBankPanel.vue)、[TeacherExamPanel.vue](../platform-frontend/src/views/teacher/components/TeacherExamPanel.vue)、[assessments.py](../platform-backend/app/services/teacher/assessments.py) |
+| **收件箱回流、助教策略与学情看板** | 未解答收件箱作答后一键写入 `teacher_qa_{id}` 进向量库并可选置顶 `CourseFaq`；配置课程级严格模式/超纲开关/语气/禁答词；学情看板汇总薄弱知识点、分数分布、单题正确率、AI 提问热点聚类及 **60 秒分桶观看热力图** | [TeacherOpsAnalyticsPanel.vue](../platform-frontend/src/views/teacher/panels/TeacherOpsAnalyticsPanel.vue)、[inbox_and_analytics.py](../platform-backend/app/services/teacher/inbox_and_analytics.py) |
 
 ---
 
-## 六、管理端（六大治理域）逐项功能技术拆解
+## 六、管理端（七个功能面板 / 六大治理域）技术拆解
 
-| 管理域 | 所用具体技术与实现方式 | 关键源码位置 |
+| 管理域 / 前端面板 | 所用具体技术与实现方式 | 关键源码位置 |
 | :--- | :--- | :--- |
-| **域 1：组织与账号权限** | `Organization` 采用 `parent_id` 自引用邻接表构建“院系 -> 年级 -> 教学班”树形层级；提供用户创建、密码哈希重置、账号启停用与教师资格审核接口 | [admin.py](../platform-backend/app/api/v1/admin.py) |
-| **域 2：课程审核与敏感内容处置** | 课程上架审核状态机（`pending_review -> published / takedown`）与首页精品位 `is_featured` 开关；敏感资料下架时同步调用 `DELETE /v1/knowledge-bases/{course_id}/documents/{doc_id}` 立即清理 AI 向量库切片，防止 AI 继续引用违规内容 | [takedown_course_document](../platform-backend/app/services/admin_service.py) |
-| **域 3：AI 生产监控台** | 严格遵守“不直连 AI 内部存储”原则，全部通过 `AiServiceClient` 携带独立 `X-Ops-Key` 代理调用 `/v1/ops/*`：实时拉取异步任务队列、对失败任务发起一键重试、监控各课程向量索引健康状态并触发全量重建、按能力维度展示平均延迟与估算费用 | [AdminConsoleView.vue](../platform-frontend/src/views/admin/AdminConsoleView.vue)、[ai_service_client.py](../platform-backend/app/clients/ai_service_client.py) |
-| **域 4：AI 质量抽检与内容安全** | 汇总学生点踩举报与管理员人工抽检样本至 `QualitySample` 并同步至 AI 评测池；通过 `PATCH /v1/ops/runtime-config` 在线热更新问答输入/输出双向拦截敏感词列表、RAG 置信度阈值以及 V2 三大前沿方向（Harness / 个性化引擎 / RSI）特性开关 | [admin.py](../platform-backend/app/api/v1/admin.py) |
-| **域 5：平台总览看板与 Excel 报表导出** | SQLAlchemy 多维聚合活跃人数、观看时长、AI 问答量、测验完成率，自动识别学习进度 `<20%` 的选课学生输出弃学预警；使用 Python 标准库 `csv` + `io.StringIO` 写入 **UTF-8 BOM (`\ufeff`)** 字节流，配合前端 `Blob` 下载，确保中文报表在 Windows Excel 中直接双击无乱码打开 | [export_platform_report_csv](../platform-backend/app/services/admin_service.py) |
-| **域 6：系统运营与操作审计日志** | 支持按角色范围（全站/学生/教师）推送顶部横幅公告、跟踪办结师生反馈工单；通过 `record_audit` 统一记录所有教师与管理员关键写操作的操作人、角色、动作编码、目标对象与变更摘要，全程留痕可追溯 | [audit_helper.py](../platform-backend/app/services/audit_helper.py) |
-
----
-
-## 七、自动化测试与容器化部署技术
-
-1. **进程内零端口双服务真实 HTTP 契约联调 (`tests/test_platform_e2e.py`)**：
-   - 利用 `httpx.ASGITransport(app=ai_app)` 将业务后端的 `AiServiceClient` 直接桥接到真实的 `ai-tutor-service` FastAPI 实例，在单个测试进程内完整走通 HTTP 序列化、双密钥校验、HMAC Webhook 签名验签与 SQLite 事务隔离，3 秒内即可验证全套跨团队业务流。
-2. **多阶段容器化编排 (`docker-compose.yml`)**：
-   - 后端与 AI 服务基于 `python:3.12-slim` 构建独立镜像；前端采用 `node:22-alpine` 编译静态产物后交由 `nginx:1.27-alpine` 托管并通过反向代理转发 `/api/` 请求，支持独立构建与滚动更新。
+| **域 1：组织、用户与权限矩阵 (`AdminOrgUsersPanel`)** | `Organization` 邻接表树形 CRUD（删除节点成员自动上移父节点）；用户 CRUD、`.xlsx/.csv` 批量导入、教师资质审核（通过/驳回并自动发站内通知）；`AdminOrgTreeAndAssign` 批量分班；`AdminPermissionsMatrix` 动态配置三角色 19 项权限（锁定管理员核心治理权防误锁） | [AdminOrgUsersPanel.vue](../platform-frontend/src/views/admin/panels/AdminOrgUsersPanel.vue)、[org_and_users.py](../platform-backend/app/services/admin/org_and_users.py) |
+| **域 2：课程治理与合规下架 (`AdminCourseGovPanel`)** | 课程分类 CRUD 与排序可见性控制；课程审核上架/驳回/下架/加精、存储配额与有效期设置、一键归档过期课程；资源抽屉支持特权签名预览视频与讲义正文，合规下架时同步清理 AI 向量切片 | [AdminCourseGovPanel.vue](../platform-frontend/src/views/admin/panels/AdminCourseGovPanel.vue)、[course_governance.py](../platform-backend/app/services/admin/course_governance.py) |
+| **域 3：AI 生产监控台 (`AdminAiOpsPanel`)** | 经 `AiServiceClient` 携带 `X-Ops-Key` 代理调用 `/v1/ops/*`：筛选异步作业队列并重试失败任务、聚合本地课程与 AI 知识库索引健康度并一键重建、展示各能力调用量/平均延迟/Token/估算成本 | [AdminAiOpsPanel.vue](../platform-frontend/src/views/admin/panels/AdminAiOpsPanel.vue)、[ai_ops_and_quality.py](../platform-backend/app/services/admin/ai_ops_and_quality.py) |
+| **域 4：AI 质量抽检与网关热配置 (`AdminAiQualityPanel`, `AdminAiSettingsPanel`)** | 按比例随机抽取问答/提纲/试题生成抽检候选，处置样本（`corrected` 同步 AI 纠偏池、`blocked` 联动屏蔽学生端原消息）；在线配置百炼/OpenAI 网关地址、密钥、模型、置信度阈值、角色限流配额与双向敏感词 | [AdminAiQualityPanel.vue](../platform-frontend/src/views/admin/panels/AdminAiQualityPanel.vue)、[AdminAiSettingsPanel.vue](../platform-frontend/src/views/admin/panels/AdminAiSettingsPanel.vue) |
+| **域 5：平台总览与报表导出 (`AdminOverviewPanel`)** | 聚合全平台活跃度、AI 问答与测验完成率、热门/AI 活跃/弃学风险课程排行及进度 `<20%` 学生预警名单；支持多条件导出防公式注入的 **`.csv`（UTF-8 BOM）** 与 **`.xlsx`** 报表 | [AdminOverviewPanel.vue](../platform-frontend/src/views/admin/panels/AdminOverviewPanel.vue)、[overview_and_reports.py](../platform-backend/app/services/admin/overview_and_reports.py)、[xlsx_service.py](../platform-backend/app/services/xlsx_service.py) |
+| **域 6：系统运营与审计 (`AdminSystemOpsPanel`)** | 角色定向公告 CRUD、工单分派与办结通知、全量关键写操作 `AuditLog` 多维检索，以及实时探查后端运行时长、数据库延迟、存储磁盘占用与 AI 服务健康的系统状态面板 | [AdminSystemOpsPanel.vue](../platform-frontend/src/views/admin/panels/AdminSystemOpsPanel.vue)、[system_ops.py](../platform-backend/app/services/admin/system_ops.py) |

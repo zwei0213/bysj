@@ -54,23 +54,6 @@ async def resolve_unanswered_inbox_item(
     item.status = InboxStatus.RESOLVED
     item.resolved_at = utc_now_iso()
 
-    if sync_to_kb:
-        qa_metadata = dict(item.video_context_json or {})
-        if qa_metadata.get("start_sec") is None and qa_metadata.get("timestamp_sec") is not None:
-            qa_metadata["start_sec"] = qa_metadata["timestamp_sec"]
-        idx = await ai_client.upsert_document(
-            course_id=item.course_id,
-            document_id=f"teacher_qa_{item.id}",
-            title=f"教师权威答疑：{item.question[:40]}",
-            source_type="teacher_qa",
-            content=f"学生疑问：{item.question}\n授课教师解答：{item.teacher_answer}",
-            metadata=qa_metadata,
-            request_id=request_id,
-            caller_role=teacher.role,
-            caller_id=teacher.id,
-        )
-        item.synced_to_kb = not idx.get("degraded", False)
-
     if pin_as_faq:
         faq = CourseFaq(
             course_id=item.course_id,
@@ -79,6 +62,30 @@ async def resolve_unanswered_inbox_item(
             is_pinned=True,
         )
         db.add(faq)
+
+    if sync_to_kb:
+        qa_metadata = dict(item.video_context_json or {})
+        if qa_metadata.get("start_sec") is None and qa_metadata.get("timestamp_sec") is not None:
+            qa_metadata["start_sec"] = qa_metadata["timestamp_sec"]
+        item_id_val = item.id
+        course_id_val = item.course_id
+        question_val = item.question
+        answer_val = item.teacher_answer
+        # 先提交并释放 SQLite 写锁，避免跨越异步 HTTP 请求长时间锁库
+        db.commit()
+
+        idx = await ai_client.upsert_document(
+            course_id=course_id_val,
+            document_id=f"teacher_qa_{item_id_val}",
+            title=f"教师权威答疑：{question_val[:40]}",
+            source_type="teacher_qa",
+            content=f"学生疑问：{question_val}\n授课教师解答：{answer_val}",
+            metadata=qa_metadata,
+            request_id=request_id,
+            caller_role=teacher.role,
+            caller_id=teacher.id,
+        )
+        item.synced_to_kb = not idx.get("degraded", False)
 
     record_audit(
         db,

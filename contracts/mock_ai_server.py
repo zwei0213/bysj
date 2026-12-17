@@ -10,7 +10,7 @@
 from datetime import datetime, timezone
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -951,7 +951,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 }
                 for i, c in enumerate(candidates[:top_k])
             ]
-            self._send(200, {"strategy_used": "v1_rule_and_topic_similarity", "items": items})
+            self._send(200, {"strategy_used": "v1_rule_and_topic_similarity", "degraded": False, "items": items})
             return
 
         if path == "/v1/analytics/question-clusters":
@@ -963,6 +963,7 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "strategy_used": "v1_keyword_semantic_clusterer",
+                    "degraded": False,
                     "clusters": [
                         {
                             "topic_label": (body.get("known_knowledge_points") or ["核心知识点"])[0],
@@ -1008,26 +1009,36 @@ class ContractMockHandler(BaseHTTPRequestHandler):
         if path.startswith("/v1/ops/knowledge-bases/") and path.endswith("/rebuilds"):
             course_id = path.split("/")[4]
             job_id = f"job_reb_{uuid.uuid4().hex[:8]}"
+            run_inline = bool(body.get("run_inline"))
+            callback_url = str(body.get("callback_url") or "").strip()
             job_obj = {
                 "job_id": job_id,
                 "job_type": "knowledge_index_build",
                 "course_id": course_id,
-                "status": "succeeded" if body.get("run_inline") else "queued",
-                "progress": 100 if body.get("run_inline") else 0,
+                "status": "succeeded" if run_inline else "queued",
+                "progress": 100 if run_inline else 0,
                 "retry_count": 0,
+                "callback_url": callback_url,
                 "payload": {"action": "full_rebuild"},
-                "result": {"course_id": course_id, "status": "ready"} if body.get("run_inline") else None,
+                "result": _build_mock_job_result("knowledge_index_build", course_id) if run_inline else None,
                 "error_message": None,
+                "duration_ms": 18 if run_inline else None,
                 "created_at": _now(),
                 "updated_at": _now(),
             }
-            _MOCK_STATE["jobs"][job_id] = job_obj
+            with _STATE_LOCK:
+                _MOCK_STATE["jobs"][job_id] = job_obj
+            if not run_inline:
+                timer = threading.Timer(0.15, _complete_and_dispatch_webhook, args=(job_id,))
+                timer.daemon = True
+                timer.start()
             self._send(202, job_obj, headers={"Location": f"/v1/jobs/{job_id}"})
             return
 
         if path == "/v1/ops/feedback-samples":
+            sample_id = body.get("sample_id") or f"smp_mock_{uuid.uuid4().hex[:8]}"
             sample = {
-                "sample_id": body.get("sample_id") or f"smp_mock_{uuid.uuid4().hex[:8]}",
+                "sample_id": sample_id,
                 "course_id": body.get("course_id", "crs_mock"),
                 "sample_type": body.get("sample_type", "tutor_reply"),
                 "source_reason": body.get("source_reason", "student_downvote"),
@@ -1038,7 +1049,11 @@ class ContractMockHandler(BaseHTTPRequestHandler):
                 "status": str(body.get("status") or "queued_for_harness_eval"),
                 "created_at": _now(),
             }
-            _MOCK_STATE["feedback_samples"].insert(0, sample)
+            with _STATE_LOCK:
+                _MOCK_STATE["feedback_samples"] = [
+                    s for s in _MOCK_STATE["feedback_samples"] if s.get("sample_id") != sample_id
+                ]
+                _MOCK_STATE["feedback_samples"].insert(0, sample)
             self._send(201, sample)
             return
 
@@ -1046,6 +1061,8 @@ class ContractMockHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = HTTPServer(("127.0.0.1", 8001), ContractMockHandler)
-    print("Contract Mock AI Server listening on http://127.0.0.1:8001")
+    host = os.environ.get("MOCK_HOST", "127.0.0.1")
+    port = int(os.environ.get("MOCK_PORT", "8001"))
+    server = ThreadingHTTPServer((host, port), ContractMockHandler)
+    print(f"Contract Mock AI Server listening on http://{host}:{port}")
     server.serve_forever()

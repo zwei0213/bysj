@@ -26,14 +26,15 @@ class EmbeddingClient:
 
     def _resolve_litellm_embedding_kwargs(self) -> dict[str, Any] | None:
         provider = settings.ai_provider.lower().strip()
-        if provider == "openai" and settings.openai_api_key and settings.openai_embedding_model:
-            model = settings.openai_embedding_model.strip()
+        api_key = (settings.openai_api_key or "").strip() or (settings.dashscope_api_key or "").strip()
+        model = (settings.openai_embedding_model or "").strip()
+        if provider == "openai" and api_key and model:
             if model.startswith("openai/"):
                 model = model[len("openai/"):]
             kwargs: dict[str, Any] = {
                 "model": model,
                 "custom_llm_provider": "openai",
-                "api_key": settings.openai_api_key,
+                "api_key": api_key,
                 "timeout": 20.0,
             }
             if settings.openai_base_url:

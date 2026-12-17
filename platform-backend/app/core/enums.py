@@ -117,6 +117,7 @@ AUDIT_STATUS_LABELS: dict[str, str] = {
     "running": "正在执行",
     "succeeded": "执行成功",
     "failed": "执行失败",
+    "cancelled": "已取消",
     "dead_letter": "死信告警",
 }
 

@@ -17,14 +17,13 @@ Follow this workflow whenever adding or changing any endpoint across the platfor
    - Use kebab-case plural nouns (`/api/v1/quiz-sessions`, `/v1/ops/feedback-samples`).
    - Model async triggers or state commands as sub-resource creations (`POST /v1/ops/jobs/{job_id}/retries`, `POST /v1/ops/knowledge-bases/{course_id}/rebuilds`) returning `202 Accepted`.
 3. **Auth Channel Separation**:
-   - End-user endpoints (`/api/v1/*`): `Authorization: Bearer <jwt>` + role dependency (`require_roles`).
+   - End-user endpoints (`/api/v1/*`): `Authorization: Bearer <jwt>` + role dependency (`require_roles`) + optional `require_permission(...)`.
    - Business AI endpoints (`/v1/*`): `X-Service-Key` header.
    - AI Ops/Governance endpoints (`/v1/ops/*`): `X-Ops-Key` header (strictly separated from business key).
-   - Webhook callbacks (`/internal/v1/webhooks/*`): `X-Webhook-Signature` (HMAC-SHA256) + `Idempotency-Key`.
+   - Webhook callbacks (`/internal/v1/webhooks/*`): `X-Webhook-Signature` (HMAC-SHA256) + `X-Webhook-Timestamp` + `Idempotency-Key`.
 4. **Backward Compatibility**:
    - Never delete or rename existing JSON fields in `/v1`; add optional fields with defaults or introduce `/v2` routes.
 
 ## 2. Verification
 
-Run the contract and integration test suite after making API updates:
-- `pytest tests/ -q`
+Verify that FastAPI `app.openapi()["paths"]` for both `ai-tutor-service` and `platform-backend` matches `contracts/*.v1.openapi.yaml` with zero drift, and run `pnpm --dir platform-frontend build` if frontend API modules were updated.

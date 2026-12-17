@@ -23,6 +23,7 @@ async def create_ocr_extractions(body: OcrExtractionRequestDTO, request: Request
     caller_role = request.headers.get("X-Caller-Role") or "teacher"
     caller_id = request.headers.get("X-Caller-ID") or ""
     telemetry_store.check_rate_limit(caller_role, caller_id)
+    llm_client.ensure_ocr_configured()
 
     validated_images = [validate_ocr_image_uri(img) for img in body.images]
 

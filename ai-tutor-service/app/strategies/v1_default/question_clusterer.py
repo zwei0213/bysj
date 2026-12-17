@@ -117,8 +117,9 @@ class V1QuestionHotspotClusterer:
             })
 
         llm_labels: dict[int, str] = {}
+        llm_degraded = False
         if normalized_items and llm_client._resolve_litellm_params():
-            llm_labels = await self._classify_with_llm(normalized_items, known_topics)
+            llm_labels, llm_degraded = await self._classify_with_llm(normalized_items, known_topics)
 
         buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in normalized_items:
@@ -136,7 +137,10 @@ class V1QuestionHotspotClusterer:
         clusters: list[dict[str, Any]] = []
         for topic, grouped in buckets.items():
             raw_items = [g["raw"] for g in grouped]
-            confidences = [float(i.get("confidence", 0.8)) for i in raw_items]
+            confidences = [
+                float(i["confidence"]) if i.get("confidence") is not None else 0.8
+                for i in raw_items
+            ]
             unanswered = sum(1 for i in raw_items if i.get("needs_teacher_review"))
             avg_conf = round(sum(confidences) / len(confidences), 2) if confidences else 0.8
             substantive_samples = [
@@ -164,11 +168,12 @@ class V1QuestionHotspotClusterer:
             prompt_tokens=max(10, len(questions) * 12),
             completion_tokens=max(10, len(clusters) * 16),
             provider="llm-topic-clusterer" if llm_labels else "local-clusterer",
-            degraded=False,
+            degraded=llm_degraded,
         )
 
         return {
             "strategy_used": self.strategy_name,
+            "degraded": llm_degraded,
             "clusters": clusters[:8],
         }
 
@@ -176,8 +181,8 @@ class V1QuestionHotspotClusterer:
         self,
         items: list[dict[str, Any]],
         known_topics: list[str],
-    ) -> dict[int, str]:
-        """利用大模型批量为学生提问提炼干净的学科知识点标签（失败时静默降级）。"""
+    ) -> tuple[dict[int, str], bool]:
+        """利用大模型批量为学生提问提炼干净的学科知识点标签（失败时回退本地聚类并标记 degraded）。"""
         payload_rows = [
             {
                 "idx": it["idx"],
@@ -188,7 +193,7 @@ class V1QuestionHotspotClusterer:
             for it in items[:40]
         ]
         try:
-            parsed, _ = await llm_client.complete_json(
+            parsed, llm_res = await llm_client.complete_json(
                 system_prompt=(
                     "你是高校教研学情分析助手。请为每条学生提问提炼一个 2 到 8 个字的『核心学科知识点标签』用于教学盲区聚类。\n"
                     "严格要求：\n"
@@ -203,7 +208,7 @@ class V1QuestionHotspotClusterer:
                 ),
             )
             if not isinstance(parsed, list):
-                return {}
+                return {}, True
             out: dict[int, str] = {}
             for row in parsed:
                 if not isinstance(row, dict) or "idx" not in row:
@@ -215,10 +220,10 @@ class V1QuestionHotspotClusterer:
                     continue
                 if lbl and not _is_meta_noise(lbl):
                     out[item_idx] = lbl
-            return out
+            return out, bool(llm_res.degraded)
         except (AppError, Exception) as exc:
-            logger.debug("LLM question clustering fallback triggered: %s", exc)
-            return {}
+            logger.warning("LLM question clustering fallback triggered: %s", exc)
+            return {}, True
 
     @staticmethod
     def _match_known_topic(effective_text: str, known_topics: list[str]) -> str | None:

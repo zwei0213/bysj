@@ -15,7 +15,7 @@ from app.services.audit_helper import record_audit
 from app.services.catalog_service import create_user_notification
 from app.services.storage_service import refresh_signed_media_url, safe_unlink_media_if_unreferenced
 from app.services.student_service import parse_flexible_datetime
-from app.services.teacher.media_and_outlines import cleanup_video_transcript_vectors
+from app.services.teacher.media_and_outlines import adjust_course_storage_used_mb, cleanup_video_transcript_vectors
 
 def query_all_courses_for_governance(db: Session) -> list[dict[str, Any]]:
     courses = list(db.scalars(select(Course).order_by(Course.created_at.desc())).all())
@@ -299,11 +299,12 @@ async def takedown_course_document(
         raise PlatformError("DOCUMENT_NOT_FOUND", "课程资料不存在", status_code=404)
     course = db.get(Course, doc.course_id)
     if course and doc.index_status != DocumentIndexStatus.REMOVED:
-        course.storage_used_mb = round(max(0.0, (course.storage_used_mb or 0.0) - (doc.file_size_mb or 0.0)), 2)
+        adjust_course_storage_used_mb(db, doc.course_id, -(doc.file_size_mb or 0.0))
 
     file_url_bak = doc.file_url
     doc_course_id = doc.course_id
     doc_id_bak = doc.id
+    doc_title_bak = doc.title
     doc.index_status = DocumentIndexStatus.REMOVED
     doc.file_url = ""
 
@@ -311,10 +312,13 @@ async def takedown_course_document(
         create_user_notification(
             db,
             user_id=course.teacher_id,
-            title=f"课程资料合规下架通知：《{doc.title}》",
-            content=f"您课程《{course.title}》中的讲义资料《{doc.title}》已被管理员合规下架。原因：{reason}",
+            title=f"课程资料合规下架通知：《{doc_title_bak}》",
+            content=f"您课程《{course.title}》中的讲义资料《{doc_title_bak}》已被管理员合规下架。原因：{reason}",
             notif_type="compliance_takedown",
         )
+
+    # 先提交下架与存储扣减并释放写锁，避免跨越异步 HTTP 请求长时锁库
+    db.commit()
 
     del_res = await ai_client.delete_document(course_id=doc_course_id, document_id=doc_id_bak, request_id=request_id)
     vec_degraded = bool(isinstance(del_res, dict) and del_res.get("degraded"))
@@ -325,8 +329,8 @@ async def takedown_course_document(
         actor=admin,
         action="TAKEDOWN_DOCUMENT",
         target_type="course_document",
-        target_id=doc.id,
-        detail=f"敏感/合规处置下架资料《{doc.title}》{vec_note}：{reason}",
+        target_id=doc_id_bak,
+        detail=f"敏感/合规处置下架资料《{doc_title_bak}》{vec_note}：{reason}",
     )
     db.commit()
     safe_unlink_media_if_unreferenced(db, file_url_bak)
@@ -346,20 +350,26 @@ async def takedown_course_video(
         raise PlatformError("VIDEO_NOT_FOUND", "视频资源不存在", status_code=404)
     course = db.get(Course, video.course_id)
     if course and not video.is_hidden:
-        course.storage_used_mb = round(max(0.0, (course.storage_used_mb or 0.0) - (video.file_size_mb or 0.0)), 2)
+        adjust_course_storage_used_mb(db, video.course_id, -(video.file_size_mb or 0.0))
 
+    video_id_bak = video.id
+    video_course_id = video.course_id
+    video_title_bak = video.title
     video.is_hidden = True
-
-    vec_degraded = await cleanup_video_transcript_vectors(db, video=video, request_id=request_id)
 
     if course:
         create_user_notification(
             db,
             user_id=course.teacher_id,
-            title=f"授课视频合规下架通知：《{video.title}》",
-            content=f"您课程《{course.title}》中的视频《{video.title}》已被管理员下架屏蔽并清理检索索引。原因：{reason}",
+            title=f"授课视频合规下架通知：《{video_title_bak}》",
+            content=f"您课程《{course.title}》中的视频《{video_title_bak}》已被管理员下架屏蔽并清理检索索引。原因：{reason}",
             notif_type="compliance_takedown",
         )
+
+    # 先提交视频屏蔽与存储扣减并释放写锁，再执行多章节向量清理 HTTP 调用
+    db.commit()
+
+    vec_degraded = await cleanup_video_transcript_vectors(db, video=video, request_id=request_id)
 
     vec_note = "（警告：AI 向量清理降级，请稍后重建课程索引）" if vec_degraded else "并清理 AI 转写稿索引"
     record_audit(
@@ -367,13 +377,13 @@ async def takedown_course_video(
         actor=admin,
         action="TAKEDOWN_VIDEO",
         target_type="video_resource",
-        target_id=video.id,
-        detail=f"单视频合规下架《{video.title}》{vec_note}：{reason}",
+        target_id=video_id_bak,
+        detail=f"单视频合规下架《{video_title_bak}》{vec_note}：{reason}",
     )
     db.commit()
     return {
-        "id": video.id,
-        "course_id": video.course_id,
+        "id": video_id_bak,
+        "course_id": video_course_id,
         "is_hidden": True,
         "ai_vector_cleanup_degraded": vec_degraded,
     }

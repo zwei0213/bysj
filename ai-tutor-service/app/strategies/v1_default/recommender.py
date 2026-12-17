@@ -1,9 +1,12 @@
+import logging
 import time
 from typing import Any
 from app.core.errors import AppError
 from app.core.text_utils import lexical_cosine_similarity
 from app.providers.embedding_provider import cosine_similarity, embedding_client
 from app.services.telemetry_store import telemetry_store
+
+logger = logging.getLogger(__name__)
 
 
 def _compute_text_similarity(
@@ -80,6 +83,7 @@ class V1RuleSimilarityRecommender:
 
         dense_map: dict[str, list[float]] = {}
         used_dense = False
+        is_degraded = False
         if (weak_points or asked_keywords) and cand_texts and embedding_client._resolve_litellm_embedding_kwargs():
             unique_texts = list(
                 dict.fromkeys(
@@ -87,12 +91,17 @@ class V1RuleSimilarityRecommender:
                 )
             )
             try:
-                vecs, _ = await embedding_client.embed_texts_with_status_async(unique_texts)
+                vecs, emb_degraded = await embedding_client.embed_texts_with_status_async(unique_texts)
                 if len(vecs) == len(unique_texts):
                     dense_map = dict(zip(unique_texts, vecs))
                     used_dense = True
-            except AppError:
+                    is_degraded = bool(emb_degraded)
+                else:
+                    is_degraded = True
+            except (AppError, Exception) as exc:
+                logger.warning("Recommendation dense embedding fallback triggered: %s", exc)
                 dense_map = {}
+                is_degraded = True
 
         scored: list[dict[str, Any]] = []
         for idx, (item, item_topics, full_text) in enumerate(cand_texts):
@@ -151,10 +160,11 @@ class V1RuleSimilarityRecommender:
             prompt_tokens=max(10, len(candidates) * 15),
             completion_tokens=max(10, top_k * 20),
             provider="dense-vector+rule-similarity" if used_dense else "lexical-cosine+rule-similarity",
-            degraded=False,
+            degraded=is_degraded,
         )
 
         return {
             "strategy_used": self.strategy_name,
+            "degraded": is_degraded,
             "items": scored[:top_k],
         }

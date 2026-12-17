@@ -57,7 +57,7 @@ async def receive_ai_job_webhook(
                 if not video.ai_job_id and job_id:
                     video.ai_job_id = job_id
                 apply_chapterization_result_to_video(db, video, payload["result"])
-            elif payload.get("status") == "failed" and video.outline_status == OutlineStatus.PROCESSING:
+            elif payload.get("status") in ("failed", "cancelled") and video.outline_status == OutlineStatus.PROCESSING:
                 video.outline_status = OutlineStatus.FAILED
 
     try:

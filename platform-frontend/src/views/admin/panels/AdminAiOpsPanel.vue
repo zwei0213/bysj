@@ -1,7 +1,7 @@
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { adminApi } from '../../../api/modules/admin'
-import { formatStatus, formatJobType, formatCapability, formatLocalDateTime } from '../../../utils/labels'
+import { formatStatus, formatJobType, formatCapability, formatLocalDateTime, parseLocalDateBoundaryMs } from '../../../utils/labels'
 import PaginationBar from '../../../components/PaginationBar.vue'
 import { usePagination } from '../../../composables/usePagination'
 
@@ -39,8 +39,8 @@ const courseTitleMap = computed(() => {
 })
 
 const displayedJobs = computed(() => {
-  const startMs = jobFilters.value.startTime ? Date.parse(jobFilters.value.startTime) : null
-  const endMs = jobFilters.value.endTime ? Date.parse(jobFilters.value.endTime) + 86399000 : null
+  const startMs = parseLocalDateBoundaryMs(jobFilters.value.startTime, false)
+  const endMs = parseLocalDateBoundaryMs(jobFilters.value.endTime, true)
   const cid = jobFilters.value.courseId.trim().toLowerCase()
 
   return localJobs.value.filter((j) => {
@@ -124,12 +124,29 @@ function resetJobFilter() {
   applyJobFilter()
 }
 
+const refreshTimers = new Set()
+
+function scheduleJobFilterRefresh() {
+  const timerId = setTimeout(() => {
+    refreshTimers.delete(timerId)
+    applyJobFilter()
+  }, 2500)
+  refreshTimers.add(timerId)
+}
+
+onUnmounted(() => {
+  for (const timerId of refreshTimers) {
+    clearTimeout(timerId)
+  }
+  refreshTimers.clear()
+})
+
 async function handleRetry(jobId) {
   try {
     await adminApi.retryAiJob(jobId)
     emit('notify', `异步任务（编号：${jobId}）已进入后台重试队列，稍后可点击「刷新队列」查看进度。`)
     emit('refresh')
-    setTimeout(() => applyJobFilter(), 2500)
+    scheduleJobFilterRefresh()
   } catch (err) {
     emit('notify', `任务重试失败：${err.message}`)
   }
@@ -140,7 +157,7 @@ async function handleRebuild(courseId) {
     await adminApi.rebuildAiIndex(courseId)
     emit('notify', `课程「${courseTitleMap.value[courseId] || courseId}」知识库索引已在后台异步重建中，稍后刷新查看进度。`)
     emit('refresh')
-    setTimeout(() => applyJobFilter(), 2500)
+    scheduleJobFilterRefresh()
   } catch (err) {
     emit('notify', `重建知识库索引失败：${err.message}`)
   }
@@ -181,6 +198,8 @@ watch(() => [jobFilters.value.status, jobFilters.value.courseId, jobFilters.valu
             <option value="running">正在执行</option>
             <option value="succeeded">执行成功</option>
             <option value="failed">执行失败</option>
+            <option value="cancelled">已取消</option>
+            <option value="dead_letter">死信告警</option>
           </select>
         </div>
         <div class="field">
@@ -235,7 +254,7 @@ watch(() => [jobFilters.value.status, jobFilters.value.courseId, jobFilters.valu
                   <div class="label-text">{{ courseTitleMap[j.course_id] || (j.course_id === 'global' ? '全站全局' : j.course_id) }}</div>
                 </td>
                 <td>
-                  <span class="badge" :class="{ 'badge-danger': j.status === 'failed', 'badge-link': j.status === 'running', 'badge-success': j.status === 'succeeded' }">
+                  <span class="badge" :class="{ 'badge-danger': j.status === 'failed' || j.status === 'dead_letter', 'badge-warning': j.status === 'cancelled', 'badge-link': j.status === 'running', 'badge-success': j.status === 'succeeded' }">
                     {{ formatStatus(j.status) }}
                   </span>
                   <div v-if="j.error_message" class="err-msg">{{ j.error_message }}</div>
@@ -243,7 +262,7 @@ watch(() => [jobFilters.value.status, jobFilters.value.courseId, jobFilters.valu
                 <td class="num-col">{{ j.duration_ms || 0 }} 毫秒 · {{ j.retry_count ?? 0 }} 次</td>
                 <td>
                   <button
-                    v-if="j.status === 'failed'"
+                    v-if="j.status === 'failed' || j.status === 'cancelled' || j.status === 'dead_letter'"
                     type="button"
                     class="btn btn-outline btn-sm"
                     @click="handleRetry(j.job_id)"

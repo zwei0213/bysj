@@ -190,7 +190,7 @@ async function saveRuntimeConfig() {
           <div class="field">
             <label class="label-text" for="ali-ocr-model">PDF 扫描页视觉识别模型 (OCR Model)</label>
             <input id="ali-ocr-model" v-model="localConfig.openai_ocr_model" class="input" placeholder="例如：qwen-vl-ocr" />
-            <span class="field-hint">文字版 PDF 本地免费提取；扫描/图片页调用百炼视觉 OCR 模型，异常自动回退本地 RapidOCR。</span>
+            <span class="field-hint">文字版 PDF 本地免费提取；扫描/图片页调用百炼视觉 OCR 模型识别文字。</span>
           </div>
         </div>
 

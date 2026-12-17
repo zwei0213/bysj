@@ -2,8 +2,8 @@
 name: ai-strategy-extension
 description: >-
   Use this skill when modifying AI algorithms in ai-tutor-service, switching LLM
-  providers (Local/OpenAI/Gemini), or plugging in V2 modules (Harness evaluation,
-  deep personalization engine, or RSI self-improving agent).
+  providers (DashScope/OpenAI-compatible via LiteLLM), or plugging in V2 modules
+  (Harness evaluation, deep personalization engine, or RSI self-improving agent).
 ---
 
 # AI Strategy Extension Skill
@@ -24,8 +24,8 @@ Inspect [interfaces.py](../../../ai-tutor-service/app/strategies/interfaces.py) 
 1. Create a new module under `ai-tutor-service/app/strategies/v2_<direction>/`.
 2. Implement the protocol signature without importing anything from `platform-backend`.
 3. Register the strategy in [registry.py](../../../ai-tutor-service/app/strategies/registry.py) gated by `runtime_config.feature_flags` (`enable_v2_harness`, `enable_v2_personalization`, `enable_v2_rsi`).
-4. Ensure graceful fallback to `v1_default` on provider timeout or exception, setting `"degraded": true` in the response payload.
+4. Note that `llm_provider.py` and `embedding_provider.py` use `litellm` (`AI_PROVIDER=openai` OpenAI-compatible gateway) and do **not** fall back to local mock models when API keys are missing; any V2 strategy should preserve explicit error codes (`AI_API_NOT_CONFIGURED`, `AI_PROVIDER_CALL_FAILED`) or explicitly fall back to `v1_default` if V2-specific processing fails.
 
 ## 3. Validate
 
-Run `pytest tests/test_ai_tutor_service.py -q` to verify contract compliance and fallback behavior.
+Verify the service boots cleanly and its OpenAPI schema remains aligned with `contracts/ai-tutor-service.v1.openapi.yaml` (e.g., `GET /healthz` and `GET /v1/ops/health`).

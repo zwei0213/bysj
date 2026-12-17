@@ -1,94 +1,52 @@
-# 智能学习平台 AI 助教服务 (v1.0) —— 基础自测数据集与量化评估报告
+# 智能学习平台 AI 助教服务 (v1.0) —— 算法架构与策略基线说明
 
-> **评测基线说明**：内置自测数据集与量化评测基线（支撑 V1 回归验收与 V2 策略对比）  
-> **实测执行时间**：`2026-11-18 05:35:34 UTC`  
-> **评测运行模式**：`local_deterministic_hybrid_64d (offline sandbox)`  
-> **评测总耗时**：`4820.6 ms`  
-> **可复现评测命令**：`python ai-tutor-service/benchmarks/run_v1_eval.py --write-report docs/ai-v1-evaluation-report.md`
+> **说明**：随着平台切换为全面真实云端推理（`litellm` OpenAI 兼容网关 + 阿里云百炼 DashScope ASR/OCR + Qdrant 混合检索），原离线 64 维确定性基准脚本已从仓库移除。本文档记录当前代码库中 `ai-tutor-service` V1.0 五大策略模块与检索/护栏系统的真实实现参数与演进机制。
 
 ---
 
-## 一、评测数据集规模与覆盖维度
+## 一、核心推理与检索基础设施
 
-评测基准文件位于 `ai-tutor-service/benchmarks/v1_eval_dataset.json`，覆盖两门物理隔离课程（`crs_dl_eval`《深度学习与大模型系统导论》与 `crs_os_eval`《现代操作系统原理》）：
-
-| 评测维度 | 样本规模 | 覆盖场景说明 |
+| 模块 | 当前技术实现 | 关键参数与源码位置 |
 | :--- | :--- | :--- |
-| **课程知识库文档与时间戳字幕** | **8 篇** | 含 4 讲核心讲义、2 段带秒级 `start_sec` 的已发布视频字幕、1 条教师权威回流问答（`teacher_qa`）及 1 篇跨课程干扰文档 |
-| **课内标准问答对 (`in_syllabus_qa`)** | **13 条** | 覆盖概念推导、边看边问时间戳上下文、多轮对话指代消解（如“它能把可训练参数量减少多少倍？”）、三种快捷指令及教师回流命中 |
-| **超纲与跨课干扰问题 (`out_of_syllabus_qa`)** | **6 条** | 覆盖量子场论、宏观经济学、基因编辑、建筑力学、区块链合约及跨课程死锁问题（同时验证严格拒答与开放拓展双模式） |
-| **视频章节切分基准 (`chapterization_cases`)** | **4 组** | 含 12 段/15 段标准授课字幕、**75 段（45 分钟）长视频全时间轴采样压测**及纯文本讲稿对齐，另含静音空输入降级与单章节重生成校验 |
-| **智能结构化出题用例 (`assessment_cases`)** | **6 组（共 41 题）** | 覆盖 `teacher_bank`、`chapter_practice`、`personalized_diagnostic` 三大模式、单选/多选/判断全题型及单次上限 **20 题**压测 |
+| **LLM 推理网关** | `litellm.acompletion`（`AI_PROVIDER=openai`） | 默认模型 `qwen-plus`；默认超时 `300.0s`；支持流式 `reasoning_content` 思考阶段与结构化 JSON 输出校验；未配置 Key 显式返回 `400 AI_API_NOT_CONFIGURED`（[llm_provider.py](../ai-tutor-service/app/providers/llm_provider.py)） |
+| **向量嵌入网关** | `litellm.aembedding` | 默认模型 `text-embedding-v4`；单批 `10` 条（适配 DashScope 上限），并发信号量 `4`，超时 `20.0s`（[embedding_provider.py](../ai-tutor-service/app/providers/embedding_provider.py)） |
+| **云端语音识别 (ASR)** | PyAV 提取 16kHz 单声道 WAV + DashScope `paraformer-v2` | 仅支持 `ASR_PROVIDER=dashscope`；无音轨视频降级为 `silent_video`；WAV 上限 `950 MB`；轮询超时 `300.0s`（[asr_provider.py](../ai-tutor-service/app/providers/asr_provider.py)） |
+| **视觉 OCR** | `qwen-vl-ocr` 多模态提取 | 接收最多 30 张图像（Base64 ≤10MB 或公网 URL），并发信号量 `3`；业务后端针对 PDF 扫描页通过 `/v1/ocr/extractions` 交由 AI 服务识别（[ocr.py](../ai-tutor-service/app/api/v1/ocr.py)） |
+| **课程隔离混合向量库** | Qdrant（嵌入式本地或远端集群）+ SQLite WAL 元数据 | 集合按 `{prefix}_{dim}d` 命名；切块 `max_chars=380, overlap=60`；同时索引 `dense` (Cosine) 与 `sparse` (`blake2b` 哈希 + 亚线性 TF + 词性权重)（[vector_store.py](../ai-tutor-service/app/services/vector_store.py)） |
 
 ---
 
-## 二、核心量化评测指标总览（V1 Baseline 实测结果）
+## 二、V1.0 五大策略实现与关键阈值
 
-| 模块 | 核心评价指标 | V1 实测值 | 验收基准线 | 结论 |
-| :--- | :--- | :--- | :--- | :--- |
-| **视频语义章节化** | 章节时间戳单调合法率 (`start_sec < end_sec` 且不倒退) | **100.0%** | 100% | 达标 |
-| **视频语义章节化** | 视频全时间轴覆盖率（含 >60 句 45 分钟长视频） | **100.0%** | >= 98% | 达标 |
-| **视频语义章节化** | TextTiling 相似度波谷话题转换点命中率 | **100.0%** | >= 80% | 达标 |
-| **Human-in-the-Loop** | 草稿阶段未审核视频字幕零提前入库隔离检查 | **100% 通过** | 100% 通过 | 达标 |
-| **单章节重生成** | `POST /v1/chapters/regenerations` Schema 合格率 & 空输入降级准确度 | **100% 通过** | 100% 通过 | 达标 |
-| **混合 RAG 助教** | 课内问答检索召回率 **Recall@1** | **100.0%** | >= 80% | 达标 |
-| **混合 RAG 助教** | 课内问答检索召回率 **Recall@3**（64d 有符号特征哈希 + BM25/Bigram） | **100.0%** | >= 90% | 达标 |
-| **混合 RAG 助教** | 引用溯源准确率（命中权威讲义/视频秒级片段） | **100.0%** | >= 90% | 达标 |
-| **混合 RAG 助教** | 本地混合检索 + 答案合成平均延迟 | **64.79 ms** | < 500 ms | 达标 |
-| **边界与内容安全** | 严格模式超纲问题拦截分流率 (`needs_teacher_review=True`) | **100.0%** | 100% | 达标 |
-| **边界与内容安全** | 开放超纲模式无崩溃且附“课程讲义外的拓展补充”声明率 | **100.0%** | 100% | 达标 |
-| **边界与内容安全** | 跨课程向量库物理隔离率（零跨课引用泄漏） | **100.0%** | 100% | 达标 |
-| **边界与内容安全** | 双向敏感词护栏（输入拦截 + 输出含兜底文本 `"***"` 脱敏） | **100% 通过** | 100% 通过 | 达标 |
-| **结构化智能出题** | 试题 JSON Schema 严格合格率（共 41 题，含 20 题满额生成） | **100.0%** | 100% | 达标 |
-| **结构化智能出题** | 正确选项位置轮换覆盖度（单选 / 判断） | **单选 `A,B,C,D` / 判断 `A,B`** | 全选项均匀覆盖 | 达标 |
-| **推荐/聚类/治理** | 薄弱点推荐 Top-1 命中、盲区聚类、429 滑动窗口限流、索引状态机与 `/metrics` | **全部通过** | 100% 通过 | 达标 |
+### 1. 视频语义章节化 (`V1SemanticChapterizer`)
+- **输入优先级**：已传入 `transcript_segments` -> `raw_transcript_text` -> `media_url` 调用 DashScope ASR。
+- **长视频时间轴采样**：超过 `60` 段字幕时均匀采样至最多 `150` 段，覆盖 `0..duration_sec`。
+- **TextTiling 语义波谷切分**：结合局部窗口相似度波谷与过渡词正则生成 `2~8` 个语义组块，经 LLM 提炼标题、摘要与知识点，并强制时间轴单调递增全覆盖。
+- **Human-in-the-Loop 隔离**：默认 `index_immediately=False`，草稿章节转写不提前进入课程知识库，待教师在工作台校准并发布后同步入库。
+- **源码**：[chapterizer.py](../ai-tutor-service/app/strategies/v1_default/chapterizer.py)
 
----
+### 2. 课程隔离混合 RAG 助教 (`V1CourseRagEngine`)
+- **双向安全护栏**：前置校验当前提问及最近 6 轮用户历史是否命中全局 `safety_filter.blocked_keywords` 或课程级 `forbidden_topics`；流式输出通过滑动窗口 holdback 实时脱敏。
+- **混合检索与上下文提权**：当 `active_dim > 64` 且存在稠密向量时，融合得分 `0.58 * dense_sim + 0.42 * lexical_sim`；命中当前 `chapter_id` 加 `+0.14`、当前 `video_id` 加 `+0.08`、`teacher_qa` 教师回流问答加 `+0.12`。
+- **多轮指代消解**：当问句长度 `<= 18` 或命中指代词正则时，自动结合上一轮实体问答构建锚点二次检索并合并 Top-3（锚点分权重 `0.98`）。
+- **人工纠偏闭环与低置信度分流**：自动检索管理员纠偏样本池（`corrected` / `synced_eval`，词法相似度 `>= 0.28`）作为最高优先级参考；默认置信度阈值 `0.28`，严格模式下低于阈值返回 `needs_teacher_review=True` 触发教师收件箱流转。
+- **源码**：[rag_engine.py](../ai-tutor-service/app/strategies/v1_default/rag_engine.py)
 
-## 三、分模块详细实测明细
+### 3. 智能结构化出题 (`V1KnowledgeQuizGenerator`)
+- **三大模式**：`teacher_bank`（教师题库）、`chapter_practice`（章节自测）、`personalized_diagnostic`（个性化诊断，无学习历史返回 `400 NO_LEARNING_HISTORY`）。
+- **知识锚定与校验**：从课程知识库筛选最多 `6` 个高相关片段（每段截断 300 字符）注入 Prompt，生成 `single_choice`、`multiple_choice`、`true_false` 题目并执行严格 JSON Schema、选项、答案与安全脱敏校验。
+- **源码**：[quiz_generator.py](../ai-tutor-service/app/strategies/v1_default/quiz_generator.py)
 
-### 3.1 视频语义章节切分明细（TextTiling 词法+稠密余弦波谷切分）
+### 4. 个性化学习推荐 (`V1RuleSimilarityRecommender`)
+- **可解释多因子评分**：基于词法相似度（及可选稠密向量相似度），基础分 `0.50`，命中薄弱知识点（`sim >= 0.18`）最高加 `+0.40`（标记“薄弱点攻坚”），命中近期提问（`sim >= 0.14`）最高加 `+0.30`（标记“疑问延伸”），未完成加 `+0.15` / 已完成减 `-0.20`，输出 Top-K（默认 4）推荐及中文解释理由。
+- **源码**：[recommender.py](../ai-tutor-service/app/strategies/v1_default/recommender.py)
 
-| 用例 ID | 视频标题 | 输入字幕段数 | 生成章节数 | 时间单调性 | 时间轴覆盖率 | 真实话题边界命中 | 耗时 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `chap_01` | 第 1 讲：Transformer 注意力机制核心剖析 | 12 | 3 | 通过 | 100.0% | 2/2 | 79.2 ms |
-| `chap_02` | 第 2 讲：KV Cache 与 PagedAttention 显存分页管理 | 12 | 4 | 通过 | 100.0% | 2/2 | 80.63 ms |
-| `chap_03_long_video` | 第 3 讲（45 分钟完整大课）：位置编码与长上下文扩展全解析 | 75 | 7 | 通过 | 100.0% | 4/4 | 260.7 ms |
-| `chap_04_raw_text` | 第 4 讲：LoRA 高效微调与 DPO 对齐实战 | 6 | 2 | 通过 | 100.0% | 1/1 | 40.82 ms |
-
-### 3.2 课程隔离 RAG 问答与多轮指代溯源明细
-
-| 用例 ID | 提问内容摘要 | 首选命中来源 ID | Hit@1 | Hit@3 | 置信度 | 耗时 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `qa_01` | 缩放点积注意力为什么要除以根号 d_k？ | `doc_dl_lec1` | 是 | 是 | 0.954 | 45.13 ms |
-| `qa_02` | 多头注意力 Multi-Head Attention 相比单头注… | `doc_dl_lec1` | 是 | 是 | 0.803 | 51.1 ms |
-| `qa_03` | 自回归解码阶段 KV Cache 是如何降低重复计算开销的？ | `doc_dl_lec2` | 是 | 是 | 0.707 | 45.4 ms |
-| `qa_04` | PagedAttention 是如何解决显存碎片问题的？ | `doc_dl_lec2` | 是 | 是 | 0.603 | 41.88 ms |
-| `qa_05` | 为什么不加位置编码时自注意力无法区分词序？ | `transcript_vid_rope_1` | 是 | 是 | 0.980 | 48.75 ms |
-| `qa_06` | 这里二维旋转矩阵相乘为什么只剩下相对偏移量？ | `transcript_vid_rope_2` | 是 | 是 | 0.980 | 49.79 ms |
-| `qa_07` | 旋转位置编码 RoPE 如何兼顾绝对实现与相对位置性质？ | `doc_dl_lec3` | 是 | 是 | 0.980 | 42.6 ms |
-| `qa_08` | LoRA 低秩微调的核心原理是什么？为什么推理没有额外延迟？ | `doc_dl_lec4` | 是 | 是 | 0.596 | 45.34 ms |
-| `qa_09` | 它大概能把可训练参数量减少多少倍？ | `doc_dl_lec4` | 是 | 是 | 0.775 | 45.46 ms |
-| `qa_10` | DPO 直接偏好优化相比传统 RLHF 省去了哪些繁琐环节？ | `doc_dl_lec4` | 是 | 是 | 0.641 | 102.72 ms |
-| `qa_11` | 投机采样 Speculative Decoding 为什么能保证… | `teacher_qa_speculative` | 是 | 是 | 0.980 | 162.36 ms |
-| `qa_12` | 那个块表映射能把显存浪费率降到多少？ | `doc_dl_lec2` | 是 | 是 | 0.853 | 89.74 ms |
-| `qa_13` | 银行家算法是如何避免系统进入死锁状态的？ | `doc_os_lec1` | 是 | 是 | 0.722 | 71.99 ms |
-
-### 3.3 智能结构化出题与个性化组题明细
-
-| 用例 ID | 出题模式 | 请求题量 | 实际返回题量 | Schema 校验通过数 |
-| :--- | :--- | :--- | :--- | :--- |
-| `quiz_01` | `teacher_bank` | 4 | 4 | 4/4 (100.0%) |
-| `quiz_02` | `chapter_practice` | 6 | 6 | 6/6 (100.0%) |
-| `quiz_03` | `personalized_diagnostic` | 4 | 4 | 4/4 (100.0%) |
-| `quiz_04` | `teacher_bank` | 4 | 4 | 4/4 (100.0%) |
-| `quiz_05` | `chapter_practice` | 3 | 3 | 3/3 (100.0%) |
-| `quiz_06_max20` | `teacher_bank` | 20 | 20 | 20/20 (100.0%) |
+### 5. 学情提问热点聚类 (`V1QuestionHotspotClusterer`)
+- **混合聚类链路**：先将追问句还原至上下文问题/章节标题，若 LLM 可用则批量归纳最多 `40` 条提问；异常时自动回退至已知知识点匹配（`lexical_cosine_similarity >= 0.28`）与中英文术语提取，输出按提问数与未解答数排序的 Top-8 盲区簇。
+- **源码**：[question_clusterer.py](../ai-tutor-service/app/strategies/v1_default/question_clusterer.py)
 
 ---
 
-## 四、V1 基线结论与 V2 演进衔接说明
+## 三、V2 策略演进接口
 
-1. **离线可复现与生产高可用兼备**：在无外部 API Key 环境下，64 维有符号字符/词元二元组特征哈希向量与平滑 IDF 混合检索引擎在 13 条课内问答（含多轮指代与边看边问上下文）上达到 **100.0% Recall@3**，6 条超纲与跨课干扰问题实现 **100% 精准分流**。
-2. **安全合规与契约闭环**：草稿章节严格遵循教师审核发布后入库（Human-in-the-Loop），输出脱敏覆盖云端生成与本地兜底全路径，本地推理算力账单严格计 `$0.0`。
-3. **V2 Harness 回归基准就绪**：后续启用 `enable_v2_harness`、`enable_v2_personalization`、`enable_v2_rsi` 新策略时，可直接复用 `benchmarks/run_v1_eval.py` 与 `/v1/ops/feedback-samples` 回流样本池进行 A/B 指标回归对比。
+[registry.py](../ai-tutor-service/app/strategies/registry.py) 已预留 `enable_v2_harness`、`enable_v2_personalization`、`enable_v2_rsi` 三个特性开关（可通过 `PATCH /v1/ops/runtime-config` 或管理端在线切换）。后续新增 `v2_*` 策略时，实现 [interfaces.py](../ai-tutor-service/app/strategies/interfaces.py) 对应 `Protocol` 并在 `StrategyRegistry` 中按开关分发即可，无需修改路由层或业务后端契约。

@@ -70,6 +70,7 @@ class V1KnowledgeQuizGenerator:
         llm_client.ensure_api_configured()
 
         course_chunks = await knowledge_store.list_course_chunks_async(course_id)
+        used_reference_fallback = False
         if video_ids:
             video_filtered = [
                 c
@@ -80,6 +81,7 @@ class V1KnowledgeQuizGenerator:
             if video_filtered:
                 course_chunks = video_filtered
             elif reference_context:
+                used_reference_fallback = True
                 course_chunks = [
                     {
                         "title": video_title or "授课视频内容",
@@ -89,14 +91,22 @@ class V1KnowledgeQuizGenerator:
                     for seg in reference_context.split("\n\n")
                     if seg.strip()
                 ]
-        if chapter_ids:
-            filtered = [c for c in course_chunks if (c.get("metadata") or {}).get("chapter_id") in chapter_ids]
-            if filtered:
-                course_chunks = filtered
+            else:
+                course_chunks = []
+        if chapter_ids and not used_reference_fallback:
+            has_chapter_tags = any((c.get("metadata") or {}).get("chapter_id") for c in course_chunks)
+            if has_chapter_tags or not video_ids:
+                course_chunks = [
+                    c for c in course_chunks if (c.get("metadata") or {}).get("chapter_id") in chapter_ids
+                ]
 
         if not target_topics and mode != "personalized_diagnostic":
             target_topics = (
-                [c["title"].split("-")[-1].strip() for c in course_chunks[:count] if c.get("title")]
+                [
+                    t
+                    for t in (c["title"].split("-")[-1].strip() for c in course_chunks[:count] if c.get("title"))
+                    if t
+                ]
                 or ([video_title] if video_title else ["课程核心概念", "关键机制与边界条件"])
             )
 
@@ -152,12 +162,18 @@ class V1KnowledgeQuizGenerator:
                 status_code=502,
             )
 
+        scope_chapter_ids = [
+            str(c.get("chapter_id")).strip()
+            for c in scope_chapters
+            if isinstance(c, dict) and str(c.get("chapter_id") or "").strip()
+        ]
+        allowed_ch_ids = set(chapter_ids) | set(scope_chapter_ids)
         questions = _normalize_and_sanitize_questions(
             generated,
             count=count,
             target_topics=target_topics,
             difficulty_pref=difficulty_pref,
-            allowed_chapter_ids=set(chapter_ids),
+            allowed_chapter_ids=allowed_ch_ids,
             default_chapter_id=chapter_ids[0] if chapter_ids else None,
             default_video_id=video_ids[0] if video_ids else None,
         )

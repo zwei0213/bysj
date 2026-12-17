@@ -161,6 +161,19 @@ async function loadCourse() {
       needsEnrollment.value = true
       return
     }
+    const [exRes, qzRes] = await Promise.all([
+      studentApi.fetchCourseExams(cid).catch(() => ({ items: [] })),
+      studentApi.fetchQuizSessions(cid).catch(() => ({ items: [] })),
+    ])
+    if (seq !== loadCourseSeq) return
+    courseExams.value = exRes?.items || []
+    savedQuizSessions.value = qzRes?.items || []
+
+    // 先结束骨架屏并等待播放器组件挂载，再执行视频定位与章节跳转
+    loading.value = false
+    await nextTick()
+    if (seq !== loadCourseSeq) return
+
     const queryChapterId = route.query.chapterId ? String(route.query.chapterId) : ''
     const initialVid = route.query.videoId ? String(route.query.videoId) : (course.value.videos?.[0]?.id || '')
     const rawSeek = Number(route.query.seek || 0)
@@ -169,18 +182,11 @@ async function loadCourse() {
     if (queryChapterId) {
       if (route.query.videoId && initialVid) {
         await selectVideo(initialVid, 0)
+        if (seq !== loadCourseSeq || needsEnrollment.value || errorBanner.value) return
       }
       await jumpToChapterById(queryChapterId, initialSeek > 0 ? initialSeek : null)
     } else if (initialVid) {
       await selectVideo(initialVid, initialSeek)
-    }
-    const [exRes, qzRes] = await Promise.all([
-      studentApi.fetchCourseExams(cid).catch(() => ({ items: [] })),
-      studentApi.fetchQuizSessions(cid).catch(() => ({ items: [] })),
-    ])
-    if (seq === loadCourseSeq) {
-      courseExams.value = exRes?.items || []
-      savedQuizSessions.value = qzRes?.items || []
     }
   } catch (err) {
     if (seq !== loadCourseSeq) return
@@ -902,7 +908,7 @@ onUnmounted(() => {
                       class="btn btn-sm"
                       :class="ex.can_start ? 'btn-primary' : 'btn-outline'"
                       :disabled="!ex.can_start || launchingQuiz"
-                      @click="launchQuiz('teacher_exam', { exam_id: ex.id, count: ex.question_count || 1 })"
+                      @click="launchQuiz('teacher_exam', { exam_id: ex.id })"
                     >
                       <template v-if="launchingQuiz">准备试卷中...</template>
                       <template v-else-if="!ex.can_start">{{ ex.availability_reason || '暂不可作答' }}</template>

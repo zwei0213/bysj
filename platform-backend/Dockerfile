@@ -9,10 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /srv/platform-backend
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && \
-    rm -rf /var/lib/apt/lists/* && \
-    groupadd -g 10001 appgroup && \
+RUN groupadd -g 10001 appgroup && \
     useradd -u 10001 -g appgroup -m -s /usr/sbin/nologin appuser && \
     mkdir -p /srv/platform-backend /srv/data /srv/storage && \
     chown -R appuser:appgroup /srv/platform-backend /srv/data /srv/storage

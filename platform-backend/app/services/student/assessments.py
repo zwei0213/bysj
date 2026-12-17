@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 _QUIZ_LOCK_GUARD = threading.Lock()
 _QUIZ_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
+_EXAM_SUBMIT_GRACE_SECONDS = 30
 
 
 class _ReleasableLock:
@@ -183,6 +184,49 @@ def _to_utc_dt(raw: str | None) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def _is_exam_session_expired(
+    session: QuizSession,
+    exam: CourseExam,
+    *,
+    now_dt: datetime,
+    grace_seconds: int = 0,
+) -> bool:
+    end_dt = _to_utc_dt(exam.end_at)
+    if end_dt and (now_dt - end_dt).total_seconds() > grace_seconds:
+        return True
+    if exam.duration_minutes and exam.duration_minutes > 0:
+        started_dt = _to_utc_dt(session.created_at)
+        if started_dt and (now_dt - started_dt).total_seconds() > exam.duration_minutes * 60 + grace_seconds:
+            return True
+    return False
+
+
+def _auto_close_expired_exam_sessions(
+    db: Session,
+    sessions: list[QuizSession],
+    exam_map: dict[str, CourseExam],
+    *,
+    now_dt: datetime,
+    grace_seconds: int = _EXAM_SUBMIT_GRACE_SECONDS,
+) -> None:
+    dirty = False
+    for s in sessions:
+        if s.status != QuizSessionStatus.IN_PROGRESS or not s.exam_id:
+            continue
+        exam = exam_map.get(s.exam_id)
+        if (
+            not exam
+            or exam.status != ExamPaperStatus.PUBLISHED
+            or _is_exam_session_expired(s, exam, now_dt=now_dt, grace_seconds=grace_seconds)
+        ):
+            s.status = QuizSessionStatus.SUBMITTED
+            s.score = 0.0
+            s.submitted_at = utc_now_iso()
+            dirty = True
+    if dirty:
+        db.commit()
+
+
 def _evaluate_exam_availability(
     exam: CourseExam,
     *,
@@ -257,16 +301,35 @@ def list_student_course_exams(
             continue
 
         submitted_rows = [s for s in my_sessions if s.status == QuizSessionStatus.SUBMITTED]
-        in_progress = next((s for s in my_sessions if s.status == QuizSessionStatus.IN_PROGRESS), None)
+        expired_in_progress = [
+            s
+            for s in my_sessions
+            if s.status == QuizSessionStatus.IN_PROGRESS
+            and _is_exam_session_expired(
+                s, exam, now_dt=now_dt, grace_seconds=_EXAM_SUBMIT_GRACE_SECONDS
+            )
+        ]
+        in_progress = next(
+            (
+                s
+                for s in my_sessions
+                if s.status == QuizSessionStatus.IN_PROGRESS
+                and not _is_exam_session_expired(
+                    s, exam, now_dt=now_dt, grace_seconds=_EXAM_SUBMIT_GRACE_SECONDS
+                )
+            ),
+            None,
+        )
+        used_attempts = len(submitted_rows) + len(expired_in_progress)
         best_score = max((float(s.score or 0.0) for s in submitted_rows), default=None) if submitted_rows else None
         can_start, reason = _evaluate_exam_availability(
             exam,
             now_dt=now_dt,
-            submitted_count=len(submitted_rows),
+            submitted_count=used_attempts,
             has_in_progress=in_progress is not None,
         )
         remaining = (
-            max(0, exam.max_attempts - len(submitted_rows))
+            max(0, exam.max_attempts - used_attempts)
             if exam.max_attempts > 0
             else None
         )
@@ -283,7 +346,7 @@ def list_student_course_exams(
                 "max_attempts": exam.max_attempts,
                 "target_classes": [{"id": cid, "name": class_name_map.get(cid, cid)} for cid in target_cids],
                 "status": exam.status,
-                "my_attempts": len(submitted_rows),
+                "my_attempts": used_attempts,
                 "remaining_attempts": remaining,
                 "best_score": best_score,
                 "in_progress_session_id": in_progress.id if in_progress else None,
@@ -353,12 +416,29 @@ async def start_student_quiz_session(
             .where(QuizSession.user_id == user.id, QuizSession.exam_id == exam.id)
             .order_by(QuizSession.created_at.desc())
         ).all()
-        in_progress = next((s for s in existing_sessions if s.status == QuizSessionStatus.IN_PROGRESS), None)
-        if in_progress:
-            return in_progress
+        active_in_progress: QuizSession | None = None
+        used_attempts = 0
+        expired_closed = False
+        for s in existing_sessions:
+            if s.status == QuizSessionStatus.SUBMITTED:
+                used_attempts += 1
+            elif s.status == QuizSessionStatus.IN_PROGRESS:
+                if _is_exam_session_expired(
+                    s, exam, now_dt=now_dt, grace_seconds=_EXAM_SUBMIT_GRACE_SECONDS
+                ):
+                    s.status = QuizSessionStatus.SUBMITTED
+                    s.score = 0.0
+                    s.submitted_at = utc_now_iso()
+                    expired_closed = True
+                    used_attempts += 1
+                elif active_in_progress is None:
+                    active_in_progress = s
+        if expired_closed:
+            db.commit()
+        if active_in_progress:
+            return active_in_progress
 
-        submitted_count = sum(1 for s in existing_sessions if s.status == QuizSessionStatus.SUBMITTED)
-        if exam.max_attempts > 0 and submitted_count >= exam.max_attempts:
+        if exam.max_attempts > 0 and used_attempts >= exam.max_attempts:
             raise PlatformError("EXAM_ATTEMPT_LIMIT_REACHED", "已达到本次测验允许作答次数上限", status_code=400)
 
         questions_snapshot = [dict(q) for q in (exam.questions_snapshot_json or [])]
@@ -611,11 +691,22 @@ def list_student_course_quiz_sessions(
         not_published_msg="该课程尚未发布，暂不可查看测验记录",
         not_enrolled_msg="您尚未选修该课程，请先选修后再查看测验记录",
     )
-    rows = db.scalars(
-        select(QuizSession)
-        .where(QuizSession.course_id == course_id, QuizSession.user_id == user.id)
-        .order_by(QuizSession.created_at.desc())
-    ).all()
+    rows = list(
+        db.scalars(
+            select(QuizSession)
+            .where(QuizSession.course_id == course_id, QuizSession.user_id == user.id)
+            .order_by(QuizSession.created_at.desc())
+        ).all()
+    )
+    active_exam_ids = {
+        s.exam_id for s in rows if s.status == QuizSessionStatus.IN_PROGRESS and s.exam_id
+    }
+    if active_exam_ids:
+        exam_map = {
+            e.id: e
+            for e in db.scalars(select(CourseExam).where(CourseExam.id.in_(active_exam_ids))).all()
+        }
+        _auto_close_expired_exam_sessions(db, rows, exam_map, now_dt=datetime.now(timezone.utc))
     return [
         {
             "session_id": s.id,
@@ -653,6 +744,14 @@ def get_student_quiz_session(
             not_published_msg="该课程尚未发布，暂不可查看测验记录",
             not_enrolled_msg="您尚未选修该课程，请先选修后再查看测验记录",
         )
+    if session.status == QuizSessionStatus.IN_PROGRESS and session.exam_id:
+        exam = db.get(CourseExam, session.exam_id)
+        _auto_close_expired_exam_sessions(
+            db,
+            [session],
+            {session.exam_id: exam} if exam else {},
+            now_dt=datetime.now(timezone.utc),
+        )
     return sanitize_session_for_student(session, db=db)
 
 
@@ -685,11 +784,39 @@ def submit_student_quiz_session(
         if session.status == QuizSessionStatus.SUBMITTED:
             return session
 
+        if session.exam_id:
+            exam = db.get(CourseExam, session.exam_id)
+            if not exam or exam.status != ExamPaperStatus.PUBLISHED:
+                raise PlatformError("EXAM_NOT_OPEN", "该测验尚未发布或已关闭，无法提交", status_code=400)
+            now_dt = datetime.now(timezone.utc)
+            end_dt = _to_utc_dt(exam.end_at)
+            if end_dt and (now_dt - end_dt).total_seconds() > _EXAM_SUBMIT_GRACE_SECONDS:
+                raise PlatformError("EXAM_ENDED", "已过本次测验截止时间，无法提交", status_code=400)
+            if exam.duration_minutes and exam.duration_minutes > 0:
+                started_dt = _to_utc_dt(session.created_at)
+                if (
+                    started_dt
+                    and (now_dt - started_dt).total_seconds()
+                    > exam.duration_minutes * 60 + _EXAM_SUBMIT_GRACE_SECONDS
+                ):
+                    raise PlatformError("EXAM_TIME_EXPIRED", "已超过本次测验作答时长限制，无法提交", status_code=400)
+
         questions = session.questions_snapshot_json or []
         per_score = 100.0 / max(1, len(questions))
         earned = 0.0
         details: list[dict[str, Any]] = []
         created_wrong_records: list[WrongQuestionRecord] = []
+        existing_wrong_records = list(
+            db.scalars(
+                select(WrongQuestionRecord).where(
+                    WrongQuestionRecord.user_id == user.id,
+                    WrongQuestionRecord.course_id == session.course_id,
+                )
+            ).all()
+        )
+        wrong_by_kp: dict[str, list[WrongQuestionRecord]] = {}
+        for rec in existing_wrong_records:
+            wrong_by_kp.setdefault(rec.knowledge_point, []).append(rec)
 
         for q in questions:
             qid = q["id"]
@@ -699,30 +826,13 @@ def submit_student_quiz_session(
             is_correct = std_ans == user_ans
             if is_correct:
                 earned += per_score
-                wrong_candidates = list(
-                    db.scalars(
-                        select(WrongQuestionRecord).where(
-                            WrongQuestionRecord.user_id == user.id,
-                            WrongQuestionRecord.course_id == session.course_id,
-                            WrongQuestionRecord.is_mastered.is_(False),
-                        )
-                    ).all()
-                )
-                for cand in wrong_candidates:
-                    if _matches_wrong_question(cand.question_snapshot_json or {}, qid, q_stem):
+                for cand in existing_wrong_records:
+                    if not cand.is_mastered and _matches_wrong_question(cand.question_snapshot_json or {}, qid, q_stem):
                         cand.is_mastered = True
                         cand.updated_at = utc_now_iso()
             else:
                 kp = q.get("knowledge_point", "核心概念")
-                candidates = list(
-                    db.scalars(
-                        select(WrongQuestionRecord).where(
-                            WrongQuestionRecord.user_id == user.id,
-                            WrongQuestionRecord.course_id == session.course_id,
-                            WrongQuestionRecord.knowledge_point == kp,
-                        )
-                    ).all()
-                )
+                candidates = list(wrong_by_kp.get(kp, []))
                 candidates.extend(
                     rec for rec in created_wrong_records if rec.knowledge_point == kp
                 )

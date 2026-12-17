@@ -9,7 +9,6 @@ import re
 from typing import Any
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
-from openpyxl.utils.exceptions import InvalidFileException
 from app.core.errors import PlatformError
 
 
@@ -51,7 +50,7 @@ def _rows_to_dicts(rows: list[list[str]]) -> list[dict[str, str]]:
 def _parse_xlsx_bytes(raw_bytes: bytes) -> list[dict[str, str]]:
     try:
         wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-    except (InvalidFileException, ValueError, OSError) as exc:
+    except Exception as exc:
         raise PlatformError("INVALID_XLSX_FILE", "损坏或非法的 .xlsx 文件格式", status_code=400) from exc
 
     try:
@@ -64,6 +63,10 @@ def _parse_xlsx_bytes(raw_bytes: bytes) -> list[dict[str, str]]:
             if row and any(cell is not None and str(cell).strip() for cell in row)
         ]
         return _rows_to_dicts(matrix)
+    except PlatformError:
+        raise
+    except Exception as exc:
+        raise PlatformError("INVALID_XLSX_FILE", "损坏或非法的 .xlsx 文件格式", status_code=400) from exc
     finally:
         wb.close()
 
